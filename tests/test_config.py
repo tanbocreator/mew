@@ -21,3 +21,9 @@ def test_settings_context_defaults():
     assert s.context_token_budget == 4000
     assert s.min_keep_turns == 2
     assert s.session_max_turns == 50
+
+
+def test_settings_session_caps_defaults():
+    s = Settings(_env_file=None, llm_base_url="x", llm_api_key="y", llm_model="z")
+    assert s.max_sessions == 1000
+    assert s.session_ttl_seconds == 3600

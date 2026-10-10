@@ -34,7 +34,13 @@ class Settings(BaseSettings):
     # ── 多轮上下文 ──
     context_token_budget: int = 4000
     min_keep_turns: int = 2
+
+    # 会话内存的两道上限，缺一不可（spec §6.4）：前者挡"同一个会话聊太久"，
+    # 后两者挡"调用方不停传新的 session_id"。按 50KB/会话估算，
+    # 1000 个会话 ≈ 50MB，是单进程能稳住的量级。
     session_max_turns: int = 50
+    max_sessions: int = 1000
+    session_ttl_seconds: int = 3600
 
 
 settings = Settings()
