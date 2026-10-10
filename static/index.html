@@ -1,0 +1,229 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>售后客服</title>
+<!--
+  单文件聊天页。不引任何外部依赖——这个页面的作用是让人肉眼看到
+  「流式」和「多轮上下文」两件事真的发生了，不是用来展示前端工程能力。
+
+  SSE 解析是手写的（fetch + getReader），没用 EventSource：EventSource 只支持
+  GET，而 /api/chat 是 POST。
+-->
+<style>
+  :root {
+    --bg: #f6f7f9;
+    --panel: #ffffff;
+    --line: #e4e6eb;
+    --text: #1c1e21;
+    --muted: #8a8f98;
+    --user-bg: #1a73e8;
+    --user-fg: #ffffff;
+    --bot-bg: #ffffff;
+    --danger: #c5221f;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #16181c; --panel: #1e2126; --line: #2e3238; --text: #e6e8ea;
+      --muted: #8a8f98; --user-bg: #2b6fd4; --bot-bg: #23262b; --danger: #ff6b64;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; height: 100vh; display: flex; flex-direction: column;
+    background: var(--bg); color: var(--text);
+    font: 15px/1.6 -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif;
+  }
+  header {
+    padding: 14px 20px; background: var(--panel);
+    border-bottom: 1px solid var(--line);
+    display: flex; align-items: baseline; gap: 10px;
+  }
+  header h1 { margin: 0; font-size: 16px; font-weight: 600; }
+  header span { font-size: 12px; color: var(--muted); }
+
+  #log {
+    flex: 1; overflow-y: auto; padding: 20px;
+    display: flex; flex-direction: column; gap: 12px;
+  }
+  .row { display: flex; }
+  .row.user { justify-content: flex-end; }
+  .bubble {
+    max-width: min(680px, 78%); padding: 10px 14px; border-radius: 14px;
+    white-space: pre-wrap; word-break: break-word;
+    box-shadow: 0 1px 2px rgb(0 0 0 / 6%);
+  }
+  .row.user .bubble { background: var(--user-bg); color: var(--user-fg); border-bottom-right-radius: 4px; }
+  .row.bot  .bubble { background: var(--bot-bg); border: 1px solid var(--line); border-bottom-left-radius: 4px; }
+  .bubble.error { color: var(--danger); border-color: var(--danger); }
+
+  /* 光标是「还在流」的唯一视觉信号——没有它，首 token 到达前的空白
+     和「服务器卡住了」长得一模一样。 */
+  .caret {
+    display: inline-block; width: 7px; height: 1em; margin-left: 1px;
+    background: currentColor; opacity: .55; vertical-align: -2px;
+    animation: blink 1s steps(1) infinite;
+  }
+  @keyframes blink { 50% { opacity: 0; } }
+  .thinking { color: var(--muted); font-size: 13px; padding: 0 4px; }
+
+  footer {
+    padding: 12px 20px 18px; background: var(--panel);
+    border-top: 1px solid var(--line);
+  }
+  .composer { display: flex; gap: 10px; max-width: 900px; margin: 0 auto; }
+  textarea {
+    flex: 1; resize: none; padding: 11px 13px; font: inherit; color: var(--text);
+    background: var(--bg); border: 1px solid var(--line); border-radius: 12px;
+    max-height: 140px; outline: none;
+  }
+  textarea:focus { border-color: var(--user-bg); }
+  textarea:disabled { opacity: .55; }
+  button {
+    padding: 0 22px; font: inherit; font-weight: 500; cursor: pointer;
+    background: var(--user-bg); color: #fff; border: 0; border-radius: 12px;
+  }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+</style>
+</head>
+<body>
+
+<header>
+  <h1>售后客服</h1>
+  <span>会话 <code id="sid"></code></span>
+</header>
+
+<div id="log"></div>
+
+<footer>
+  <div class="composer">
+    <textarea id="input" rows="1" placeholder="说说你遇到的问题…（Enter 发送，Shift+Enter 换行）"></textarea>
+    <button id="send">发送</button>
+  </div>
+</footer>
+
+<script>
+const SESSION_ID = crypto.randomUUID();   // 刷新页面即换新会话，这是刻意的
+document.getElementById("sid").textContent = SESSION_ID.slice(0, 8);
+
+const log = document.getElementById("log");
+const input = document.getElementById("input");
+const sendBtn = document.getElementById("send");
+
+let sending = false;
+
+function bubble(role, text) {
+  const row = document.createElement("div");
+  row.className = "row " + role;
+  const el = document.createElement("div");
+  el.className = "bubble";
+  el.textContent = text;
+  row.appendChild(el);
+  log.appendChild(row);
+  log.scrollTop = log.scrollHeight;
+  return el;
+}
+
+/** 把一段 SSE 文本喂进解析器，返回尚未收完的残余。 */
+function feed(buffer, el) {
+  const frames = buffer.split("\n\n");
+  const rest = frames.pop();               // 最后一段可能只收了一半
+  for (const frame of frames) {
+    if (!frame.trim()) continue;
+    let event = "message", data = "";
+    for (const line of frame.split("\n")) {
+      if (line.startsWith("event: ")) event = line.slice(7);
+      else if (line.startsWith("data: ")) data += line.slice(6);
+    }
+    handle(event, data, el);
+  }
+  return rest;
+}
+
+function handle(event, data, el) {
+  const payload = JSON.parse(data);
+  if (event === "token") {
+    el.textContent += payload.text;        // 逐 token 追加——这就是流式的可见证据
+  } else if (event === "error") {
+    el.classList.add("error");
+    el.textContent += (el.textContent ? "\n" : "") + "出错了：" + payload.message;
+  }
+  log.scrollTop = log.scrollHeight;
+}
+
+async function send() {
+  const text = input.value.trim();
+  if (!text || sending) return;
+
+  sending = true;
+  sendBtn.disabled = true;
+  input.disabled = true;
+  input.value = "";
+
+  bubble("user", text);
+  const replyEl = bubble("bot", "");
+  const caret = document.createElement("span");
+  caret.className = "caret";
+  replyEl.appendChild(caret);
+
+  // 首 token 之前那段空白得有解释，否则像卡住了
+  const thinking = document.createElement("div");
+  thinking.className = "thinking";
+  thinking.textContent = "正在输入…";
+  log.appendChild(thinking);
+  log.scrollTop = log.scrollHeight;
+
+  try {
+    const resp = await fetch("/api/chat", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ session_id: SESSION_ID, message: text }),
+    });
+
+    if (!resp.ok) {
+      // 400（上下文超预算）这类错误在流开始之前就返回了，是普通 JSON 而不是 SSE
+      const detail = await resp.json().catch(() => ({}));
+      const msg = typeof detail.detail === "string" ? detail.detail : resp.statusText;
+      replyEl.classList.add("error");
+      replyEl.textContent = `请求被拒绝（${resp.status}）：${msg}`;
+      return;
+    }
+
+    const reader = resp.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      const chunk = decoder.decode(value, { stream: true });  // stream: 多字节字符可能被切断
+      buffer += chunk;
+      if (thinking.isConnected) { thinking.remove(); replyEl.appendChild(caret); }
+      buffer = feed(buffer, replyEl);
+    }
+    feed(buffer + "\n\n", replyEl);        // 收尾：把残余当完整帧再喂一次
+  } catch (err) {
+    replyEl.classList.add("error");
+    replyEl.textContent += (replyEl.textContent ? "\n" : "") + "连接中断：" + err.message;
+  } finally {
+    caret.remove();
+    if (thinking.isConnected) thinking.remove();
+    sending = false;
+    sendBtn.disabled = false;
+    input.disabled = false;
+    input.focus();
+  }
+}
+
+sendBtn.addEventListener("click", send);
+input.addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send(); }
+});
+input.addEventListener("input", () => {
+  input.style.height = "auto";
+  input.style.height = Math.min(input.scrollHeight, 140) + "px";
+});
+input.focus();
+</script>
+</body>
+</html>
