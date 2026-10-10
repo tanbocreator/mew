@@ -131,10 +131,30 @@ POST /api/chat  {session_id, message}
   └─ 异常 → yield  event: error
 ```
 
-**两个关键约定**
+**流式写入契约（三条，均经实测确定）**
 
-1. **写回会话发生在流结束之后**——必须凑齐完整回复才能存，不允许存半截。
-2. **客户端中途断连**：将 user 消息 + 已生成的部分回复写入会话。理由：若整个回合丢弃，用户刷新页面重发时会看到自己的上一条消息在历史里出现两次，比留一条被截断的回复更糟。
+**1. 只在拿到完整一轮之后写回**——正常结束时才把 user + 完整回复存入会话。
+
+**2. 客户端中途断连**的检测与处理。实测（探针脚本见 §14）确认了四件事：
+
+| 问题 | 实测结果 |
+|---|---|
+| 响应生成器收到什么异常 | `asyncio.CancelledError`（**不是** `GeneratorExit`） |
+| `finally` 还跑不跑 | 跑 |
+| `finally` 里能不能 `await` | **不能**——任何 `await` 会被同一个取消作用域立刻再次取消 |
+| 上游连接会不会被掐掉 | 会。`astream` 的 `finally` **先于**响应生成器的 `finally` 触发，连接随调用栈展开而释放 |
+
+由此得出三条实现约束，都是不写下来就一定会踩的：
+
+- **持久化必须在 `finally` 里同步完成**。`SessionStore.append` 是同步方法（`threading.Lock`），满足这一条。日后若换成 Redis 这类异步后端，断连路径会**静默失效**——不是报错，是不写，届时需要单独的补偿机制。
+- **不得吞掉 `CancelledError`**。它继承自 `BaseException`，`except Exception` 天然捕不到它——这让"上游被取消"成为默认行为。但若有人写成 `except BaseException` 或 `except CancelledError` 又不 re-raise，上游会继续生成到结束，白烧 token 且无人知晓。
+- **必须在响应生成器里直接迭代 `model.astream()`**，不要经 `asyncio.Queue` 或后台 task 中转。取消靠调用栈展开传导，中间隔一层任务就传不到上游。
+
+**3. 断连也要写回**：将 user 消息 + 已生成的部分回复写入会话。理由：若整个回合丢弃，用户刷新页面重发时会看到自己的上一条消息在历史里出现两次，比留一条被截断的回复更糟。上游出错（`event: error`）走同一套写回逻辑——已生成的部分同样是"用户已经看到过的内容"。
+
+**唯一不写的情况：回复文本为空。** 这条规则**不区分路径**——断连前一个 token 都没发出、上游立刻报错、模型正常返回空字符串，一视同仁。原因是同一个：空的 AIMessage 进了历史，下一轮 `build_context` 裁剪时会被当成一条**真实回复**计入完整轮数，`min_keep_turns` 的判定基准随之失真。代价是这一轮的 user 消息也不会留在历史里——但这是两害相权：留下一条消息，好过留下一条与它配对不上的空气回复。
+
+三条路径（正常完成 / 上游出错 / 客户端断连）用**同一个 `finally` 收口**，不各写一份：`finally` 在三种情况下都会执行（实测），而 `append` 是同步方法，满足 §5.1 约束二里「`finally` 中不能 `await`」的限制。`done` 事件只在正常完成时发。
 
 ### 5.2 `POST /api/extract` — 售后信息结构化提取
 
@@ -210,11 +230,32 @@ if 估算token(trimmed) > CONTEXT_TOKEN_BUDGET and 轮数(trimmed) < MIN_KEEP_TU
 
 **规则 4 与规则 5 的优先级是刻意的**：轮次下限优先于 token 上限——对话连续性比省 token 重要；但当两者不可兼得时**必须显式报错**，不允许静默降级成一段残破的上下文。
 
-### 6.4 写入侧的硬上限
+### 6.4 写入侧的两道上限
 
-`memory.append` 对每个会话强制上限 `SESSION_MAX_TURNS`（默认 50 轮）。超出时丢弃最旧的轮次。
+`memory` 必须同时限制**每会话轮次**和**会话总数**。只限前者是不够的——那正是容易漏掉的地方：
 
-这是**独立于读取侧裁剪**的保护：进程内 dict 若无上限，长跑服务会持续泄漏内存。读取侧裁剪控制"送模型多少"，写入侧上限控制"存多少"。
+| 上限 | 配置 | 作用 |
+|---|---|---|
+| 每会话轮次 | `SESSION_MAX_TURNS`（默认 50） | 单会话超出时丢弃最旧的轮次 |
+| 会话总数 | `MAX_SESSIONS`（默认 1000） | 超出时淘汰**最久未活动**的会话（LRU） |
+
+**为什么必须限会话总数**：进程内是 `session_id → 历史` 的 dict。只限每会话轮次的话，1000 个不同 `session_id` 各存 50 轮照样无界增长——一个公网可达的服务，会话数由调用方决定，不由我们决定。**这条上限挡的是"调用方传新 session_id"，不是"同一会话聊太久"。**
+
+另设空闲过期 `SESSION_TTL_SECONDS`（默认 3600）：超过该时长未活动的会话视为可回收。
+
+**淘汰是惰性的，不起后台任务。** 只在需要为新会话腾位置时执行：
+
+```
+ensure_capacity():
+    1. 先清掉 last_seen 超过 TTL 的会话
+    2. 仍然满 → 按 last_seen 从旧到新淘汰，直到腾出空位
+```
+
+选惰性而非后台清理线程的理由：没有定时器、没有并发写、行为完全由 store 当前状态决定，因此**可被确定性单测覆盖**。`SessionStore` 接受一个可注入的时钟（默认 `time.monotonic`），测试直接推进时间，不需要 `sleep`。
+
+**默认值的内存上界**（量级估算，用于确认默认值不是拍脑袋）：每会话 50 轮 ≈ 100 条消息，中文消息平均 150 字，CPython 存 CJK 按 2 字节/字符 → 约 30 KB/会话，加对象开销按 50 KB 计。1000 会话 ≈ **50 MB 上界**。
+
+这三条是**独立于读取侧裁剪**的另一道保护：读取侧裁剪控制「送模型多少」，写入侧上限控制「存多少」。
 
 ### 6.5 相关配置
 
@@ -222,6 +263,8 @@ if 估算token(trimmed) > CONTEXT_TOKEN_BUDGET and 轮数(trimmed) < MIN_KEEP_TU
 CONTEXT_TOKEN_BUDGET=4000
 MIN_KEEP_TURNS=2
 SESSION_MAX_TURNS=50
+MAX_SESSIONS=1000
+SESSION_TTL_SECONDS=3600
 ```
 
 ## 7. 结构化输出
@@ -253,7 +296,11 @@ class AfterSalesInfo(BaseModel):
 - **九个类，不是五个**：**物流**是电商售后最高频诉求之一（"快递三天没动"），**退货**与**退款**是两件事（退货是寄回商品，退款是退钱，客服流程不同），**投诉**是与诉求并列的独立分支。少任何一类，对应流量就会被硬塞进邻近的类。
 - **`expected_resolution` 用 `str` 不用枚举**：用户诉求是开放集合，枚举化必然丢信息。
 
-**调用方式**：`model.with_structured_output(AfterSalesInfo)`，method 走 `function_calling`（见 §12 待确认项）。
+**调用方式**：`model.with_structured_output(AfterSalesInfo, method="function_calling")`。
+
+实测确认（§12 #2）：`function_calling` 可用，但**必须同时关掉上游的 thinking 模式**——thinking 模式下上游拒绝强制 `tool_choice`，而 `function_calling` 恰恰要强制它，不关就是每次调用稳定 400。关闭方式走 `.env` 的 `LLM_EXTRA_BODY`（见 §13），不在代码里硬编码厂商参数。
+
+选 `function_calling` 而非同样能跑通的 `json_mode`，理由是 **schema 只有一份事实来源**：枚举定义只存在于本节的 `IssueType`，由 LangChain 从 pydantic 模型自动生成工具 schema 送出去。`json_mode` 要求把 9 个枚举值在 Prompt 里再抄一遍，日后改枚举必然漏改一处。
 
 ## 8. Prompt 设计
 
@@ -324,7 +371,8 @@ eval/
 | `/api/extract` 上游失败（401 / 超时 / 断流） | **502** + JSON 错误体。这是非流式接口，状态码可用；502 Bad Gateway 比 500 更准确地表达"问题出在上游" |
 | 结构化输出解析失败（模型返回非法 JSON / 校验不过） | 500 + 返回模型原始输出，便于调试 |
 | 上下文超预算且无法裁剪 | 400 + 明确说明预算 / 实际估算 / 最小保留轮次三个数字 |
-| 客户端断连 | 存 user 消息 + 已生成的部分回复（见 §5.1） |
+| 客户端断连 | 上游随调用栈展开**自动取消**，不白烧 token；存 user 消息 + 已生成的部分回复，空回复不写（见 §5.1） |
+| 会话数超 `MAX_SESSIONS` | 不是错误。先清 TTL 过期会话，仍满则淘汰最久未活动者（见 §6.4） |
 
 ## 11. 交付物与演示命令
 
@@ -377,16 +425,17 @@ uv run python eval/run_prompt_probe.py
 
 以下均**不凭记忆断言**，在计划中作为显式验证步骤，不通过则走已写明的退路：
 
-| # | 待确认 | 不通过时的退路 |
-|---|---|---|
-| 1 | 安装的 FastAPI 版本是否含 `fastapi.sse.EventSourceResponse` | 退回 `StreamingResponse` 手拼 SSE 帧（`data: ...\n\n`） |
-| 2 | DeepSeek 兼容端点上 `with_structured_output(..., method="function_calling")` 是否可用 | 改 `method="json_mode"`，把 schema 描述写进 Prompt |
-| 3 | DeepSeek 兼容端点的实际模型名 | 以 `.env` 实测通过的值为准写入文档 |
-| 4 | Python 3.12 下 LangChain 依赖能否解析 | 上报冲突，不自行改方案 |
-| 5 | Anthropic OpenAI 兼容端点（仅当需要切 Claude 时） | 退回 `langchain_anthropic`，改动局限在 `app/llm.py` |
-| 6 | `trim_messages(include_system=True)` 时，System 是否计入 `max_tokens` | 按实测结果校正 §6.3 的轮次下限判定基准 |
-| 7 | `trim_messages(allow_partial=False)` 且在最后一条消息本身就超预算时的返回行为 | 据此定 §6.3 规则 5 的判定条件（是"结果不含本轮 user"还是"返回空"） |
-| 8 | `count_tokens_approximately` 对中文的估算口径 | 若严重低估，改为传入自定义 `token_counter`（仍是字符级，不引 tiktoken） |
+| # | 待确认 | 状态 | 不通过时的退路 |
+|---|---|---|---|
+| 1 | 安装的 FastAPI 版本是否含 `fastapi.sse.EventSourceResponse` | ✅ **已确认有**（fastapi 0.143.0） | 退回 `StreamingResponse` 手拼 SSE 帧 |
+| 2 | DeepSeek 兼容端点上 `with_structured_output(..., method="function_calling")` 是否可用 | ✅ **可用，但必须同时关 thinking**——上游默认开 thinking，而 thinking 模式拒绝强制 `tool_choice`，不关就必然 400 | 改 `method="json_mode"`，把 schema 描述写进 Prompt |
+| 3 | DeepSeek 兼容端点的实际模型名 | ✅ **`deepseek-v4-pro` / `deepseek-flash`**；`deepseek-chat` 这类旧名已不在列表 | 以 `GET /v1/models` 的返回为准 |
+| 4 | Python 3.12 下 LangChain 依赖能否解析 | ✅ **通过**（63 包） | 上报冲突，不自行改方案 |
+| 5 | Anthropic OpenAI 兼容端点（仅当需要切 Claude 时） | 未测（本章不需要） | 退回 `langchain_anthropic`，改动局限在 `app/llm.py` |
+| 6 | `trim_messages(include_system=True)` 时，System 是否计入 `max_tokens` | 待测（Task 5） | 按实测结果校正 §6.3 的轮次下限判定基准 |
+| 7 | `trim_messages(allow_partial=False)` 且在最后一条消息本身就超预算时的返回行为 | 待测（Task 5） | 据此定 §6.3 规则 5 的判定条件 |
+| 8 | `count_tokens_approximately` 对中文的估算口径 | 待测（Task 5） | 若严重低估，传入自定义 `token_counter`（仍是字符级，不引 tiktoken） |
+| 9 | 客户端断连时生成器的异常类型与清理能力 | ✅ **`CancelledError`；`finally` 会跑但不能 `await`** | 见 §5.1 三条约束 |
 
 ## 13. `.env` 模板
 
@@ -400,7 +449,24 @@ LLM_TEMPERATURE=0.3
 # ── 多轮上下文 ──
 CONTEXT_TOKEN_BUDGET=4000
 MIN_KEEP_TURNS=2
+
+# ── 会话内存上限（两道上限缺一不可，理由见 §6.4）──
 SESSION_MAX_TURNS=50
+MAX_SESSIONS=1000
+SESSION_TTL_SECONDS=3600
 ```
 
 `LLM_MODEL` 与 `LLM_API_KEY` 留空，由 §12 的实测步骤填入。
+
+## 14. 已完成的实测及其出处
+
+以下结论**不是推断**，探针脚本留在 `.superpowers/sdd/2026-10-10-ch01-pure-conversation/`（该目录不入库，脚本用完即弃）：
+
+| 探针 | 结论 | 落到哪一节 |
+|---|---|---|
+| `probe-sse.py` / `probe-sse2.py` | `response_class=EventSourceResponse` + 处理函数本身是 async 生成器，产出的 SSE 帧正确；`data=` 传 dict 与传 `json.dumps(...)` 的线上字节不同（后者双重编码） | §5.1、§12 #1 |
+| `probe-sse-chat.py` | 直连上游跑通端到端 SSE | §5.1 |
+| `probe-disconnect.py` | 断连时生成器收到 `CancelledError`、`finally` 会跑但不能 `await`、上游 `astream` 先被关闭 | §5.1 三条约束、§10 |
+| `scripts/smoke_llm.py` | 上游可用模型名、`with_structured_output` 的 method、`extra_body` 关 thinking | §12 #2/#3、§7 |
+
+**一个必须写下来的写法陷阱**：`return EventSourceResponse(gen())` **不能用**。直接构造走的是 Starlette 的 `StreamingResponse`，它只认 str / bytes chunk，会在流到第一帧时抛 `AttributeError: 'ServerSentEvent' object has no attribute 'encode'`。只能用 `response_class=EventSourceResponse` 装饰器写法。这条已在探针里实际撞到。

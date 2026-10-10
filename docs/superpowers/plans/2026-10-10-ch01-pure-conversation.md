@@ -22,6 +22,10 @@
 - `/api/extract` 请求字段名为 **`text`**（不是 `message`）
 - 全项目只有 `app/llm.py` 接触 `base_url` / `model` / `api_key`
 - 依赖方向单向：`routers → prompts, memory, llm, schemas`；`memory` 与 `prompts` 不 import `llm`
+- **空回复不写回历史**——判据是「回复文本是否为空」，不区分正常完成 / 上游出错 / 客户端断连（spec §5.1 约定 3）
+- 会话内存**两道上限缺一不可**：`SESSION_MAX_TURNS`（每会话轮次）+ `MAX_SESSIONS`（会话总数），另加 `SESSION_TTL_SECONDS`（spec §6.4）
+- 三条收尾路径（正常 / 上游出错 / 断连）共用**同一个 `finally`**，持久化必须是**同步**调用——断连时 `finally` 里任何 `await` 都会被立刻取消
+- SSE 路由必须用 **`response_class=EventSourceResponse` 装饰器写法**，处理函数本身是 async 生成器；不得 `return EventSourceResponse(gen())`
 
 ## Review Focus
 
@@ -29,7 +33,7 @@
 
 1. **同一 `session_id` 并发两个请求** —— spec 只讲了单请求路径。内存 dict 的读-改-写交错会让历史顺序错乱。期望：不损坏历史，两个回合都完整落盘。
 2. **上游流中途抛异常（非客户端断连）** —— spec §10 只说推 `error` 事件，没说已生成的部分要不要落盘。期望：与断连一致，落盘 user + 已生成部分，否则重试会看到重复的 user 消息。
-3. **上游一个 chunk 都不吐就结束** —— 空回复。期望：仍推 `done`，落盘空的 assistant 回复，不抛异常。
+3. **上游一个 chunk 都不吐就结束** —— 空回复。期望：仍推 `done`，不抛异常，但**不写回历史**（空的 AIMessage 会被下一轮裁剪当成一条真实回复计入轮次，见 spec §5.1 约定 3）。
 4. **纯空白 `text` 传给 `/api/extract`** —— `min_length=1` 对 `"   "` 无效。期望：422，而不是打上游浪费一次调用。
 5. **`session_id` 含 `/`、中文、空格等特殊字符** —— 它只做 dict 键，绝不能参与任何路径拼接。期望：当不透明字符串处理，功能正常。
 
@@ -443,15 +447,19 @@ git commit -m "feat: 客服与提取 Prompt 模板"
 
 **Files:**
 - Create: `app/memory.py`, `tests/test_memory.py`
-- Modify: `dev-notes/ch01.md`（记录 spec §12 第 6/7/8 条实测结论）
+- Modify: `app/config.py`, `.env.example`（新增会话上限三项配置）、`dev-notes/ch01.md`（记录 spec §12 第 6/7/8 条实测结论）
 
 **Interfaces:**
 - Consumes: `app.config.settings`（Task 1）
 - Produces:
   - `app.memory.ContextOverflowError(Exception)`
-  - `app.memory.SessionStore` — `__init__(self, max_turns: int)`、`append(session_id, user_text, assistant_text) -> None`、`history(session_id) -> list[BaseMessage]`
+  - `app.memory.SessionStore` — `__init__(self, max_turns: int, max_sessions: int, ttl_seconds: float, clock: Callable[[], float] = time.monotonic)`、`append(session_id, user_text, assistant_text) -> None`、`history(session_id) -> list[BaseMessage]`
   - `app.memory.build_context(history: list[BaseMessage], new_user_text: str, *, system_prompt: str, budget: int, min_keep_turns: int) -> list[BaseMessage]` — 超预算抛 `ContextOverflowError`
-  - `app.memory.get_session_store() -> SessionStore` — FastAPI 依赖用单例
+  - `app.memory.get_session_store() -> SessionStore` — FastAPI 依赖用单例，参数从 `settings` 读
+
+  **四个参数全部必填（`clock` 除外）**，不在签名里写默认值：默认值的唯一来源是 `Settings`，签名再写一份就成了两个事实来源。测试通过下面的 `store()` 辅助函数给值。
+
+  `clock` 可注入是为了让 TTL / LRU **可确定性单测**——测试直接推进假时钟，不 `sleep`。这正是 spec §6.4 选惰性淘汰而非后台清理线程的理由。
 
 - [ ] **Step 1: 写失败测试**
 
@@ -466,6 +474,26 @@ from app.memory import ContextOverflowError, SessionStore, build_context
 SYSTEM = "你是客服"
 
 
+class FakeClock:
+    """可推进的假时钟。TTL / LRU 必须能确定性测试，所以时间不能来自真表。"""
+
+    def __init__(self, start: float = 1000.0) -> None:
+        self.t = start
+
+    def __call__(self) -> float:
+        return self.t
+
+    def advance(self, seconds: float) -> None:
+        self.t += seconds
+
+
+def store(clock=None, **overrides) -> SessionStore:
+    """默认值刻意写死在测试里，与 settings 隔离，本机 .env 改动不会串味。"""
+    opts = {"max_turns": 50, "max_sessions": 1000, "ttl_seconds": 3600}
+    opts.update(overrides)
+    return SessionStore(clock=clock or FakeClock(), **opts)
+
+
 def _turns(n: int) -> list:
     out = []
     for i in range(n):
@@ -475,34 +503,31 @@ def _turns(n: int) -> list:
 
 class TestSessionStore:
     def test_history_empty_for_unknown_session(self):
-        assert SessionStore(max_turns=50).history("nope") == []
+        assert store().history("nope") == []
 
     def test_append_then_history_roundtrips(self):
-        store = SessionStore(max_turns=50)
-        store.append("s1", "我要退货", "好的")
-        h = store.history("s1")
-        assert [m.content for m in h] == ["我要退货", "好的"]
+        s = store()
+        s.append("s1", "我要退货", "好的")
+        assert [m.content for m in s.history("s1")] == ["我要退货", "好的"]
 
     def test_sessions_are_isolated(self):
-        store = SessionStore(max_turns=50)
-        store.append("s1", "A", "a")
-        store.append("s2", "B", "b")
-        assert [m.content for m in store.history("s1")] == ["A", "a"]
+        s = store()
+        s.append("s1", "A", "a")
+        s.append("s2", "B", "b")
+        assert [m.content for m in s.history("s1")] == ["A", "a"]
 
     def test_max_turns_drops_oldest_pair(self):
-        store = SessionStore(max_turns=2)
+        s = store(max_turns=2)
         for i in range(3):
-            store.append("s1", f"u{i}", f"a{i}")
-        assert [m.content for m in store.history("s1")] == [
-            "u1", "a1", "u2", "a2",
-        ]
+            s.append("s1", f"u{i}", f"a{i}")
+        assert [m.content for m in s.history("s1")] == ["u1", "a1", "u2", "a2"]
 
     def test_special_chars_in_session_id_are_opaque(self):
         """Review Focus #5：session_id 只做 dict 键，不参与路径拼接。"""
-        store = SessionStore(max_turns=50)
+        s = store()
         weird = "订单/2024 中文 id"
-        store.append(weird, "你好", "您好")
-        assert [m.content for m in store.history(weird)] == ["你好", "您好"]
+        s.append(weird, "你好", "您好")
+        assert [m.content for m in s.history(weird)] == ["你好", "您好"]
 
     def test_concurrent_appends_keep_pairs_intact(self):
         """Review Focus #1：并发 append 不能丢轮次、不能拆散 user/assistant 配对。
@@ -513,11 +538,11 @@ class TestSessionStore:
         """
         import threading
 
-        store = SessionStore(max_turns=10000)
+        s = store(max_turns=10000)
 
         def worker(w):
             for j in range(50):
-                store.append("s1", f"u{w}-{j}", f"a{w}-{j}")
+                s.append("s1", f"u{w}-{j}", f"a{w}-{j}")
 
         threads = [threading.Thread(target=worker, args=(w,)) for w in range(4)]
         for t in threads:
@@ -525,12 +550,64 @@ class TestSessionStore:
         for t in threads:
             t.join()
 
-        h = store.history("s1")
+        h = s.history("s1")
         assert len(h) == 4 * 50 * 2  # 一条不丢
         for i in range(0, len(h), 2):
             assert h[i].content.startswith("u")
             assert h[i + 1].content.startswith("a")
             assert h[i].content[1:] == h[i + 1].content[1:]  # 配对未被打散
+
+    # ── 会话总数上限 / TTL / LRU（spec §6.4）──
+    # 这组测试挡的是"调用方不停传新 session_id"，不是"同一会话聊太久"。
+
+    def test_evicts_least_recently_used_when_full(self):
+        clock = FakeClock()
+        s = store(clock, max_sessions=2)
+
+        s.append("s1", "A", "a")
+        clock.advance(10)
+        s.append("s2", "B", "b")
+        clock.advance(10)
+        s.history("s1")  # s1 成为最近活动
+        clock.advance(10)
+        s.append("s3", "C", "c")  # 满了 → 淘汰最久未活动的 s2
+
+        assert s.history("s2") == []
+        assert [m.content for m in s.history("s1")] == ["A", "a"]
+        assert [m.content for m in s.history("s3")] == ["C", "c"]
+
+    def test_expired_sessions_purged_before_lru(self):
+        """先清 TTL 过期的，再动 LRU。
+
+        若顺序反了，会淘汰一个还活跃的会话，却把一个早就过期的留着。
+        """
+        clock = FakeClock()
+        s = store(clock, max_sessions=2, ttl_seconds=100)
+
+        s.append("stale", "A", "a")
+        clock.advance(500)  # stale 超 TTL
+        s.append("s2", "B", "b")
+        clock.advance(10)
+        s.append("s3", "C", "c")  # 满了：应清掉 stale，而不是淘汰 s2
+
+        assert s.history("stale") == []
+        assert [m.content for m in s.history("s2")] == ["B", "b"]
+
+    def test_eviction_never_drops_the_session_being_written(self):
+        """淘汰发生在本轮写入之后。
+
+        否则刚好被淘汰的那个会话，用户下一轮会发现自己的消息没了，
+        而这一轮回复已经发出去了——用户看到的和存下来的对不上。
+        """
+        clock = FakeClock()
+        s = store(clock, max_sessions=1, ttl_seconds=10**9)
+
+        s.append("s1", "A", "a")
+        clock.advance(10)
+        s.append("s2", "B", "b")  # 只剩 1 个位置 → s1 被淘汰，s2 必须在
+
+        assert s.history("s1") == []
+        assert [m.content for m in s.history("s2")] == ["B", "b"]
 
 
 class TestBuildContext:
@@ -577,10 +654,19 @@ class TestBuildContext:
         assert "5000" in msg or str(len(msg))  # 实际估算
 ```
 
-- [ ] **Step 2: 跑测试确认失败**
+- [ ] **Step 2: 补配置字段的测试，然后一起跑确认失败**
 
-Run: `uv run pytest tests/test_memory.py -v`
-Expected: FAIL — `ModuleNotFoundError: No module named 'app.memory'`
+`tests/test_config.py` 追加（这两个字段是 spec §6.4 的产物，同样先红后绿）：
+
+```python
+def test_settings_session_caps_defaults():
+    s = Settings(_env_file=None, llm_base_url="x", llm_api_key="y", llm_model="z")
+    assert s.max_sessions == 1000
+    assert s.session_ttl_seconds == 3600
+```
+
+Run: `uv run pytest tests/test_memory.py tests/test_config.py -v`
+Expected: **两个文件都失败** — 前者 `ModuleNotFoundError: No module named 'app.memory'`；后者 `AttributeError: 'Settings' object has no attribute 'max_sessions'`
 
 - [ ] **Step 3: 实测 spec §12 第 6/7/8 条——`trim_messages` 的边界行为**
 
@@ -603,7 +689,12 @@ print('C 单条超预算:', trim_messages([HumanMessage('长'*2000)],max_tokens=
 
 - [ ] **Step 4: 实现 `app/memory.py`**
 
-- `SessionStore`：内部 `dict[str, list[BaseMessage]]` + 一个 `threading.Lock`。`append` **必须在锁内**完成「追加一对 `HumanMessage`/`AIMessage` + 超 `max_turns` 时从头部丢弃最旧整对（`del lst[:2]`）」的全过程——这是组合操作，不持锁会被并发线程交错拆散配对。`history` 返回副本，避免调用方改到内部列表。
+- `SessionStore`：内部 `dict[str, list[BaseMessage]]` + 一个 `dict[str, float]` 记 `last_seen` + 一个 `threading.Lock`。`append` **必须在锁内**完成「追加一对 `HumanMessage`/`AIMessage` + 超 `max_turns` 时从头部丢弃最旧整对（`del lst[:2]`）」的全过程——这是组合操作，不持锁会被并发线程交错拆散配对。`history` 返回副本，避免调用方改到内部列表。
+- **`history` 与 `append` 都要刷新 `last_seen`**，否则 LRU 退化成 FIFO——"最久未活动"就成了"最早创建"。
+- **淘汰顺序固定为：先清 TTL 过期，再按 `last_seen` 从旧到新淘汰**，且**在写入完成之后**做（见 `test_expired_sessions_purged_before_lru` 与 `test_eviction_never_drops_the_session_being_written`）。淘汰只在 `append` 的新会话创建路径上触发，`history` 不触发淘汰——读操作顺手删别人的会话，会让"读"产生谁都想不到的副作用。
+- **时间一律走注入的 `clock()`**，代码里不得直接出现 `time.monotonic()` / `time.time()`。这是 TTL 能被确定性测试的唯一前提。
+- **`app/config.py` 新增三个字段**：`max_sessions: int = 1000`、`session_ttl_seconds: int = 3600`（与已有的 `session_max_turns` 并列），`.env.example` 同步补上，注释指向 spec §6.4 说明为什么两道上限缺一不可。
+- **`get_session_store()` 从 `settings` 读四个值传给 `SessionStore`**。`SessionStore` 自己**不 import `settings`**——spec §4.2 要求 `memory` 无业务依赖，配置注入是这条依赖方向的落点。
 - `build_context` 按 spec §6.3 的三段式实现：先 `trim_messages`，再补轮次下限，最后做溢出判定并抛 `ContextOverflowError`（错误信息含预算 / 实际估算 / 最小保留轮次三个数字）。
 - **「轮数」一律指完整轮数**：`min(结果中 HumanMessage 条数, AIMessage 条数)`。半轮（只有 user 没有 assistant）不计入——这是规则 5 判定条件的定义基础，含义必须唯一。
 - **规则 5 的判定条件**：`估算token(结果) > budget 且 完整轮数(结果) < min_keep_turns` → 抛 `ContextOverflowError`。
@@ -613,14 +704,14 @@ print('C 单条超预算:', trim_messages([HumanMessage('长'*2000)],max_tokens=
 
 - [ ] **Step 5: 跑测试确认通过**
 
-Run: `uv run pytest tests/test_memory.py -v`
-Expected: 11 passed
+Run: `uv run pytest tests/test_memory.py tests/test_config.py -v`
+Expected: 17 passed（memory 14 + config 3）
 
 - [ ] **Step 6: 提交**
 
 ```bash
-git add app/memory.py tests/test_memory.py dev-notes/ch01.md
-git commit -m "feat: 会话存储与 token 预算裁剪"
+git add app/memory.py app/config.py tests/test_memory.py tests/test_config.py .env.example dev-notes/ch01.md
+git commit -m "feat: 会话存储、token 预算裁剪与会话内存上限"
 ```
 
 ---
@@ -631,7 +722,7 @@ git commit -m "feat: 会话存储与 token 预算裁剪"
 - Create: `app/routers/__init__.py`, `app/routers/chat.py`, `app/main.py`, `tests/conftest.py`, `tests/test_chat_router.py`
 
 **Interfaces:**
-- Consumes: `settings`（Task 1）、`get_chat_model`（Task 2）、`ChatRequest`（Task 3）、`build_chat_messages`（Task 4）、`SessionStore` / `build_context` / `ContextOverflowError` / `get_session_store`（Task 5）
+- Consumes: `settings`（Task 1）、`get_chat_model`（Task 2）、`ChatRequest`（Task 3）、`render_system_message` / `DEFAULT_BRAND_NAME` / `DEFAULT_BUSINESS_SCOPE`（Task 4）、`SessionStore` / `build_context` / `ContextOverflowError` / `get_session_store`（Task 5）
 - Produces: `app.main.app: FastAPI`；`app.routers.chat.router: APIRouter`
 
 **关键设计：裁剪放在 FastAPI 依赖里，不放生成器里。** spec §10 要求超预算返 **400**，而生成器一旦开始 yield，HTTP 状态码就改不了了。FastAPI 的依赖在响应体开始发送**之前**解析，所以在依赖里抛 `HTTPException` 能得到真正的 400。
@@ -673,7 +764,8 @@ def fake_model():
 
 @pytest.fixture
 def store():
-    return SessionStore(max_turns=50)
+    # 默认值写死在测试里，与 settings 隔离，本机 .env 改动不会串味
+    return SessionStore(max_turns=50, max_sessions=1000, ttl_seconds=3600)
 
 
 @pytest.fixture
@@ -690,10 +782,14 @@ def client(fake_model, store):
 `tests/test_chat_router.py`：
 
 ```python
+import asyncio
 import json
+
+import pytest
 
 from app.memory import SessionStore, get_session_store
 from app.main import app
+from app.routers.chat import _stream_reply
 from tests.conftest import FakeChatModel
 
 
@@ -757,12 +853,53 @@ def test_overflow_returns_400_not_sse(client, monkeypatch):
     assert not resp.headers["content-type"].startswith("text/event-stream")
 
 
-def test_empty_stream_still_emits_done(client, fake_model):
-    """Review Focus #3：一个 chunk 都不吐也要正常收尾。"""
+def test_empty_stream_still_emits_done(client, fake_model, store):
+    """Review Focus #3：一个 chunk 都不吐也要正常收尾。
+
+    且空回复不写回历史（spec §5.1 约定 3）——否则会留下一条与 user 配不上对的空气回复，
+    下一轮裁减时会把它当成一条真实回复计入轮次。
+    """
     fake_model.tokens = ()
     resp = client.post("/api/chat", json={"session_id": "s1", "message": "你好"})
     evs = _events(resp)
     assert evs[-1][0] == "done"
+    assert store.history("s1") == []
+
+
+# ── 客户端断连（spec §5.1 三条约束）──
+# 用 CancelledError 直接驱动生成器：这正是实测中真实断连时抛出的异常
+# （不是 GeneratorExit）。TestClient 无法在流中途断开，所以这里不走 HTTP。
+
+@pytest.mark.asyncio
+async def test_disconnect_after_partial_persists_what_user_saw(store):
+    """断连时把 user + 已生成的部分回复写回。
+
+    整个回合丢弃的话，用户刷新页面重发时看到的是自己的上一条消息出现了两次。
+    """
+    model = FakeChatModel(tokens=("您", "好"), error=asyncio.CancelledError())
+    agen = _stream_reply(model, [], store, "s1", "你好")
+
+    with pytest.raises(asyncio.CancelledError):
+        async for _ in agen:
+            pass
+
+    assert [m.content for m in store.history("s1")] == ["你好", "您好"]
+
+
+@pytest.mark.asyncio
+async def test_disconnect_before_first_token_persists_nothing(store):
+    """一个 token 都没发出就断连 → 不写。
+
+    这条是上面那条的边界：不同路径、同一个判据（回复文本是否为空）。
+    """
+    model = FakeChatModel(tokens=(), error=asyncio.CancelledError())
+    agen = _stream_reply(model, [], store, "s1", "你好")
+
+    with pytest.raises(asyncio.CancelledError):
+        async for _ in agen:
+            pass
+
+    assert store.history("s1") == []
 
 
 def test_upstream_error_emits_error_and_persists_partial(client, fake_model, store):
@@ -789,7 +926,7 @@ Expected: FAIL — `ModuleNotFoundError: No module named 'app.main'`
 
 - [ ] **Step 4: 实现 `app/routers/chat.py`**
 
-结构（Task 1 Step 3 若判定无原生 SSE，改用 `StreamingResponse` 并手写帧）：
+三段：`_context_dep`（依赖里裁剪）、`_stream_reply`（生成器主体，**抽成模块级函数**以便直接测断连）、`chat`（路由，薄薄一层转发）。
 
 ```python
 async def _context_dep(
@@ -817,25 +954,60 @@ async def chat(
     model=Depends(get_chat_model),
     store: SessionStore = Depends(get_session_store),
 ):
-    ...
+    async for event in _stream_reply(
+        model, context, store, req.session_id, req.message
+    ):
+        yield event
 ```
 
-生成器体内必须是这个控制流：
+**`_stream_reply` 的控制流必须是这个形状**——三条收尾路径共用**同一个 `finally`**，不各写一份：
 
-1. 累积 `parts: list[str]`
-2. `async for chunk in model.astream(context)` → 累积 + `yield ServerSentEvent(event="token", data={"text": chunk.text})`
-3. 循环正常结束 → `store.append(...)` → `yield ServerSentEvent(event="done", data={"session_id": req.session_id})`
-4. `except asyncio.CancelledError` → `store.append(...)` 落盘半截 → **不再 yield** → `raise`（客户端断连，spec §5.1）
-5. `except Exception as exc` → `store.append(...)` 落盘半截 → `yield ServerSentEvent(event="error", data={"message": str(exc)})`
+```python
+async def _stream_reply(model, context, store, session_id, user_message):
+    parts: list[str] = []
+    finished = False
+    try:
+        async for chunk in model.astream(context):
+            if chunk.text:
+                parts.append(chunk.text)
+                yield ServerSentEvent(event="token", data={"text": chunk.text})
+        finished = True
+    except Exception as exc:
+        # 这里捕不到取消——CancelledError 继承自 BaseException。
+        # 保持这样：取消必须继续向上传播，否则上游不会被掐断，白烧 token。
+        yield ServerSentEvent(event="error", data={"message": str(exc)})
+    finally:
+        # 同步操作。断连时这里任何 await 都会被同一个取消作用域立刻再次取消（已实测）。
+        text = "".join(parts)
+        if text:  # 空回复不写——三条路径同一个判据
+            store.append(session_id, user_message, text)
 
-> ⚠️ **`data=` 必须直接传 dict，不要 `json.dumps`。** `ServerSentEvent` 自己会做 JSON 序列化；再套一层 `json.dumps` 会双重编码成 `data: "{\"text\": \"a\"}"`，客户端 `JSON.parse` 拿到的是**字符串**而不是对象，解析静默错位。Task 1 的探针已实测确认（见 dev-notes）。测试里的 `_events` 辅助函数仍用 `json.loads(lines["data"])`，这是对的——它解析的是线上那层序列化。
+    if finished:
+        yield ServerSentEvent(event="done", data={"session_id": session_id})
+```
+
+三条路径的落点，实现后逐条对一遍：
+
+| 路径 | 事件序列 | 写回 |
+|---|---|---|
+| 正常完成 | `token`×N → `done` | 完整回复 |
+| 上游出错 | `token`×N → `error`（**不发 `done`**） | 已生成的部分 |
+| 客户端断连 | `token`×N，**异常继续上抛，不发任何事件** | 已生成的部分（为空则不写） |
+
+> ⚠️ **三个写法陷阱，全部已实测，照抄上面就不会踩：**
+>
+> 1. **`data=` 直接传 dict，不要 `json.dumps`。** `ServerSentEvent` 自己会做 JSON 序列化，再套一层会双重编码成 `data: "{\"text\": \"a\"}"`，客户端 `JSON.parse` 拿到的是**字符串**不是对象，且**静默不报错**。（测试里的 `_events` 辅助函数仍用 `json.loads(lines["data"])`，那是对的——它解析的是线上那层序列化。）
+> 2. **必须用 `response_class=EventSourceResponse` 装饰器写法，处理函数本身是 async 生成器。** 不能写 `return EventSourceResponse(gen())`——直接构造走的是 Starlette 的 `StreamingResponse`，它只认 str / bytes chunk，会在第一帧抛 `AttributeError: 'ServerSentEvent' object has no attribute 'encode'`。
+> 3. **不要写成 `except BaseException` 或 `except asyncio.CancelledError` 并吞掉。** 上游是靠取消沿调用栈展开才被掐断的；吞掉它，上游会一直生成到结束，白烧 token 且无人知晓。
+>
+> 另外：`_stream_reply` 必须**直接迭代 `model.astream()`**，不要经 `asyncio.Queue` 或后台 task 中转——取消靠调用栈传导，中间隔一层任务就传不到上游。
 
 `app/main.py`：创建 `FastAPI()`、`app.include_router(chat.router)`、`GET /health` 返回 `{"status": "ok"}`。
 
 - [ ] **Step 5: 跑测试确认通过**
 
 Run: `uv run pytest tests/test_chat_router.py -v`
-Expected: 8 passed
+Expected: 10 passed
 
 - [ ] **Step 6: 提交**
 
