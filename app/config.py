@@ -24,6 +24,13 @@ class Settings(BaseSettings):
     llm_model: str = ""
     llm_temperature: float = 0.3
 
+    # 厂商私有参数的逃生口，写成一坨 JSON。留空 = 请求体里不带任何
+    # 非 OpenAI 字段，这是「换 .env 即可换上游」的前提。
+    # 目前唯一的用途是关 DeepSeek V4 的 thinking：实测首 token 5.0s → 1.1s，
+    # 而思维链走 reasoning_content 字段，LangChain 的 ChatOpenAI 会把它丢掉，
+    # 开着它用户一点也看不到，纯等。
+    llm_extra_body: str = ""
+
     # ── 多轮上下文 ──
     context_token_budget: int = 4000
     min_keep_turns: int = 2
