@@ -823,10 +823,12 @@ async def chat(
 生成器体内必须是这个控制流：
 
 1. 累积 `parts: list[str]`
-2. `async for chunk in model.astream(context)` → 累积 + `yield ServerSentEvent(event="token", data=json.dumps({"text": chunk.text}))`
-3. 循环正常结束 → `store.append(...)` → `yield ServerSentEvent(event="done", data=json.dumps({"session_id": req.session_id}))`
+2. `async for chunk in model.astream(context)` → 累积 + `yield ServerSentEvent(event="token", data={"text": chunk.text})`
+3. 循环正常结束 → `store.append(...)` → `yield ServerSentEvent(event="done", data={"session_id": req.session_id})`
 4. `except asyncio.CancelledError` → `store.append(...)` 落盘半截 → **不再 yield** → `raise`（客户端断连，spec §5.1）
-5. `except Exception as exc` → `store.append(...)` 落盘半截 → `yield ServerSentEvent(event="error", data=json.dumps({"message": str(exc)}))`
+5. `except Exception as exc` → `store.append(...)` 落盘半截 → `yield ServerSentEvent(event="error", data={"message": str(exc)})`
+
+> ⚠️ **`data=` 必须直接传 dict，不要 `json.dumps`。** `ServerSentEvent` 自己会做 JSON 序列化；再套一层 `json.dumps` 会双重编码成 `data: "{\"text\": \"a\"}"`，客户端 `JSON.parse` 拿到的是**字符串**而不是对象，解析静默错位。Task 1 的探针已实测确认（见 dev-notes）。测试里的 `_events` 辅助函数仍用 `json.loads(lines["data"])`，这是对的——它解析的是线上那层序列化。
 
 `app/main.py`：创建 `FastAPI()`、`app.include_router(chat.router)`、`GET /health` 返回 `{"status": "ok"}`。
 
