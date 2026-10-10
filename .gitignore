@@ -1,0 +1,17 @@
+# 环境
+.env
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+
+# uv
+# uv.lock 应当提交，不要忽略
+
+# 编辑器
+.vscode/
+.idea/
+
+# 评估集跑批输出
+eval/results/
