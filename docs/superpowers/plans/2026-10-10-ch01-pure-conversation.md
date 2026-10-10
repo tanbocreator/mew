@@ -605,6 +605,9 @@ print('C 单条超预算:', trim_messages([HumanMessage('长'*2000)],max_tokens=
 
 - `SessionStore`：内部 `dict[str, list[BaseMessage]]` + 一个 `threading.Lock`。`append` **必须在锁内**完成「追加一对 `HumanMessage`/`AIMessage` + 超 `max_turns` 时从头部丢弃最旧整对（`del lst[:2]`）」的全过程——这是组合操作，不持锁会被并发线程交错拆散配对。`history` 返回副本，避免调用方改到内部列表。
 - `build_context` 按 spec §6.3 的三段式实现：先 `trim_messages`，再补轮次下限，最后做溢出判定并抛 `ContextOverflowError`（错误信息含预算 / 实际估算 / 最小保留轮次三个数字）。
+- **「轮数」一律指完整轮数**：`min(结果中 HumanMessage 条数, AIMessage 条数)`。半轮（只有 user 没有 assistant）不计入——这是规则 5 判定条件的定义基础，含义必须唯一。
+- **规则 5 的判定条件**：`估算token(结果) > budget 且 完整轮数(结果) < min_keep_turns` → 抛 `ContextOverflowError`。
+  语义是「**连下限都塞不进去才报错**」，与 spec §6.2 规则 4「无论如何至少保留 MIN_KEEP_TURNS 轮」一致：下限优先于上限，能保住下限时允许超预算通过。
 - `trim_messages` 参数照 spec §6.1：`token_counter="approximate"`、`strategy="last"`、`start_on="human"`、`include_system=True`、`allow_partial=False`。
 - 轮次下限的判定基准按 Step 3 的实测结论修正（System 若不计入预算，判定时也要相应处理）。
 
@@ -736,11 +739,16 @@ def test_blank_message_returns_422(client):
 
 
 def test_overflow_returns_400_not_sse(client, monkeypatch):
-    """spec §10：超预算必须是 400，不能是流里的 error 事件。"""
+    """spec §10：超预算必须是 400，不能是流里的 error 事件。
+
+    只压 context_token_budget，min_keep_turns 保持默认的 2。
+    空会话 + 3000 字消息 → 完整轮数为 0，达不到下限，且远超预算，
+    正是 §6.2 规则 5「连下限都塞不进去」的情形。
+    若把 min_keep_turns 也压成 0，「完整轮数 < 0」恒为假，本测试永远不会触发 400。
+    """
     from app.config import settings
 
     monkeypatch.setattr(settings, "context_token_budget", 1)
-    monkeypatch.setattr(settings, "min_keep_turns", 0)
 
     resp = client.post(
         "/api/chat", json={"session_id": "s1", "message": "长" * 3000}
@@ -946,6 +954,7 @@ Expected: FAIL — `ModuleNotFoundError: No module named 'app.routers.extract'`
 
 - [ ] **Step 3: 实现 `app/routers/extract.py`**
 
+- 路由签名必须写成 `async def extract(req: ExtractRequest, model=Depends(get_chat_model))` —— **必须经 `Depends` 注入**，否则 Task 7 的测试无法用 `app.dependency_overrides[get_chat_model]` 换掉真模型
 - `structured = model.with_structured_output(AfterSalesInfo, method=<Task 2 实测通过的 method>)`
 - 用 `await structured.ainvoke(EXTRACTION_PROMPT.format_messages(text=req.text))` —— **必须是 `ainvoke`**，本路由是 async，用同步 `invoke` 会阻塞事件循环
 - 上游异常 → `HTTPException(status_code=502, detail=...)`
