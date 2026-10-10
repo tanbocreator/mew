@@ -5,10 +5,11 @@
 
 from fastapi import FastAPI
 
-from app.routers import chat
+from app.routers import chat, extract
 
 app = FastAPI(title="Mew help 智能客服", version="0.1.0")
 app.include_router(chat.router)
+app.include_router(extract.router)
 
 
 @app.get("/health")
