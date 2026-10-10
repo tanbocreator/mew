@@ -1,0 +1,74 @@
+"""请求体与提取结果的数据模型。
+
+这里的 `Field(description=...)` 不是写给人看的文档——它会进入送给模型的
+JSON schema，是提取准确率的一部分。改描述等于改 Prompt。
+"""
+
+from enum import Enum
+from typing import Annotated
+
+from pydantic import BaseModel, Field, StringConstraints
+
+# 去空白后再校验长度：纯空白串（"   "）必须被拒，
+# 否则会白打一次上游、花一次钱，拿回一个空的提取结果。
+Message = Annotated[
+    str, StringConstraints(strip_whitespace=True, min_length=1, max_length=4000)
+]
+
+
+class IssueType(str, Enum):
+    """售后诉求类型。"""
+
+    # 成员名用英文、值用中文：值才是送给模型和返回给调用方的字面量，
+    # 成员名只服务于 Python 侧代码，不应出现中文标识符。
+    #
+    # 这段理由刻意写成注释而不是 docstring——pydantic 会把 docstring
+    # 塞进给模型的 JSON schema，而上面那些话是写给 Python 读者的，
+    # 对模型是纯噪声。
+
+    REFUND = "退款"
+    RETURN = "退货"
+    EXCHANGE = "换货"
+    REPAIR = "维修"
+    LOGISTICS = "物流"
+    QUALITY = "质量问题"
+    INVOICE = "发票"
+    COMPLAINT = "投诉"
+    OTHER = "其他"
+
+
+class AfterSalesInfo(BaseModel):
+    """从一条售后描述里抽出的结构化信息。"""
+
+    order_id: str | None = Field(
+        description=(
+            "订单号，原样抄录用户给出的字符串。"
+            "用户没有提到订单号时填 null——绝对不要编造或推测一个订单号。"
+        )
+    )
+    issue_type: IssueType = Field(
+        description=(
+            "诉求类型，只能从给定枚举中选一个。"
+            "拿不准时选「其他」，不要硬塞进最接近的类别。"
+        )
+    )
+    expected_resolution: str = Field(
+        description="用一句话概括用户期望的解决方案，用用户的原话措辞。"
+    )
+
+
+class ChatRequest(BaseModel):
+    """POST /api/chat 请求体。"""
+
+    session_id: str = Field(min_length=1, max_length=64)
+    message: Message
+
+
+class ExtractRequest(BaseModel):
+    """POST /api/extract 请求体。
+
+    字段名是 `text` 而非 `message`：这是待抽取的文本，不是对话消息，
+    不参与会话历史。
+    """
+
+    text: Message
