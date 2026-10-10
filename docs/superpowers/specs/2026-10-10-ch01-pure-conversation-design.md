@@ -83,6 +83,8 @@ dev-notes/ch01.md 过程留痕
 
 **为什么不用 LangGraph**：本章明确不做 Agent 循环，引入 LangGraph 会把「跑通纯对话」变成「先理解状态模型」。会话存储由 `app/memory.py` 自行承担，接口设计成后续可替换为 Redis / DB 而不影响调用方。
 
+**为什么不用 LiteLLM 中间层**：另一种常见做法是插一层 LiteLLM proxy（`FastAPI → LiteLLM:4000 → 上游`），靠 YAML 切换上游。本章不采用，理由：需求明确要求「模型接入直连上游」，且当前选定的上游均暴露 OpenAI 兼容端点，多一层 proxy 只换来一个额外进程、一跳延迟和一个依赖。由于 `app/llm.py` 的 `base_url` 本身就是可配地址，日后若出现只说 Anthropic 协议的上游，把 `LLM_BASE_URL` 指向 LiteLLM 即可接入，无需改动架构——这条路是留着的，只是现在不提前付代价。
+
 ## 5. 接口契约
 
 ### 5.1 `POST /api/chat` — 流式对话
@@ -111,6 +113,8 @@ data: {"message": "上游模型不可用"}
 
 `done` 事件**不携带完整回复文本**——客户端自行累积 `token` 事件的 `text`。这样流式路径不需要在服务端额外拼接一份完整文本再发一遍，也避免客户端出现"累积结果"与"服务端回传文本"两份真相。
 
+**为什么用具名事件而非 OpenAI 线格式**：另一种常见写法是模仿 OpenAI 的 `data: {"delta": "..."}` + `data: [DONE]`。本章不采用——本接口需要传达**三种**语义（token / 正常结束 / 上游出错），OpenAI 线格式只有数据帧，错误必须塞进 `data:` 里靠载荷区分，而 `[DONE]` 又是个裸哨兵。最差的做法是两者混用（token 走 `data:{"delta"}`、错误走具名事件），客户端要同时维护两条解析路径。本接口的消费方是我们自己手写的单文件页面，没有兼容现成 OpenAI 客户端的负担，因此统一用具名事件，语义边界最清晰。
+
 **数据流**
 
 ```
@@ -137,8 +141,10 @@ POST /api/chat  {session_id, message}
 **请求**
 
 ```json
-{ "message": "订单 2024051234 的鞋子尺码不对，我想换成大一码的" }
+{ "text": "订单 2024051234 的鞋子尺码不对，我想换成大一码的" }
 ```
+
+字段名为 `text` 而非 `message`：这是**待抽取的文本**，不是对话消息，不参与会话历史。
 
 **响应 200**
 
@@ -159,32 +165,58 @@ POST /api/chat  {session_id, message}
 
 ## 6. 多轮上下文与 token 预算
 
-### 6.1 计数方式：不引 tiktoken
+### 6.1 裁剪器：用 LangChain 自带的 `trim_messages`，不手搓
 
-DeepSeek 的中文分词口径与 tiktoken 不同，用 tiktoken 属**假精确**——算出的数与上游实际扣费对不上。改用保守上界估计：
+官方签名（已查 Context7 确认）：
+
+```python
+from langchain_core.messages import trim_messages
+
+trim_messages(
+    messages,
+    max_tokens=settings.context_token_budget,
+    token_counter="approximate",   # 见 §6.2
+    strategy="last",               # 从最近往前保留
+    start_on="human",              # 从完整的 user 消息开始，不切半轮
+    include_system=True,           # System Prompt 永不丢
+    allow_partial=False,           # 不切割单条消息
+)
+```
+
+`start_on="human"` + `allow_partial=False` 保证「成对丢弃、不丢半轮」；`include_system=True` 保证「System 永不裁」。**这两条规则 LangChain 已经内建，没有理由手搓。**
+
+### 6.2 计数方式：`'approximate'`，不引 tiktoken
+
+官方文档明确推荐 `token_counter="approximate"`（即 `count_tokens_approximately`）用于 hot path，且它是字符级估算而非 tiktoken 分词。
+
+这同时满足本项目的另一个约束：**DeepSeek 的中文分词口径与 tiktoken 不同，用 tiktoken 属假精确**——算出的数与上游实际扣费对不上。字符级估算宁可高估（安全方向：早裁不爆窗），且不引入额外依赖。
+
+### 6.3 两条 `trim_messages` 表达不了的规则，包一层补上
+
+`trim_messages` 只做「裁到预算内」，不提供**最少保留轮次**，也不会在**裁无可裁**时报错。因此在 `app/memory.py` 里包一层：
 
 ```
-CJK 表意字符（Unicode 范围 U+4E00–U+9FFF 等）  1 字 = 1 token
-其余字符                                       4 字符 = 1 token
+full     = [System] + 历史 + 本轮 user
+trimmed  = trim_messages(full, ...)
+
+# 规则 4：轮次下限优先于预算上限
+if 轮数(trimmed) < MIN_KEEP_TURNS:
+    trimmed = [System] + 最近 MIN_KEEP_TURNS 轮 + 本轮 user
+
+# 规则 5：连下限都塞不进去 → 报错，不静默截断
+if 估算token(trimmed) > CONTEXT_TOKEN_BUDGET and 轮数(trimmed) < MIN_KEEP_TURNS:
+    报 400，错误信息带上三个具体数字：预算 / 实际估算 / 最小保留轮次
 ```
 
-高估是安全方向：宁可早裁，不可爆窗。判定按 Unicode 区间，不按"是否在中文语境"——后者不可靠。
+**规则 4 与规则 5 的优先级是刻意的**：轮次下限优先于 token 上限——对话连续性比省 token 重要；但当两者不可兼得时**必须显式报错**，不允许静默降级成一段残破的上下文。
 
-### 6.2 裁剪规则（优先级从高到低）
-
-1. **System Prompt 永不裁剪**——丢了角色设定，客服退化为通用助手
-2. **本轮 user 消息永不裁剪**
-3. 从**最旧的完整轮次**开始丢弃；一轮 = user + assistant，**成对丢弃**，不丢半轮（丢半轮会让模型看到孤立的 assistant 回复）
-4. 无论如何**至少保留最近 `MIN_KEEP_TURNS` 轮**（默认 2）
-5. 若 System + 最小轮次 + 本轮 user **仍超预算** → **报错，不静默截断**
-
-### 6.3 写入侧的硬上限
+### 6.4 写入侧的硬上限
 
 `memory.append` 对每个会话强制上限 `SESSION_MAX_TURNS`（默认 50 轮）。超出时丢弃最旧的轮次。
 
 这是**独立于读取侧裁剪**的保护：进程内 dict 若无上限，长跑服务会持续泄漏内存。读取侧裁剪控制"送模型多少"，写入侧上限控制"存多少"。
 
-### 6.4 相关配置
+### 6.5 相关配置
 
 ```
 CONTEXT_TOKEN_BUDGET=4000
@@ -203,6 +235,7 @@ class IssueType(str, Enum):
     LOGISTICS = "物流"
     QUALITY   = "质量问题"
     INVOICE   = "发票"
+    COMPLAINT = "投诉"
     OTHER     = "其他"
 
 class AfterSalesInfo(BaseModel):
@@ -217,6 +250,7 @@ class AfterSalesInfo(BaseModel):
 
 - **`order_id` 必须可空**：用户经常不提订单号。强制必填会驱使模型**幻觉编造一个订单号**，比返回 `null` 危险得多。
 - **`issue_type` 必须含 `其他` 兜底**：没有兜底项，模型会把不匹配的诉求硬塞进最近的类（"发票"塞进"退款"），污染枚举分布。
+- **九个类，不是五个**：**物流**是电商售后最高频诉求之一（"快递三天没动"），**退货**与**退款**是两件事（退货是寄回商品，退款是退钱，客服流程不同），**投诉**是与诉求并列的独立分支。少任何一类，对应流量就会被硬塞进邻近的类。
 - **`expected_resolution` 用 `str` 不用枚举**：用户诉求是开放集合，枚举化必然丢信息。
 
 **调用方式**：`model.with_structured_output(AfterSalesInfo)`，method 走 `function_calling`（见 §12 待确认项）。
@@ -261,7 +295,7 @@ eval/
   run_prompt_probe.py         边界问题探针，断言不越界
 ```
 
-**`after_sales_samples.jsonl`**：每条 `{text, expected: {order_id, issue_type, expected_resolution}}`，覆盖全部 8 个枚举类，且必含以下刁钻样例：
+**`after_sales_samples.jsonl`**：每条 `{text, expected: {order_id, issue_type, expected_resolution}}`，覆盖全部 9 个枚举类，且必含以下刁钻样例：
 
 - 完全不提订单号（验证 `order_id` 返回 `null` 而非编造）
 - 一句话含两个诉求（验证枚举选择不漂移）
@@ -287,8 +321,9 @@ eval/
 | 参数错误（`session_id` / `message` 空或超长） | 400，**流开始前**返回 |
 | 会话不存在 | 不报错，按新会话创建 |
 | 上游 401 / 超时 / 断流 | SSE `event: error`。**流已开始，HTTP 状态码已无法更改** |
-| 结构化输出解析失败 | 500 + 返回模型原始输出，便于调试 |
-| 上下文超预算且无法裁剪 | 400 + 明确说明预算与最小保留轮次 |
+| `/api/extract` 上游失败（401 / 超时 / 断流） | **502** + JSON 错误体。这是非流式接口，状态码可用；502 Bad Gateway 比 500 更准确地表达"问题出在上游" |
+| 结构化输出解析失败（模型返回非法 JSON / 校验不过） | 500 + 返回模型原始输出，便于调试 |
+| 上下文超预算且无法裁剪 | 400 + 明确说明预算 / 实际估算 / 最小保留轮次三个数字 |
 | 客户端断连 | 存 user 消息 + 已生成的部分回复（见 §5.1） |
 
 ## 11. 交付物与演示命令
@@ -324,7 +359,7 @@ curl -N -X POST localhost:8000/api/chat \
 ```bash
 curl -X POST localhost:8000/api/extract \
   -H 'Content-Type: application/json' \
-  -d '{"message":"订单 2024051234 的鞋子尺码不对，我想换成大一码的"}'
+  -d '{"text":"订单 2024051234 的鞋子尺码不对，我想换成大一码的"}'
 ```
 
 **评估集**
@@ -349,6 +384,9 @@ uv run python eval/run_prompt_probe.py
 | 3 | DeepSeek 兼容端点的实际模型名 | 以 `.env` 实测通过的值为准写入文档 |
 | 4 | Python 3.12 下 LangChain 依赖能否解析 | 上报冲突，不自行改方案 |
 | 5 | Anthropic OpenAI 兼容端点（仅当需要切 Claude 时） | 退回 `langchain_anthropic`，改动局限在 `app/llm.py` |
+| 6 | `trim_messages(include_system=True)` 时，System 是否计入 `max_tokens` | 按实测结果校正 §6.3 的轮次下限判定基准 |
+| 7 | `trim_messages(allow_partial=False)` 且在最后一条消息本身就超预算时的返回行为 | 据此定 §6.3 规则 5 的判定条件（是"结果不含本轮 user"还是"返回空"） |
+| 8 | `count_tokens_approximately` 对中文的估算口径 | 若严重低估，改为传入自定义 `token_counter`（仍是字符级，不引 tiktoken） |
 
 ## 13. `.env` 模板
 
