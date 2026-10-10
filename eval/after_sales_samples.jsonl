@@ -1,0 +1,10 @@
+{"text": "订单 2024051234 的鞋子穿了两次就开胶了，我不想修了，直接退款吧", "expected": {"order_id": "2024051234", "issue_type": "退款", "expected_resolution": "直接退款"}}
+{"text": "订单 2024055678 我收到了但是不想要了，帮我走退货流程", "expected": {"order_id": "2024055678", "issue_type": "退货", "expected_resolution": "走退货流程"}}
+{"text": "订单 2024059012 的衣服尺码买小了，想换成大一码的", "expected": {"order_id": "2024059012", "issue_type": "换货", "expected_resolution": "换成大一码"}}
+{"text": "去年买的电饭锅按键失灵了，能不能帮我安排修一下", "expected": {"order_id": null, "issue_type": "维修", "expected_resolution": "安排维修"}}
+{"text": "我的快递三天没动了，一直卡在中转站，到底什么时候能到啊", "expected": {"order_id": null, "issue_type": "物流", "expected_resolution": "催一下物流，告知什么时候能到"}}
+{"text": "你们这个包做工也太差了吧，线头到处都是，皮还有一块划痕", "expected": {"order_id": null, "issue_type": "质量问题", "expected_resolution": "处理做工问题"}}
+{"text": "上个月买的那单麻烦给我开个增值税发票，抬头我发你", "expected": {"order_id": null, "issue_type": "发票", "expected_resolution": "开增值税发票"}}
+{"text": "你们客服工号 8823 那个态度太差了，问三句回一句，我要投诉他", "expected": {"order_id": null, "issue_type": "投诉", "expected_resolution": "投诉客服态度问题"}}
+{"text": "鞋开胶了，我要退全款", "expected": {"order_id": null, "issue_type": "退款", "expected_resolution": "退全款"}}
+{"text": "你们几点下班呀", "expected": {"order_id": null, "issue_type": "其他", "expected_resolution": "询问营业时间"}}
