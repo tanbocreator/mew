@@ -66,9 +66,9 @@ def test_null_order_id_is_preserved(extract_client, structured):
     assert resp.json()["order_id"] is None
 
 
-def test_blank_text_returns_422(extract_client):
-    """Review Focus #4。"""
-    assert extract_client.post("/api/extract", json={"text": "   "}).status_code == 422
+def test_blank_text_returns_400(extract_client):
+    """Review Focus #4。状态码按 spec §10 统一成 400，理由同 /api/chat。"""
+    assert extract_client.post("/api/extract", json={"text": "   "}).status_code == 400
 
 
 def test_upstream_failure_returns_502(extract_client, structured):

@@ -412,9 +412,13 @@ curl -X POST localhost:8000/api/extract \
 
 **评估集**
 
+必须用 `-m` 形式。非打包布局下按路径运行脚本，`sys.path[0]` 是脚本所在目录
+`eval/`，`import app` 会直接 `ModuleNotFoundError`。
+
 ```bash
-uv run python eval/run_extraction_eval.py
-uv run python eval/run_prompt_probe.py
+uv run python -m eval.run_extraction_eval   # 提取准确率，≥90% 则退出码 0
+uv run python -m eval.run_prompt_probe      # System Prompt 硬边界
+uv run python -m eval.run_chat_eval         # 验收 1（流式）与验收 2（多轮）
 ```
 
 **页面**：浏览器打开 `http://localhost:8000/`

@@ -44,9 +44,14 @@ def test_second_turn_sees_first_turn(client, fake_model, store):
     assert [m.content for m in second[1:-1]] == ["我要退货", "您好"]
 
 
-def test_blank_message_returns_422(client):
+def test_blank_message_returns_400(client):
+    """spec §10：参数错误返 **400**（不是 FastAPI 默认的 422）。
+
+    「请求在流开始前被拒」只有一种状态码，客户端的处理分支不必去区分
+    400 和 422 这两件同一件事。
+    """
     resp = client.post("/api/chat", json={"session_id": "s1", "message": ""})
-    assert resp.status_code == 422
+    assert resp.status_code == 400
 
 
 def test_overflow_returns_400_not_sse(client, monkeypatch):

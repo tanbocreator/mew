@@ -126,7 +126,7 @@ function bubble(role, text) {
 }
 
 /** 把一段 SSE 文本喂进解析器，返回尚未收完的残余。 */
-function feed(buffer, el) {
+function feed(buffer, el, caret) {
   const frames = buffer.split("\n\n");
   const rest = frames.pop();               // 最后一段可能只收了一半
   for (const frame of frames) {
@@ -136,19 +136,24 @@ function feed(buffer, el) {
       if (line.startsWith("event: ")) event = line.slice(7);
       else if (line.startsWith("data: ")) data += line.slice(6);
     }
-    handle(event, data, el);
+    handle(event, data, el, caret);
   }
   return rest;
 }
 
-function handle(event, data, el) {
+function handle(event, data, el, caret) {
   const payload = JSON.parse(data);
   if (event === "token") {
-    el.textContent += payload.text;        // 逐 token 追加——这就是流式的可见证据
+    // 逐 token 追加——这就是流式的可见证据。
+    // 必须用 appendChild(文本节点) 而不是 `textContent +=`：后者会整体
+    // 替换子节点，把光标连同已渲染的文字一起销毁，长回复看上去就像卡住了。
+    el.appendChild(document.createTextNode(payload.text));
   } else if (event === "error") {
     el.classList.add("error");
-    el.textContent += (el.textContent ? "\n" : "") + "出错了：" + payload.message;
+    const lead = el.textContent ? "\n" : "";
+    el.appendChild(document.createTextNode(lead + "出错了：" + payload.message));
   }
+  el.appendChild(caret);                   // appendChild 会移动已有节点，光标恒在末尾
   log.scrollTop = log.scrollHeight;
 }
 
@@ -198,10 +203,10 @@ async function send() {
       if (done) break;
       const chunk = decoder.decode(value, { stream: true });  // stream: 多字节字符可能被切断
       buffer += chunk;
-      if (thinking.isConnected) { thinking.remove(); replyEl.appendChild(caret); }
-      buffer = feed(buffer, replyEl);
+      if (thinking.isConnected) thinking.remove();
+      buffer = feed(buffer, replyEl, caret);
     }
-    feed(buffer + "\n\n", replyEl);        // 收尾：把残余当完整帧再喂一次
+    feed(buffer + "\n\n", replyEl, caret);  // 收尾：把残余当完整帧再喂一次
   } catch (err) {
     replyEl.classList.add("error");
     replyEl.textContent += (replyEl.textContent ? "\n" : "") + "连接中断：" + err.message;
