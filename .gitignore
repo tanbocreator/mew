@@ -15,3 +15,6 @@ __pycache__/
 
 # 评估集跑批输出
 eval/results/
+
+# 子代理执行计划的临时工作区（ledger / 任务简报 / 评审包）
+.superpowers/
