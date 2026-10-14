@@ -42,5 +42,25 @@ class Settings(BaseSettings):
     max_sessions: int = 1000
     session_ttl_seconds: int = 3600
 
+    # ── 数据库（Docker 里的 MySQL，spec §13）──
+    # db_password 默认空串是刻意的：不给假默认。没配就是连不上，
+    # 配置错误应该当场暴露成连接失败，而不是拿一个假口令去撞库。
+    db_host: str = "192.168.172.130"
+    db_port: int = 3306
+    db_user: str = "root"
+    db_password: str = ""
+    db_name: str = "mew"
+
+    # ── 工具 ──
+    # 只对超时和工具内部异常重试（spec §6.3）。mock 工具不会超时，
+    # 这条是给将来接真实系统 API 留的位置——真实接口才是会抖的那个。
+    tool_timeout_seconds: float = 5
+    tool_max_retries: int = 1
+
+    # ── 会话历史 ──
+    # 从库里读回多少条参与裁剪（spec §7.5）。条数必须在 SQL 侧限死：
+    # 内存版的历史本来就有上限，全量读回等于把这个上限搬到了 DB 侧。
+    history_read_limit: int = 40
+
 
 settings = Settings()
