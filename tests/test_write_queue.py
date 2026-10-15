@@ -1,4 +1,4 @@
-"""WriteQueue：SSE 生成器不再 await 之后，消息还能落库的那条路（spec §7.3）。
+"""WriteQueue：SSE 生成器不再 await 之后，消息还能落库的那条路（spec §4.5）。
 
 不打真上游、不连真库：队列唯一的外部依赖是一个 session 工厂，夹具给的
 SQLite 工厂与生产工厂同构（`expire_on_commit=False`），走的全是生产代码路径。
@@ -79,12 +79,19 @@ async def test_enqueue_drops_when_full_and_keeps_running(sqlite_session_factory)
     cid = await make_conversation(sqlite_session_factory)
 
     q = WriteQueue(sqlite_session_factory, maxsize=1)
-    # 先不 start()：没有 worker 消费，第二条必然撞满
+    # 先不 start()：没有 worker 消费，第一条就把它占满了
     q.enqueue([MessageRow(cid, "user", "第一条", None, None)])
-    q.enqueue([MessageRow(cid, "user", "第二条", None, None)])
-    q.enqueue([MessageRow(cid, "user", "第三条", None, None)])
+    q.enqueue([MessageRow(cid, "user", "第二条", None, None)])  # 丢 1 条
+    q.enqueue(
+        [
+            MessageRow(cid, "user", "第三条", None, None),
+            MessageRow(cid, "user", "第四条", None, None),
+        ]
+    )  # 丢 2 条
 
-    assert q.dropped == 2, "dropped 记的是消息条数，不是批次数"
+    # 期望 3 而不是 2：钉住「记的是消息条数」。按批次记会得到 2——
+    # 每批都只有 1 条的话两种语义算出来一样，那就不叫钉住了。
+    assert q.dropped == 3
 
     # 丢过之后队列还得能用：起 worker，先前留下的那条照常落库
     q.start()
