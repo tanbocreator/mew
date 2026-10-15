@@ -5,6 +5,7 @@ description = "电商智能客服系统"
 requires-python = ">=3.12"
 dependencies = [
     "aiomysql>=0.3.2",
+    "cryptography>=50.0.2",
     "fastapi>=0.143.0",
     "langchain>=1.4.4",
     "langchain-openai>=1.7.0",

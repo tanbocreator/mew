@@ -27,6 +27,16 @@ EXPECTED_VERSION = "8.0.46"
 
 
 async def main() -> None:
+    try:
+        await _run_checks()
+    finally:
+        # 退出前把池里的连接收掉：不 dispose 的话，解释器退出时 aiomysql
+        # 连接在事件循环关闭之后才被 GC，__del__ 里补刀 close 会炸
+        # "Event loop is closed"（实测踩到过，输出很脏）。
+        await engine.dispose()
+
+
+async def _run_checks() -> None:
     print(
         f"[config]    host={settings.db_host}:{settings.db_port} "
         f"user={settings.db_user} db={settings.db_name}"
