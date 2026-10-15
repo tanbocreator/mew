@@ -1,0 +1,109 @@
+"""WriteQueue：SSE 生成器不再 await 之后，消息还能落库的那条路（spec §7.3）。
+
+不打真上游、不连真库：队列唯一的外部依赖是一个 session 工厂，夹具给的
+SQLite 工厂与生产工厂同构（`expire_on_commit=False`），走的全是生产代码路径。
+
+两条测试纪律：
+1. **不用 `sleep` 等落库**——靠 `drain()` 收敛，睡眠会让测试时快时慢还偶发红。
+2. 断言看**库里的行**（真行为），不看队列内部计数（实现细节）。
+"""
+
+import pytest
+from sqlalchemy import func, select
+
+from app.models import Message
+from app.repositories.conversations import create_conversation
+from app.repositories.messages import MessageRow, append_many
+from app.write_queue import WriteQueue
+
+
+async def count_messages(factory, conversation_id: int) -> int:
+    async with factory() as session:
+        return await session.scalar(
+            select(func.count())
+            .select_from(Message)
+            .where(Message.conversation_id == conversation_id)
+        )
+
+
+async def make_conversation(factory) -> int:
+    async with factory() as session:
+        return await create_conversation(session, user_id="u-queue-test")
+
+
+@pytest.mark.asyncio
+async def test_enqueue_persists_rows(sqlite_session_factory):
+    cid = await make_conversation(sqlite_session_factory)
+
+    q = WriteQueue(sqlite_session_factory, maxsize=10)
+    q.start()
+    q.enqueue([MessageRow(cid, "assistant", "你好", None, None)])
+    await q.drain()
+
+    assert await count_messages(sqlite_session_factory, cid) == 1
+
+
+@pytest.mark.asyncio
+async def test_worker_survives_repository_error(monkeypatch, sqlite_session_factory):
+    """单批失败不能弄死 worker，后续批次照常落库。
+
+    这不是理论风险：真库抖一下、约束冲突一次，worker 若就此退出，
+    这一整轮之后的写入全部无声消失，而调用方早已返回 200。
+    """
+    cid = await make_conversation(sqlite_session_factory)
+
+    calls = {"n": 0}
+
+    async def flaky(session, rows):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("模拟落库失败")
+        await append_many(session, rows)
+
+    # 打的是 write_queue 模块里的名字，仓储本身不动
+    monkeypatch.setattr("app.write_queue.append_many", flaky)
+
+    q = WriteQueue(sqlite_session_factory, maxsize=10)
+    q.start()
+    q.enqueue([MessageRow(cid, "user", "第一批", None, None)])
+    q.enqueue([MessageRow(cid, "user", "第二批", None, None)])
+    await q.drain()
+
+    assert calls["n"] == 2, "第二批应该真的又走了一次落库"
+    assert await count_messages(sqlite_session_factory, cid) == 1, "只有第二批该进库"
+
+
+@pytest.mark.asyncio
+async def test_enqueue_drops_when_full_and_keeps_running(sqlite_session_factory):
+    """队列满就丢弃并记账，不抛——调用方在 finally 里，抛了没人接。"""
+    cid = await make_conversation(sqlite_session_factory)
+
+    q = WriteQueue(sqlite_session_factory, maxsize=1)
+    # 先不 start()：没有 worker 消费，第二条必然撞满
+    q.enqueue([MessageRow(cid, "user", "第一条", None, None)])
+    q.enqueue([MessageRow(cid, "user", "第二条", None, None)])
+    q.enqueue([MessageRow(cid, "user", "第三条", None, None)])
+
+    assert q.dropped == 2, "dropped 记的是消息条数，不是批次数"
+
+    # 丢过之后队列还得能用：起 worker，先前留下的那条照常落库
+    q.start()
+    await q.drain()
+    assert await count_messages(sqlite_session_factory, cid) == 1
+
+
+@pytest.mark.asyncio
+async def test_drain_flushes_pending_before_returning(sqlite_session_factory):
+    """drain 返回时，之前投进去的必须全在库里。"""
+    cid = await make_conversation(sqlite_session_factory)
+
+    # maxsize 必须大于「同步投递的批次总数」：worker 只在 await 点推进，
+    # 下面这段循环期间它一次都跑不了，队列满了就会按设计丢弃（见上一条测试）。
+    # 生产给的是 1000，离这种规模的突发很远。
+    q = WriteQueue(sqlite_session_factory, maxsize=100)
+    q.start()
+    for i in range(20):
+        q.enqueue([MessageRow(cid, "user", f"第{i}条", None, None)])
+    await q.drain()
+
+    assert await count_messages(sqlite_session_factory, cid) == 20
