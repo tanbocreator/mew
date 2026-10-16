@@ -1,0 +1,154 @@
+"""工具执行的外壳：超时、重试、错误回灌（spec §6.2-6.4）。
+
+编排层只管"调哪个工具、拿回来的话怎么回灌"，超时重试和失败文案都在这里。
+放在一处的理由是**失败必须变成话**：工具挂了要回灌一条人话给模型，
+让它组织一个诚实的回答，而不是留个空结果让模型拿常识去补（spec §6.4）。
+"""
+
+import asyncio
+import json
+import time
+from contextvars import ContextVar, Token
+from dataclasses import dataclass
+from typing import Any
+
+from langchain_core.tools import BaseTool
+from pydantic import ValidationError
+
+from app.config import settings
+
+# 当前会话 id。`create_ticket` 要拿它建工单、把会话置「已转人工」（spec §6.5），
+# 但它**不能进工具签名**——进了就会出现在 JSON Schema 里，模型会开始给它编值。
+# contextvar 而不是模块级全局：同一进程里并发处理多个会话，全局变量会被
+# 后一个请求覆盖掉前一个，而那正是"工单挂到了别人会话上"。
+current_conversation_id: ContextVar[int | None] = ContextVar(
+    "current_conversation_id", default=None
+)
+
+
+def set_current_conversation(conversation_id: int) -> Token:
+    """设置当前会话，返回的 token 用来在 finally 里还原。
+
+    返回 token 而不是提供 reset 函数：调用方必须在 finally 里 reset，
+    否则同一个 task 复用时会话 id 会串到下一轮（spec §6.5）。
+    """
+    return current_conversation_id.set(conversation_id)
+
+
+@dataclass(frozen=True)
+class ToolOutcome:
+    """一次工具执行的结果，成功失败都长这样（失败也是要回灌的内容）。"""
+
+    tool_call_id: str
+    name: str
+    ok: bool
+    content: str
+    elapsed_ms: int
+
+
+def _as_text(content: Any) -> str:
+    """把工具返回的内容拍成字符串。
+
+    `@tool` 对 dict 返回值已经做了 JSON 编码（中文不转义），直接用它；
+    这条分支是给返回 list 之类没被自动编码的情况兜底。
+    """
+    if isinstance(content, str):
+        return content
+    return json.dumps(content, ensure_ascii=False)
+
+
+def _render_validation_error(exc: ValidationError) -> str:
+    """把 pydantic 的报错压成一句模型能用的话。
+
+    只保留"哪个字段、为什么"，不搬 pydantic 那句英文原文和它那行文档链接
+    ——这段话是要回灌给模型的，链接对它没有意义，字段名才是它要改的东西。
+    """
+    problems = []
+    for err in exc.errors():
+        # loc 是 ('order_id',) 或 ('item', 0, 'name') 这样的元组
+        field = ".".join(str(part) for part in err["loc"]) or "参数"
+        problems.append(f"{field}（{err['msg']}）")
+    return "参数不合法：" + "、".join(problems)
+
+
+async def run_tool(tool: BaseTool, tool_call: dict) -> ToolOutcome:
+    """执行一次工具调用，失败也返回 `ToolOutcome`（`ok=False`）。
+
+    **不抛异常的例外只有一个：`asyncio.CancelledError`。** 它继承自
+    `BaseException`，所以下面的 `except Exception` 天然漏得过去——但这条
+    不是巧合，是选 `Exception` 而不是 `BaseException` 的理由。客户端断连时
+    `wait_for` 会把取消传播进来，必须继续往上抛：把它吞成一条"工具失败"
+    回灌给模型，用户重连后就会看到一句从没发生过的"查询失败"。
+
+    两类失败的处理刻意不同（spec §6.2 / §6.3）：
+    - **参数校验失败不重试**：同样的参数重试一百次还是同样的结果，
+      重试只是把确定的失败拖成慢的失败。直接回灌，让模型改参数重问。
+    - **超时与执行期异常重试**到 `tool_max_retries`：这些是"抖一下就好"的
+      那一类，将来接上真实系统 API 才有意义（mock 不会抖）。
+    """
+    tool_call_id = tool_call.get("id") or ""
+    started = time.perf_counter()
+    attempts = 1 + max(0, settings.tool_max_retries)
+    last_exc: Exception | None = None
+
+    for _ in range(attempts):
+        try:
+            message = await asyncio.wait_for(
+                tool.ainvoke(tool_call), timeout=settings.tool_timeout_seconds
+            )
+        except ValidationError as exc:
+            return ToolOutcome(
+                tool_call_id=tool_call_id,
+                name=tool.name,
+                ok=False,
+                # 补一句"请重新调用"：回灌的内容越明确，模型越不容易
+                # 拿常识凑答案——它会照着重来，而不是转头编一个订单状态。
+                content=f"{_render_validation_error(exc)}。请修正参数后重新调用这个工具。",
+                elapsed_ms=_elapsed_ms(started),
+            )
+        except Exception as exc:
+            last_exc = exc
+        else:
+            return ToolOutcome(
+                tool_call_id=tool_call_id,
+                name=tool.name,
+                ok=True,
+                content=_as_text(message.content),
+                elapsed_ms=_elapsed_ms(started),
+            )
+
+    assert last_exc is not None  # attempts >= 1，循环至少跑过一次
+    return ToolOutcome(
+        tool_call_id=tool_call_id,
+        name=tool.name,
+        ok=False,
+        content=_render_failure(tool.name, last_exc, attempts),
+        elapsed_ms=_elapsed_ms(started),
+    )
+
+
+def _elapsed_ms(started: float) -> int:
+    """整段耗时，含重试。
+
+    含重试才是用户实际等掉的时间；只算最后一次会让 SSE 状态帧上的数字
+    和用户看到的延迟对不上。
+    """
+    return int((time.perf_counter() - started) * 1000)
+
+
+def _render_failure(tool_name: str, exc: Exception, attempts: int) -> str:
+    """失败文案也是给模型读的（spec §6.4）。
+
+    三类信息缺一不可：**哪个工具**失败了、**为什么**（超时还是报错）、
+    以及"别猜"。少了最后一句，模型很容易把失败当成"查到了空结果"，
+    然后用自己的常识把订单状态补上——那是 ch01 花了整章按住的幻觉。
+    """
+    if isinstance(exc, TimeoutError):
+        reason = f"查询超时（超过 {settings.tool_timeout_seconds} 秒）"
+    else:
+        reason = f"执行出错（{type(exc).__name__}）"
+    retried = f"，已重试 {attempts - 1} 次" if attempts > 1 else ""
+    return (
+        f"工具 {tool_name} {reason}{retried}。"
+        f"这项信息这次没有查到，请如实告诉用户暂时查不到，不要凭常识推测。"
+    )
