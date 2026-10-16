@@ -9,11 +9,20 @@
 
 from langchain_core.tools import BaseTool
 
+from app.tools.faq import query_faq
 from app.tools.logistics import query_logistics
 from app.tools.order import query_order
 from app.tools.product import query_product
+from app.tools.ticket import create_ticket
 
-# 顺序即模型看到的顺序。放最前面的两个是演示里最常走的路径。
-ALL_TOOLS: list[BaseTool] = [query_order, query_logistics, query_product]
+# 顺序即模型看到的顺序。前两个是演示里最常走的路径，`create_ticket`
+# 放最后收尾——它是个有副作用的工具，排前面会让模型更容易顺手建单。
+ALL_TOOLS: list[BaseTool] = [
+    query_order,
+    query_logistics,
+    query_faq,
+    query_product,
+    create_ticket,
+]
 
 TOOLS_BY_NAME: dict[str, BaseTool] = {tool.name: tool for tool in ALL_TOOLS}
