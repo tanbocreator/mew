@@ -5,11 +5,14 @@
 - **验收 2（多轮续上下文）**：连发两轮，断言第二轮发给上游的消息列表里
   同时含有第一轮的 user 与 assistant 原文。
 
-这里**复用 `build_context`**（与 `app/routers/chat.py` 的 `_context_dep` 同一份
-逻辑），而不是自己拼消息列表：自己拼的话，测的是脚本的拼法，不是服务的拼法。
+这里**复用 `rows_to_langchain` + `build_context`**（与 `app/routers/chat.py` 的
+`_turn_dep` 同一份逻辑），而不是自己拼消息列表：自己拼的话，测的是脚本的拼法，
+不是服务的拼法。
 
-不经过 HTTP。curl 那三条端到端命令在 Task 8 的 Step 5 单独跑，这里要的是
-"上游到底收到了什么"，走 HTTP 反而看不见。
+**本脚本不打库**（那是 `eval/run_tool_eval.py` 的活），所以消息行是就地攒的
+`MessageRow`——形状与 `recent()` 读回来的完全一致，走的还原与裁剪是生产代码。
+也因此 spec §8 那张变更表里"补 `user_id`"对本脚本**不适用**：它不经过 HTTP，
+没有请求体。真要走 HTTP 的端到端验收在 Task 8 的 curl 与 Task 11 里。
 
 运行方式：`uv run python -m eval.run_chat_eval`
 """
@@ -22,14 +25,18 @@ from langchain_core.messages import HumanMessage
 
 from app.config import settings
 from app.llm import get_chat_model
-from app.memory import SessionStore, build_context
+from app.memory import build_context, rows_to_langchain
 from app.prompts.customer_service import (
     DEFAULT_BRAND_NAME,
     DEFAULT_BUSINESS_SCOPE,
     render_system_message,
 )
+from app.repositories.messages import MessageRow
 
 SESSION_ID = "eval-chat"
+# 就地攒的行要有个 conversation_id 才构造得出来。这里没有库，随便给一个，
+# 它不参与任何逻辑——`rows_to_langchain` 只按 role 分派。
+CONVERSATION_ID = 0
 FIRST = "我上周买的鞋子想退"
 SECOND = "对，尺码不对"
 
@@ -60,20 +67,17 @@ async def _stream(model, messages) -> tuple[str, int, float]:
 
 async def main() -> int:
     model = get_chat_model()
-    store = SessionStore(
-        max_turns=settings.session_max_turns,
-        max_sessions=settings.max_sessions,
-        ttl_seconds=settings.session_ttl_seconds,
-    )
     system = render_system_message(
         brand_name=DEFAULT_BRAND_NAME, business_scope=DEFAULT_BUSINESS_SCOPE
     )
+    # 本轮之前的所有消息行，形状与 recent() 读回来的完全一致
+    rows: list[MessageRow] = []
 
     failures: list[str] = []
 
     def context_for(text: str):
         return build_context(
-            store.history(SESSION_ID),
+            rows_to_langchain(rows),
             text,
             system_prompt=system.content,
             budget=settings.context_token_budget,
@@ -93,7 +97,10 @@ async def main() -> int:
     elif first_at > FIRST_TOKEN_WARN_SECONDS:
         print(f"  （提醒：首 token {first_at:.2f}s 偏慢，但不算失败）")
 
-    store.append(SESSION_ID, FIRST, reply)
+    rows += [
+        MessageRow(CONVERSATION_ID, "user", FIRST, None, None),
+        MessageRow(CONVERSATION_ID, "assistant", reply, None, None),
+    ]
 
     # ── 第二轮：先验上下文，再问 ──
     print("\n" + "=" * 56)

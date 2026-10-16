@@ -1,9 +1,11 @@
 """FastAPI 应用装配。
 
-只做装配：建 app、挂路由、加健康检查、把聊天页放到根路径。
-业务逻辑都在 `app/routers/` 下面。
+只做装配：建 app、挂路由、加健康检查、把聊天页放到根路径，外加进程级资源
+（写队列与数据库引擎）的起停。业务逻辑都在 `app/routers/` 下面。
 """
 
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI, Request
@@ -12,13 +14,37 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
+from app.db import async_session_factory, engine
 from app.routers import chat, extract
+from app.write_queue import WriteQueue
 
 # 用 __file__ 定位而不是相对路径：相对路径依赖启动时的工作目录，
 # 从别的目录起 uvicorn 就会 404，而那个错很难一眼看出来。
 STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
 
-app = FastAPI(title="Mew help 智能客服", version="0.1.0")
+
+@asynccontextmanager
+async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    """进程级资源的起停：写队列 + 数据库引擎。
+
+    **关闭顺序是"先 drain 再 dispose"，不能反。** 反过来的话，队列里最后几条
+    会对着一个已经关掉的引擎写，丢得无声无息——spec §4.5 专门为这件事写了
+    "进程退出要 drain"。
+
+    用 `try/finally` 而不是把清理直接写在 `yield` 后面：lifespan 里抛异常时，
+    yield 之后的代码会被跳过，而那种时候恰恰最需要把已入队的东西落下去。
+    """
+    queue = WriteQueue(async_session_factory)
+    queue.start()
+    app.state.write_queue = queue
+    try:
+        yield
+    finally:
+        await queue.drain()
+        await engine.dispose()
+
+
+app = FastAPI(title="Mew help 智能客服", version="0.1.0", lifespan=lifespan)
 app.include_router(chat.router)
 app.include_router(extract.router)
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")

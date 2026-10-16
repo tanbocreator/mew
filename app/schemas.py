@@ -61,6 +61,11 @@ class ChatRequest(BaseModel):
     """POST /api/chat 请求体。"""
 
     session_id: str = Field(min_length=1, max_length=64)
+    # 必填，不给"anonymous"之类的默认值（spec §5.1）：conversations.user_id
+    # 是 NOT NULL，兜底默认值会让"页面忘了传"变成查不出来的静默错误——
+    # 落库的每一行都写着 anonymous，而没人知道是漏传还是真是匿名用户。
+    # 必填的话，漏传当场就是 400。
+    user_id: str = Field(min_length=1, max_length=64)
     message: Message
 
 

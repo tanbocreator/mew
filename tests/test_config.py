@@ -20,7 +20,6 @@ def test_settings_context_defaults():
     assert s.llm_temperature == 0.3
     assert s.context_token_budget == 4000
     assert s.min_keep_turns == 2
-    assert s.session_max_turns == 50
 
 
 def test_settings_session_caps_defaults():

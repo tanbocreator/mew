@@ -35,10 +35,13 @@ class Settings(BaseSettings):
     context_token_budget: int = 4000
     min_keep_turns: int = 2
 
-    # 会话内存的两道上限，缺一不可（spec §6.4）：前者挡"同一个会话聊太久"，
-    # 后两者挡"调用方不停传新的 session_id"。按 50KB/会话估算，
+    # 会话内存的两道上限，缺一不可（spec §6.4）：前者挡"调用方不停传新的
+    # session_id"，后者挡"会话建了就再也不回来"。按 50KB/会话估算，
     # 1000 个会话 ≈ 50MB，是单进程能稳住的量级。
-    session_max_turns: int = 50
+    #
+    # ch01 还有第三道 SESSION_MAX_TURNS（单会话历史在内存里的条数上限），
+    # ch02 起历史搬进了 messages 表、内存里只留一个 conversation_id，
+    # 那道上限改由 history_read_limit 在 SQL 侧管——同一个攻击面，换了地方设防。
     max_sessions: int = 1000
     session_ttl_seconds: int = 3600
 
