@@ -85,6 +85,12 @@ async def run_tool(tool: BaseTool, tool_call: dict) -> ToolOutcome:
       重试只是把确定的失败拖成慢的失败。直接回灌，让模型改参数重问。
     - **超时与执行期异常重试**到 `tool_max_retries`：这些是"抖一下就好"的
       那一类，将来接上真实系统 API 才有意义（mock 不会抖）。
+
+    `tool_call` 必须是**完整的 LangChain ToolCall**——`name` / `args` / `id`
+    之外还要有 `"type": "tool_call"`。缺了 `type` 它会被当成**裸参数 dict**
+    解析，报错是「order_id（Field required）」这种指向错误方向的话，回灌给
+    模型它就开始瞎改参数。编排从 `accumulated.tool_calls` 拿到的天然带这个
+    字段，手搓调用（如将来的 Agent 循环）要自己补上。
     """
     tool_call_id = tool_call.get("id") or ""
     started = time.perf_counter()

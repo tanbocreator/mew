@@ -10,10 +10,14 @@ ch02 起聊天入口接了真库。这里的接法是**真 SQLite + 真仓储**�
 `test_repositories_*.py` 覆盖。
 """
 
+from contextlib import asynccontextmanager
+
+import json
+
 import httpx
 import pytest
 import pytest_asyncio
-from langchain_core.messages import AIMessageChunk
+from langchain_core.messages import AIMessageChunk, ToolMessage
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
@@ -33,12 +37,25 @@ from app.write_queue import WriteQueue
 
 
 class FakeChatModel:
-    """按预置 token 列表流式吐字；记录收到的消息供断言。"""
+    """按预置 token 列表流式吐字；记录收到的消息供断言。
+
+    它**不是** `BaseChatModel` 的子类，只实现编排真正用到的那两个方法
+    （`bind_tools` / `astream`）。假模型的职责是"吐真的 `AIMessageChunk`"，
+    不是"冒充完整的 LangChain 模型"——后者会把测试绑到 LangChain 的
+    内部接口上，升级一次就红一片，而红的都不是我们的代码。
+    """
 
     def __init__(self, tokens=("您", "好"), error: Exception | None = None):
         self.tokens = tokens
         self.error = error
         self.received = []
+        # 每次 bind_tools 记一笔：编排的"第二轮必须摘掉工具"（spec §7.3）
+        # 是本章最硬的一条保证，而它只体现在"绑了几次、第几轮没绑"上。
+        self.bindings: list[list] = []
+
+    def bind_tools(self, tools):
+        self.bindings.append(list(tools))
+        return self
 
     async def astream(self, messages, **kwargs):
         self.received.append(messages)
@@ -46,6 +63,90 @@ class FakeChatModel:
             yield AIMessageChunk(content=t)
         if self.error:
             raise self.error
+
+
+class FakeToolModel(FakeChatModel):
+    """会调工具的第二代假模型：第一轮吐工具调用，第二轮吐答案。
+
+    按**收到的消息里有没有 `ToolMessage`** 决定自己在第几轮，而不是数
+    `astream` 被调了几次——这样"第二轮确实带上了工具结果"也顺带被验了，
+    而不是只验了"调了两次"。
+
+    工具调用**按真上游的分片形状吐**（spec §12 条 2 实测）：`name` / `id`
+    只出现在第一片，后续片子的 `name`/`id` 全是 `None`、`args` 是字符串
+    碎片。编排放一起直接当完整调用用的话，这些测试就会红——那正是要钉的。
+    """
+
+    # 默认那一轮就调一次 query_order，args 12 个字符、按 4 个一片切开，
+    # 保证分片是**多片**的——只有一片的话，累加逻辑写错也看不出来。
+    DEFAULT_CALLS = (("query_order", '{"order_id": "1001"}', "call_abc"),)
+
+    def __init__(
+        self,
+        tool_calls=DEFAULT_CALLS,
+        preamble=(),
+        answer=("您的订单", "已发货"),
+        answer_error: Exception | None = None,
+        **kwargs,
+    ):
+        super().__init__(**kwargs)
+        self.tool_calls = tool_calls
+        self.preamble = preamble
+        self.answer = answer
+        # 只在**第二轮**抛的异常。`error`（父类的）是第一轮抛的——断连测试
+        # 要分别覆盖"工具还没跑就断了"和"工具跑完、第二轮吐字时断了"，
+        # 而这两件事的落库后果完全不同。
+        self.answer_error = answer_error
+
+    def _first_round_chunks(self):
+        for t in self.preamble:
+            yield AIMessageChunk(content=t)
+        if not self.tool_calls:
+            # 没调工具 → 第一轮吐的就是最终回答（真实模型就是这样，
+            # 这一轮只有一个 round）。
+            for t in self.answer:
+                yield AIMessageChunk(content=t)
+            return
+        for index, (name, args, call_id) in enumerate(self.tool_calls):
+            pieces = [args[i : i + 4] for i in range(0, len(args), 4)] or [""]
+            yield AIMessageChunk(
+                content="",
+                tool_call_chunks=[
+                    {
+                        "name": name,
+                        "args": pieces[0],
+                        "id": call_id,
+                        "index": index,
+                        "type": "tool_call_chunk",
+                    }
+                ],
+            )
+            for piece in pieces[1:]:
+                yield AIMessageChunk(
+                    content="",
+                    tool_call_chunks=[
+                        {
+                            "name": None,
+                            "args": piece,
+                            "id": None,
+                            "index": index,
+                            "type": "tool_call_chunk",
+                        }
+                    ],
+                )
+
+    async def astream(self, messages, **kwargs):
+        self.received.append(messages)
+        if any(isinstance(m, ToolMessage) for m in messages):
+            for t in self.answer:
+                yield AIMessageChunk(content=t)
+            if self.answer_error:
+                raise self.answer_error
+        else:
+            for chunk in self._first_round_chunks():
+                yield chunk
+            if self.error:
+                raise self.error
 
 
 @pytest.fixture
@@ -130,7 +231,39 @@ async def conversation_count(factory) -> int:
 
 
 @pytest_asyncio.fixture
-async def client(fake_model, store, sqlite_session_factory, write_queue):
+async def _wired_client(store, sqlite_session_factory, write_queue):
+    """给 `client` / `client_with_tools` 共用的接线。
+
+    做成异步上下文管理器而不是 fixture 里的重复代码：两个 client 夹具
+    唯一的区别是注入哪个假模型，接线本身（尤其是那个
+    `dependency_overrides.clear()`）必须只有一份——漏了清理，后面所有
+    测试都会拿到上一只 client 的模型，而症状是"莫名其妙全绿"。
+    """
+
+    @asynccontextmanager
+    async def _make(model):
+        async def session_override():
+            async with sqlite_session_factory() as session:
+                yield session
+
+        app.dependency_overrides[get_chat_model] = lambda: model
+        app.dependency_overrides[get_session_store] = lambda: store
+        app.dependency_overrides[get_session] = session_override
+        app.dependency_overrides[get_write_queue] = lambda: write_queue
+        try:
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(
+                transport=transport, base_url="http://test"
+            ) as c:
+                yield c
+        finally:
+            app.dependency_overrides.clear()
+
+    return _make
+
+
+@pytest_asyncio.fixture
+async def client(fake_model, _wired_client):
     """走真 ASGI 应用、真 SQLite、真仓储，只注入模型与写队列。
 
     用 `httpx.AsyncClient` 而不是 `TestClient`：后者把应用跑在自己的线程和
@@ -141,17 +274,34 @@ async def client(fake_model, store, sqlite_session_factory, write_queue):
     根本不存在，`get_write_queue` 必须 override（这里就是）。lifespan 的
     起停本身另用真进程验，见 Task 5 Step 6 的 `--reload` 实测。
     """
-
-    async def session_override():
-        async with sqlite_session_factory() as session:
-            yield session
-
-    app.dependency_overrides[get_chat_model] = lambda: fake_model
-    app.dependency_overrides[get_session_store] = lambda: store
-    app.dependency_overrides[get_session] = session_override
-    app.dependency_overrides[get_write_queue] = lambda: write_queue
-
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as c:
+    async with _wired_client(fake_model) as c:
         yield c
-    app.dependency_overrides.clear()
+
+
+@pytest_asyncio.fixture
+async def client_with_tools(_wired_client):
+    """同上，但模型是**会调工具的**那只。
+
+    单独一个夹具而不是给 `client` 加个开关：工具轮的断言（事件序列、落库
+    四条、第二轮没绑工具）全都长在"这一轮确实调了工具"这个前提上，读者
+    一眼就该看出这个文件里哪些用例走的是工具链。
+    """
+    async with _wired_client(FakeToolModel()) as c:
+        yield c
+
+
+def sse_events(text: str) -> list[tuple[str, dict]]:
+    """把 SSE 原始文本解成 `[(event, data), ...]`。
+
+    走真 HTTP 响应体而不是直接驱动 `_stream_reply`：事件名、JSON 编码、
+    帧间空行这几件事都发生在序列化那一层，只测生成器就漏掉了它们——
+    而 ch01 踩过的"dict 被双重 JSON 编码"正是发生在那里。
+    """
+    events: list[tuple[str, dict]] = []
+    name = None
+    for line in text.splitlines():
+        if line.startswith("event:"):
+            name = line[len("event:") :].strip()
+        elif line.startswith("data:"):
+            events.append((name, json.loads(line[len("data:") :].strip())))
+    return events

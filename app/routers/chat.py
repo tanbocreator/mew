@@ -1,4 +1,4 @@
-"""`POST /api/chat`：SSE 流式对话 + 落库。
+"""`POST /api/chat`：SSE 流式对话 + 单轮工具链 + 落库。
 
 三段结构，缺一不可：
 
@@ -14,15 +14,21 @@
 随手的分工，是 spec §4.4 那张表：依赖阶段取消管不到，可以放心 await；响应开始
 之后的写入一律 `put_nowait`（ch01 实测：断连时 `finally` 里的 `await` 会被立刻
 再次取消，什么都写不进去）。
+
+ch02 加的编排是**单轮**的（spec §7）：第一轮绑上工具，模型要是调了，就执行、
+落库、**摘掉工具**再问第二轮。不是 Agent 循环——只做一次工具调用，第二轮
+模型压根无从再调。
 """
 
+import json
+import logging
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.sse import EventSourceResponse, ServerSentEvent
 from langchain_core.language_models import BaseChatModel
-from langchain_core.messages import BaseMessage
+from langchain_core.messages import AIMessage, AIMessageChunk, BaseMessage, ToolMessage
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -44,7 +50,16 @@ from app.prompts.customer_service import (
 from app.repositories.conversations import create_conversation
 from app.repositories.messages import MessageRow, append_many, recent
 from app.schemas import ChatRequest
+from app.tools import ALL_TOOLS, TOOLS_BY_NAME
+from app.tools.runner import (
+    ToolOutcome,
+    current_conversation_id,
+    run_tool,
+    set_current_conversation,
+)
 from app.write_queue import WriteQueue
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter()
 
@@ -121,6 +136,67 @@ async def _turn_dep(
     return _Turn(context=context, conversation_id=conversation_id)
 
 
+def _wire_tool_call(call: dict) -> dict:
+    """LangChain 的 tool_call → 落库用的 OpenAI 线格式（spec §7.4）。
+
+    `arguments` 必须是 **JSON 字符串**：这一列存原样线格式，读回来时
+    `rows_to_langchain` 会 `json.loads` 它。存成对象的话，读回来 `json.loads`
+    一个 dict 直接 TypeError——而报错发生在**下一轮**读历史的时候，离写入点
+    隔了一整个请求。`ensure_ascii=False` 是为了中文参数不变成一串 `\\uXXXX`。
+    """
+    return {
+        "id": call["id"],
+        "type": "function",
+        "function": {
+            "name": call["name"],
+            "arguments": json.dumps(call["args"], ensure_ascii=False),
+        },
+    }
+
+
+def _fallback_reply(tool_ok: bool) -> str:
+    """第二轮一个字都没吐时，替模型说一句话（spec §10）。
+
+    不能推空 token：前端把"什么都没有"渲染成回复卡住了，用户不知道该等
+    还是该重发。分两种而不是一句万能兜底——工具其实成功了还说"没查到"是
+    假话，用户会照着这句去重试一件本来就查到的事。
+    """
+    if tool_ok:
+        return "抱歉，我没能把这条信息整理清楚，您可以换个说法再问我一次。"
+    return "抱歉，这项信息这次没有查到，建议稍后再试或联系人工客服。"
+
+
+async def _execute_tool(tool_call: dict, conversation_id: int) -> ToolOutcome:
+    """执行一个工具调用，顺手把会话上下文摆好。
+
+    两个例外都收在这里，编排主干不必知道它们存在：
+
+    - **不存在的工具名。** 绑了工具不代表模型只会从里面挑，真上游偶尔会
+      吐出没见过的名字。回灌一句人话，而不是让它变成 500。
+    - **contextvar 的 set / reset。** `create_ticket` 要读当前会话
+      （spec §6.5），而会话 id 不许进工具签名——进了它就会出现在 JSON Schema
+      里，模型会开始给它编值。reset 必须在 `finally` 里：漏了它，同一个 task
+      复用时会话 id 会串到下一轮。
+    """
+    tool = TOOLS_BY_NAME.get(tool_call["name"])
+    if tool is None:
+        return ToolOutcome(
+            tool_call_id=tool_call.get("id") or "",
+            name=tool_call["name"],
+            ok=False,
+            content=(
+                f"没有名为 {tool_call['name']} 的工具。"
+                f"可用的工具是：{'、'.join(TOOLS_BY_NAME)}。"
+            ),
+            elapsed_ms=0,  # 没跑过工具，耗时就是 0，不编一个数字
+        )
+    token = set_current_conversation(conversation_id)
+    try:
+        return await run_tool(tool, tool_call)
+    finally:
+        current_conversation_id.reset(token)
+
+
 async def _stream_reply(
     model: BaseChatModel,
     context: list[BaseMessage],
@@ -139,12 +215,97 @@ async def _stream_reply(
     parts: list[str] = []
     finished = False
     try:
+        # 第一轮：绑上工具，token **照推**（spec §7.1）。不缓冲的理由是无工具
+        # 的轮次行为与 ch01 一模一样，零回归；有工具的轮次像真人客服先应一声，
+        # 比"卡住 → 突然冒徽章 → 出答案"自然。
+        #
         # 直接迭代 astream，不经 asyncio.Queue 或后台 task 中转：取消靠
         # 调用栈传导，中间隔一层任务就传不到上游，断连后它还会一直生成。
-        async for chunk in model.astream(context):
+        accumulated: AIMessageChunk | None = None
+        async for chunk in model.bind_tools(ALL_TOOLS).astream(context):
+            # 必须自己累加：实测（spec §12 条 2）`name` / `id` **只在第一个
+            # chunk 出现**，后续 chunk 的 name/id 全是 None、args 是字符串
+            # 碎片。拿单个 chunk 当完整调用用，参数会是半截的。
+            accumulated = chunk if accumulated is None else accumulated + chunk
             if chunk.text:
                 parts.append(chunk.text)
                 yield ServerSentEvent(event="token", data={"text": chunk.text})
+
+        tool_calls = accumulated.tool_calls if accumulated is not None else []
+
+        if tool_calls:
+            first = tool_calls[0]
+            if len(tool_calls) > 1:
+                # spec §7.2：单轮约束下只做第一个。丢弃而不是报错——模型多调
+                # 一个是它的自由，不该让用户看到失败。记下来是因为"模型老想
+                # 连调两个"是 ch03 要不要上 Agent 循环的信号。
+                logger.warning(
+                    "模型一次给了 %d 个工具调用，只执行第一个，丢弃 %r",
+                    len(tool_calls),
+                    [c["name"] for c in tool_calls[1:]],
+                )
+
+            yield ServerSentEvent(
+                event="tool_start",
+                data={"name": first["name"], "args": first["args"]},
+            )
+            outcome = await _execute_tool(first, conversation_id)
+            yield ServerSentEvent(
+                event="tool_end",
+                data={
+                    "name": first["name"],
+                    "ok": outcome.ok,
+                    "elapsed_ms": outcome.elapsed_ms,
+                },
+            )
+
+            # 第一轮吐的文本到此为止。它是"边说边调"的那半句，归到
+            # `assistant(tool_calls)` 那一行去，**不是**最终回答——所以拿走
+            # 之后要清空，后面第二轮攒的才是 `finally` 要投的东西。
+            preamble = "".join(parts)
+            parts.clear()
+
+            # **两条一起投，绝不拆开。** 只写 `assistant(tool_calls)` 不写 `tool`
+            # 的话，历史里就留下一个永远等不到结果的 tool_call，下一轮喂回上游
+            # 是协议违规（OpenAI 要求每个 tool_call 都有对应的 tool 消息），而
+            # 报错要到下一轮才出现、现场早没了。断连时这一整个 enqueue 要么都
+            # 没执行、要么都执行了——批量投递天然就是原子的。
+            queue.enqueue(
+                [
+                    MessageRow(
+                        conversation_id,
+                        "assistant",
+                        preamble or None,  # 没有前言就是 NULL，不是空串
+                        [_wire_tool_call(first)],
+                        None,
+                    ),
+                    MessageRow(
+                        conversation_id, "tool", outcome.content, None, first["id"]
+                    ),
+                ]
+            )
+
+            # 第二轮：**不 bind_tools**（spec §7.3）。摘掉而不是"绑着但忽略"，
+            # 是对"只做单轮"最硬的保证——模型压根无从再调。`first` 已经是
+            # LangChain 的 tool_call 形状，`AIMessage` 直接吃得下。
+            second_round = [
+                *context,
+                AIMessage(preamble, tool_calls=[first]),
+                ToolMessage(outcome.content, tool_call_id=first["id"]),
+            ]
+            async for chunk in model.astream(second_round):
+                if chunk.text:
+                    parts.append(chunk.text)
+                    yield ServerSentEvent(event="token", data={"text": chunk.text})
+
+            if not parts:
+                # spec §10：摘掉工具之后模型要是没话可说，用一句兜底话术而不是
+                # 推空 token。它会被 append 进 parts，所以也会照常落库——用户
+                # 看见的就是它。
+                fallback = _fallback_reply(outcome.ok)
+                parts.append(fallback)
+                yield ServerSentEvent(event="token", data={"text": fallback})
+
         finished = True
     except Exception as exc:
         # 这里捕不到取消——CancelledError 继承自 BaseException，刻意不捕：
