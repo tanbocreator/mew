@@ -168,9 +168,9 @@ docs/superpowers/  各章的 spec 与实施计划
   `contextvars.ContextVar` 传。这是 ch02 最容易犯、后果最隐蔽的错：多一个参数，
   模型就会给它编一个值。
 - **当前轮的用户消息不参与裁剪**：它是「请求本身」，不是可权衡的历史。裁剪只能删历史。
-- **会话三道内存上限**（`SESSION_MAX_TURNS` / `MAX_SESSIONS` / `SESSION_TTL_SECONDS`）：
-  分别管「单个会话聊太久」「调用方不停传新 session_id」「会话建了再也不回来」。
-  只设第一道的话，第二种能把进程内存吃干净。
+- **会话两道上限**（`MAX_SESSIONS` / `SESSION_TTL_SECONDS`）：分别管「调用方不停传
+  new session_id」和「会话建了再也不回来」。ch01 的 `SESSION_MAX_TURNS` 已随落库退场——
+  历史在 `messages` 表里，读取由 `HISTORY_READ_LIMIT` 在 SQL 侧限死。
 - **`LLM_EXTRA_BODY` 是厂商私有参数的逃生口**：DeepSeek V4 默认开 thinking，
   首 token 要 5 秒，且思维链走 `reasoning_content` 字段会被 LangChain 丢掉——用户纯等 5 秒黑屏。
   留空则请求体是纯 OpenAI 协议，这是换上游最安全的默认值。
