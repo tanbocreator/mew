@@ -79,6 +79,7 @@ async def test_tool_round_emits_start_end_then_final_answer(client_with_tools):
     end = evs[1][1]
     assert end["name"] == "query_order"
     assert end["ok"] is True
+    assert end["not_found"] is False  # 页面靠它区分「已完成」和「没查到」
     assert end["elapsed_ms"] >= 0
     assert [d["text"] for e, d in evs if e == "token"] == ["您的订单", "已发货"]
 
@@ -240,7 +241,9 @@ async def test_faq_miss_is_not_persisted(
     await flush(write_queue)
 
     # 用户该看到的徽章照发，落不落库是另一回事
-    assert "tool_start" in [e for e, _ in sse_events(resp.text)]
+    evs = sse_events(resp.text)
+    assert "tool_start" in [e for e, _ in evs]
+    assert [d for e, d in evs if e == "tool_end"][0]["not_found"] is True
 
     rows = await _full_rows(sqlite_session_factory)
     assert [r.role for r in rows] == ["user", "assistant"]

@@ -120,6 +120,25 @@
   .thinking .dots span:nth-child(3) { animation-delay: .3s; }
   @keyframes hop { 0%, 60%, 100% { transform: translateY(0); opacity: .45; } 30% { transform: translateY(-4px); opacity: 1; } }
 
+  /* 工具徽章：贴在客服气泡下方、和气泡左缘对齐（47px = 头像 38 + 间距 9）。
+     只在工具轮的对话里出现，普通轮次看不到它——它是"这一条答案背后真的查了
+     数据"的凭证，不是装饰。 */
+  .row.tool { margin-top: -6px; padding-left: 47px; }
+  .chip {
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 2px 10px; border-radius: 999px; font-size: 12px;
+    border: 1.5px dashed var(--line); color: var(--muted); background: var(--bg);
+  }
+  /* 跑着的时候实线 + 强调色；完成后回到安静的描边。
+     刻意**不给"没查到"标红**——它不是故障，标红是在替用户恐慌。 */
+  .chip.running { border-style: solid; border-color: var(--accent); color: var(--accent-deep); }
+  .chip.running::before {
+    content: ""; width: 6px; height: 6px; border-radius: 50%;
+    background: var(--accent-deep); animation: blink 1s steps(1) infinite;
+  }
+  .chip.ok { border-style: solid; border-color: var(--line); color: var(--muted); }
+  .chip.bad { border-style: solid; border-color: var(--danger); color: var(--danger); }
+
   footer {
     padding: 12px 20px 18px; background: var(--panel);
     border-top: 2px solid var(--line);
@@ -207,6 +226,20 @@
 let sessionId = crypto.randomUUID();   // 刷新页面即换新会话，这是刻意的
 document.getElementById("sid").textContent = sessionId.slice(0, 8);
 
+// 访客标识：**跨会话稳定**，和 sessionId 刚好相反。sessionId 是"这次聊天"，
+// user_id 是"这个人"——服务端在 conversations 里按它归户，换一次会话就换一个
+// user_id 的话，同一个人的历史会被拆成陌生人。
+const USER_KEY = "mew.user-id";
+function visitorId() {
+  let id = localStorage.getItem(USER_KEY);
+  if (!id) {
+    id = "visitor-" + crypto.randomUUID().slice(0, 8);
+    localStorage.setItem(USER_KEY, id);
+  }
+  return id;
+}
+const userId = visitorId();
+
 const log = document.getElementById("log");
 const input = document.getElementById("input");
 const sendBtn = document.getElementById("send");
@@ -252,6 +285,51 @@ function bubble(role, text) {
   return el;
 }
 
+// 工具名的中文说法。服务端发的是工具名（query_logistics），用户要看的是
+// 「在做什么」——这两者从来不是一回事。没收录的名字原样显示，别吞掉。
+const TOOL_LABELS = {
+  query_order: "查订单",
+  query_logistics: "查物流",
+  query_faq: "查常见问题",
+  query_product: "查商品",
+  create_ticket: "建工单",
+};
+
+/** 收到 tool_start：挂一个"正在查"的徽章，返回它供 tool_end 收尾。 */
+function toolChip(name) {
+  const row = document.createElement("div");
+  row.className = "row tool";
+  const chip = document.createElement("span");
+  chip.className = "chip running";
+  chip.textContent = (TOOL_LABELS[name] || name) + "…";
+  row.appendChild(chip);
+  log.appendChild(row);                    // 追加在气泡下方：它按时间顺序发生
+  log.scrollTop = log.scrollHeight;
+  return chip;
+}
+
+/**
+ * 收到 tool_end：把徽章定下来。
+ *
+ * 三种结局分开说，因为对用户的意味不同：跑成了是"查到了"；没查到是
+ * "库里确实没有"（不是故障，不标红）；失败才是"这次没查成"。
+ */
+function settleChip(chip, payload) {
+  if (!chip) return;                       // 没等到 start 的 end：不该发生，但别让页面炸
+  const label = TOOL_LABELS[payload.name] || payload.name;
+  if (!payload.ok) {
+    chip.className = "chip bad";
+    chip.textContent = label + " · 失败";
+  } else if (payload.not_found) {
+    chip.className = "chip";
+    chip.textContent = label + " · 没查到";
+  } else {
+    chip.className = "chip ok";
+    chip.textContent = label + " · 已完成";
+  }
+  log.scrollTop = log.scrollHeight;
+}
+
 /**
  * 把话还给用户。
  *
@@ -264,7 +342,7 @@ function restore(text) {
 }
 
 /** 把一段 SSE 文本喂进解析器，返回尚未收完的残余。 */
-function feed(buffer, el, caret) {
+function feed(buffer, turn) {
   const frames = buffer.split("\n\n");
   const rest = frames.pop();               // 最后一段可能只收了一半
   for (const frame of frames) {
@@ -274,24 +352,35 @@ function feed(buffer, el, caret) {
       if (line.startsWith("event: ")) event = line.slice(7);
       else if (line.startsWith("data: ")) data += line.slice(6);
     }
-    handle(event, data, el, caret);
+    handle(event, data, turn);
   }
   return rest;
 }
 
-function handle(event, data, el, caret) {
+function handle(event, data, turn) {
   const payload = JSON.parse(data);
   if (event === "token") {
     // 逐 token 追加——这就是流式的可见证据。
     // 必须用 appendChild(文本节点) 而不是 `textContent +=`：后者会整体
     // 替换子节点，把光标连同已渲染的文字一起销毁，长回复看上去就像卡住了。
-    el.appendChild(document.createTextNode(payload.text));
+    turn.el.appendChild(document.createTextNode(payload.text));
+  } else if (event === "tool_start") {
+    // 模型已经决定去查了，"正在打字"到此为止——再转下去是在骗人。
+    if (turn.thinking.isConnected) turn.thinking.remove();
+    turn.chip = toolChip(payload.name);
+    follow();
+    return;                                // 工具事件不碰气泡里的光标
+  } else if (event === "tool_end") {
+    settleChip(turn.chip, payload);
+    turn.chip = null;
+    follow();
+    return;
   } else if (event === "error") {
-    el.classList.add("error");
-    const lead = el.textContent ? "\n" : "";
-    el.appendChild(document.createTextNode(lead + "出错了：" + payload.message));
+    turn.el.classList.add("error");
+    const lead = turn.el.textContent ? "\n" : "";
+    turn.el.appendChild(document.createTextNode(lead + "出错了：" + payload.message));
   }
-  el.appendChild(caret);                   // appendChild 会移动已有节点，光标恒在末尾
+  turn.el.appendChild(turn.caret);         // appendChild 会移动已有节点，光标恒在末尾
   follow();
 }
 
@@ -319,11 +408,15 @@ async function send() {
   pinned = true;                           // 自己刚发的，无论之前翻到哪都跟到底
   log.scrollTop = log.scrollHeight;
 
+  // 这一轮的界面状态打包传下去。做成对象而不是继续加形参：feed/handle
+  // 已经要拿气泡、光标、thinking、徽章四样东西，再过一版就没法看了。
+  const turn = { el: replyEl, caret, thinking, chip: null };
+
   try {
     const resp = await fetch("/api/chat", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ session_id: sessionId, message: text }),
+      body: JSON.stringify({ session_id: sessionId, user_id: userId, message: text }),
     });
 
     if (!resp.ok) {
@@ -345,9 +438,9 @@ async function send() {
       const chunk = decoder.decode(value, { stream: true });  // stream: 多字节字符可能被切断
       buffer += chunk;
       if (thinking.isConnected) thinking.remove();
-      buffer = feed(buffer, replyEl, caret);
+      buffer = feed(buffer, turn);
     }
-    feed(buffer + "\n\n", replyEl, caret);  // 收尾：把残余当完整帧再喂一次
+    feed(buffer + "\n\n", turn);  // 收尾：把残余当完整帧再喂一次
   } catch (err) {
     replyEl.classList.add("error");
     replyEl.textContent += (replyEl.textContent ? "\n" : "") + "连接中断：" + err.message;

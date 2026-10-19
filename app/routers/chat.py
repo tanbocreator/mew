@@ -255,6 +255,9 @@ async def _stream_reply(
                 data={
                     "name": first["name"],
                     "ok": outcome.ok,
+                    # 页面据此把徽章标成「没查到」而不是「已完成」——
+                    # 对用户这两件事的意味不一样，别让 UI 替我们合并。
+                    "not_found": outcome.not_found,
                     "elapsed_ms": outcome.elapsed_ms,
                 },
             )
