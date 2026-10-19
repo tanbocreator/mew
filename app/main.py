@@ -40,8 +40,12 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     try:
         yield
     finally:
-        await queue.drain()
-        await engine.dispose()
+        # dispose 必须在 finally 里：drain 抛异常（worker 被取消、队列满且
+        # 没人消费）时跳过 dispose，进程退出前连接还挂在库里。
+        try:
+            await queue.drain()
+        finally:
+            await engine.dispose()
 
 
 app = FastAPI(title="Mew help 智能客服", version="0.1.0", lifespan=lifespan)

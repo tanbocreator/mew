@@ -54,6 +54,7 @@ from app.tools import ALL_TOOLS, TOOLS_BY_NAME
 from app.tools.runner import (
     ToolOutcome,
     current_conversation_id,
+    ensure_tool_call_id,
     run_tool,
     set_current_conversation,
 )
@@ -232,7 +233,13 @@ async def _stream_reply(
                 yield ServerSentEvent(event="token", data={"text": chunk.text})
 
         tool_calls = accumulated.tool_calls if accumulated is not None else []
+        # 参数是**合法 JSON 但不是对象**（`null` / `[]` / `"str"`）时，
+        # LangChain 把调用放进这里，`tool_calls` 里一条都没有。
+        invalid_calls = (
+            accumulated.invalid_tool_calls if accumulated is not None else []
+        )
 
+        first: dict | None = None
         if tool_calls:
             first = tool_calls[0]
             if len(tool_calls) > 1:
@@ -244,12 +251,49 @@ async def _stream_reply(
                     len(tool_calls),
                     [c["name"] for c in tool_calls[1:]],
                 )
+        elif invalid_calls:
+            # **不能静默当"没调工具"。** 那样事件流里只剩一个 done，一条
+            # token 都没有（实测），页面是一张空白回复卡；若第一轮已推过
+            # 前言，前言还会被当成最终回答落库。按**故障**处理：推
+            # tool_start / tool_end、回灌一句人话，故障照写（用户 2026-10-19
+            # 的规矩只说"没找到"不落）。args 解析不出来，给个空对象让
+            # AIMessage 能构造出来；模型只需要知道"这次没查成"。
+            bad = invalid_calls[0]
+            if len(invalid_calls) > 1:
+                logger.warning(
+                    "模型一次给了 %d 个非法工具调用，只处理第一个，丢弃 %r",
+                    len(invalid_calls),
+                    [c.get("name") for c in invalid_calls[1:]],
+                )
+            first = {
+                "name": bad.get("name") or "未知工具",
+                "args": {},
+                "id": bad.get("id"),
+                "type": "tool_call",
+            }
+
+        if first is not None:
+            # 上游偶尔省略 id：缺了它 LangChain 会抛 KeyError 或返回裸 dict，
+            # 编排在取 .content 时炸成一个内部错误（见 ensure_tool_call_id）。
+            first = ensure_tool_call_id(first)
 
             yield ServerSentEvent(
                 event="tool_start",
                 data={"name": first["name"], "args": first["args"]},
             )
-            outcome = await _execute_tool(first, conversation_id)
+            if tool_calls:
+                outcome = await _execute_tool(first, conversation_id)
+            else:
+                outcome = ToolOutcome(
+                    tool_call_id=first["id"],
+                    name=first["name"],
+                    ok=False,
+                    content=(
+                        f"工具 {first['name']} 的参数无法解析，这次没有查成。"
+                        f"请如实告诉用户暂时查不到，不要凭常识推测。"
+                    ),
+                    elapsed_ms=0,  # 工具压根没执行，耗时就是 0
+                )
             yield ServerSentEvent(
                 event="tool_end",
                 data={

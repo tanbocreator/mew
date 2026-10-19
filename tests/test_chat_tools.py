@@ -277,6 +277,75 @@ async def test_tool_failure_is_still_persisted(
 
 
 @pytest.mark.asyncio
+async def test_invalid_tool_arguments_are_fed_back_and_persisted(
+    _wired_client, write_queue, sqlite_session_factory
+):
+    """参数是合法 JSON、但不是对象（`null` / `[]` / `"str"`）。
+
+    LangChain 把这种调用放进 `invalid_tool_calls`，`tool_calls` 里一条都没有。
+    静默把它当"没调工具"，用户会看到一张**空白回复卡**（实测事件流只剩
+    `done`）；若第一轮已经推过前言，前言还会被当成最终回答落库。
+    这里按**故障**处理：推 tool_start / tool_end、回灌一句人话，故障照写。
+    """
+    model = FakeToolModel(tool_calls=(("query_order", "null", "call_bad"),))
+    async with _wired_client(model) as client:
+        resp = await client.post("/api/chat", json=_body())
+
+    evs = sse_events(resp.text)
+    assert [e for e, _ in evs] == [
+        "tool_start",
+        "tool_end",
+        "token",
+        "token",
+        "done",
+    ]
+    assert evs[0][1]["name"] == "query_order"
+    assert evs[1][1]["ok"] is False
+    assert evs[1][1]["not_found"] is False
+
+    second_round = model.received[1]
+    tool_messages = [m for m in second_round if isinstance(m, ToolMessage)]
+    assert tool_messages and "无法解析" in tool_messages[0].content
+
+    await flush(write_queue)
+    rows = await _full_rows(sqlite_session_factory)
+    assert [r.role for r in rows] == ["user", "assistant", "tool", "assistant"]
+    assert "无法解析" in rows[2].content
+
+
+@pytest.mark.asyncio
+async def test_missing_tool_call_id_is_supplied_before_persisting(
+    _wired_client, write_queue, sqlite_session_factory
+):
+    """上游没给 tool call id 时补一个，且回灌与落库用的是同一个。
+
+    `id=None` 会让 LangChain 返回裸 dict，编排在 `message.content` 上炸成
+    `error` 事件；就算不炸，`tool_calls[0].id` 与 `tool_call_id=None` 也会
+    在下一轮读历史时变成协议违规。所以 id 必须在进入编排时补齐。
+    """
+    model = FakeToolModel(tool_calls=(("query_order", '{"order_id": "1001"}', None),))
+    async with _wired_client(model) as client:
+        resp = await client.post("/api/chat", json=_body())
+
+    evs = sse_events(resp.text)
+    assert [e for e, _ in evs] == [
+        "tool_start",
+        "tool_end",
+        "token",
+        "token",
+        "done",
+    ]
+    assert evs[1][1]["ok"] is True
+
+    await flush(write_queue)
+    rows = await _full_rows(sqlite_session_factory)
+    assert [r.role for r in rows] == ["user", "assistant", "tool", "assistant"]
+    call_id = rows[1].tool_calls[0]["id"]
+    assert call_id
+    assert rows[2].tool_call_id == call_id
+
+
+@pytest.mark.asyncio
 async def test_multiple_tool_calls_only_the_first_one_runs(_wired_client):
     """模型一次给多个调用时只做第一个，其余丢弃（spec §7.2）。
 

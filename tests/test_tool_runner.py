@@ -54,6 +54,30 @@ async def test_runner_returns_tool_call_id_and_name() -> None:
     assert "已发货" in outcome.content
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("call_id", [None, "missing"])
+async def test_runner_supplies_a_missing_tool_call_id(call_id) -> None:
+    """上游省略 id 时不能让整轮炸在 AttributeError / KeyError 上。
+
+    LangChain 的实际行为（实测）：`id` 缺失 → 工具内部 `KeyError: 'id'`；
+    `id=None` → 返回**裸 dict** 而不是 `ToolMessage`，`message.content`
+    一取就 AttributeError，最后用户看到 `tool_start` 后跟一个内部错误。
+    补一个 id 是最小修法：工具正常执行，回灌的连接键与落库的也对得上。
+    """
+    call = _call("ok_tool", {"order_id": "A1"})
+    if call_id is None:
+        call["id"] = None
+    else:
+        call.pop("id")
+
+    outcome = await run_tool(ok_tool, call)
+
+    assert outcome.ok is True
+    assert outcome.tool_call_id  # 补上了，非空
+    assert outcome.tool_call_id.startswith("call_")
+    assert "已发货" in outcome.content
+
+
 class _Spy:
     """数 `run_tool` 到底叫了工具几次。
 

@@ -187,7 +187,8 @@ def build_context(
     5. 连下限都放不下（完整轮数 < `min_keep_turns` 却已超预算）→ 抛
        `ContextOverflowError`，不静默截断。
 
-    注意"轮数"一律指**完整轮数** `min(HumanMessage 数, AIMessage 数)`：
+    注意"轮数"一律指**完整轮数**：问、答都齐了才算，带 tool_calls 的
+    AIMessage 不是回答（ch02 起工具轮是 `H → A(tool_calls) → Tool → A`）。
     只有 user 没有 assistant 的半轮不算，否则规则 5 的触发条件会有歧义。
     """
     system = SystemMessage(system_prompt)
@@ -222,32 +223,79 @@ def build_context(
 
 
 def _complete_turns(messages: list[BaseMessage]) -> int:
-    """完整轮数：问与答都齐了才算一轮。"""
+    """完整轮数：问与答都齐了才算一轮。
+
+    只数**不带 tool_calls 的 AIMessage**：`AIMessage(tool_calls=...)` 是工具轮
+    的中途产物，不是"回答"。把它算进去，一个断在工具执行后的半轮会顶一个
+    完整轮次，规则 5（连下限都放不下就报错）于是漏判。
+    """
     humans = sum(1 for m in messages if isinstance(m, HumanMessage))
-    replies = sum(1 for m in messages if isinstance(m, AIMessage))
+    replies = sum(
+        1 for m in messages if isinstance(m, AIMessage) and not m.tool_calls
+    )
     return min(humans, replies)
 
 
 def _last_complete_turns(history: list[BaseMessage], turns: int) -> list[BaseMessage]:
     """取 history 末尾的 `turns` 个完整轮次（不足就全给）。
 
-    从尾部按 (human, ai) 成对回退，遇到不成对的就停——保证结果仍是 history
-    的后缀，且一定以 human 开头，不会给上游送出孤立的 assistant。
-    """
-    pairs: list[tuple[BaseMessage, BaseMessage]] = []
-    end = len(history)
-    while end >= 2 and len(pairs) < turns:
-        ask, reply = history[end - 2], history[end - 1]
-        if isinstance(ask, HumanMessage) and isinstance(reply, AIMessage):
-            pairs.append((ask, reply))
-            end -= 2
-        else:
-            break
+    一轮从 ch02 起有两种形状：
 
-    out: list[BaseMessage] = []
-    for ask, reply in reversed(pairs):
-        out += [ask, reply]
-    return out
+    - `H → A`；
+    - `H → A(tool_calls) → Tool* → A`（单轮工具链）。
+
+    从尾部按轮回退，遇到不完整的轮次就停——结果仍是 history 的后缀，且一定
+    以 human 开头。**半轮不能进 floor**：只带 tool_call 不带 tool 消息（断连）
+    是协议违规，只有 user 没有回答则根本不算一轮。
+    """
+    start = len(history)
+    groups: list[list[BaseMessage]] = []
+    while start > 0 and len(groups) < turns:
+        begin = _turn_start(history, start)
+        segment = history[begin:start]
+        if not _is_complete_turn(segment):
+            break
+        groups.append(segment)
+        start = begin
+
+    return [m for segment in reversed(groups) for m in segment]
+
+
+def _turn_start(history: list[BaseMessage], end: int) -> int:
+    """`history[:end]` 里最后一条 HumanMessage 的下标；一条都没有就返回 0。"""
+    for index in range(end - 1, -1, -1):
+        if isinstance(history[index], HumanMessage):
+            return index
+    return 0
+
+
+def _is_complete_turn(segment: list[BaseMessage]) -> bool:
+    """这一轮是否"问、答、工具回灌"全都齐了。
+
+    工具消息必须对得上某个 tool_call 的 id：把一段带 ToolMessage 却没有
+    对应 tool_call 的历史发给上游，是协议违规。
+    """
+    if not segment or not isinstance(segment[0], HumanMessage):
+        return False
+
+    last = segment[-1]
+    if not isinstance(last, AIMessage) or last.tool_calls:
+        return False
+
+    pending: set[str] = set()
+    for message in segment[1:]:
+        if isinstance(message, AIMessage):
+            if message is not last and not message.tool_calls:
+                return False  # 中间又冒出一条回答：这不是一轮，是两轮粘在一起
+            pending.update(call["id"] for call in message.tool_calls)
+        elif isinstance(message, ToolMessage):
+            if not pending:
+                return False  # 没有待回灌的调用，孤立的 tool 消息
+            pending.discard(message.tool_call_id)
+        else:
+            return False
+
+    return not pending
 
 
 _store: SessionStore | None = None

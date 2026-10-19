@@ -71,6 +71,9 @@ async def test_worker_survives_repository_error(monkeypatch, sqlite_session_fact
 
     assert calls["n"] == 2, "第二批应该真的又走了一次落库"
     assert await count_messages(sqlite_session_factory, cid) == 1, "只有第二批该进库"
+    # 落库失败同样是"丢数据"，必须记进健康指标——只记队列满的话，
+    # 库一直挂着的进程会对外显示 dropped=0。
+    assert q.dropped == 1
 
 
 @pytest.mark.asyncio

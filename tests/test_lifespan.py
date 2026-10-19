@@ -51,3 +51,37 @@ async def test_shutdown_drains_pending_writes(
     # 走出 with 时关停分支已经跑完
 
     assert await _count_messages(sqlite_session_factory, conversation_id) == 1
+
+
+@pytest.mark.asyncio
+async def test_shutdown_disposes_engine_even_if_drain_fails(monkeypatch):
+    """drain 抛异常时 dispose 仍要执行。
+
+    关停是连接池唯一的释放点。`await queue.drain()` 一旦抛出（worker 被取消、
+    队列满且没人消费），紧跟着的 `engine.dispose()` 就被跳过——进程退出前
+    连接还挂在库里，而这条路径平时没人看得到。
+    """
+    disposed: list[bool] = []
+
+    class BrokenQueue:
+        def __init__(self, factory):
+            self.factory = factory
+
+        def start(self):
+            pass
+
+        async def drain(self):
+            raise RuntimeError("模拟 drain 失败")
+
+    class FakeEngine:
+        async def dispose(self):
+            disposed.append(True)
+
+    monkeypatch.setattr("app.main.WriteQueue", BrokenQueue)
+    monkeypatch.setattr("app.main.engine", FakeEngine())
+
+    with pytest.raises(RuntimeError):
+        async with app.router.lifespan_context(app):
+            pass
+
+    assert disposed == [True]

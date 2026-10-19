@@ -8,6 +8,7 @@
 import asyncio
 import json
 import time
+import uuid
 from contextvars import ContextVar, Token
 from dataclasses import dataclass
 from typing import Any
@@ -65,6 +66,22 @@ class ToolOutcome:
     not_found: bool = False
 
 
+def ensure_tool_call_id(tool_call: dict) -> dict:
+    """缺 id 的调用补一个，返回新 dict（不改调用方那份）。
+
+    上游偶尔省略 tool call id（OpenAI 兼容端一般不会，但不违法）。LangChain
+    的实际行为实测是：`id` 缺失 → 工具内部 `KeyError: 'id'`；`id=None` →
+    **返回裸 dict** 而不是 `ToolMessage`。两条都会让编排在取 `.content` 时
+    炸掉，用户看到 `tool_start` 后跟一个内部错误。
+
+    在进入编排时补一次，回灌的 `ToolMessage`、落库的 `tool_calls[0].id` 与
+    模型看到的 id 因此天然一致。
+    """
+    if tool_call.get("id"):
+        return tool_call
+    return {**tool_call, "id": f"call_{uuid.uuid4().hex[:12]}"}
+
+
 def _as_text(content: Any) -> str:
     """把工具返回的内容拍成字符串。
 
@@ -114,8 +131,12 @@ async def run_tool(tool: BaseTool, tool_call: dict) -> ToolOutcome:
     解析，报错是「order_id（Field required）」这种指向错误方向的话，回灌给
     模型它就开始瞎改参数。编排从 `accumulated.tool_calls` 拿到的天然带这个
     字段，手搓调用（如将来的 Agent 循环）要自己补上。
+
+    `id` 缺失或为空时这里会补一个（见 `ensure_tool_call_id`）：LangChain 对
+    这两种情况的反应分别是抛 `KeyError` 和返回裸 dict，都不是我们想要的。
     """
-    tool_call_id = tool_call.get("id") or ""
+    tool_call = ensure_tool_call_id(tool_call)
+    tool_call_id = tool_call["id"]
     started = time.perf_counter()
     attempts = 1 + max(0, settings.tool_max_retries)
     last_exc: Exception | None = None

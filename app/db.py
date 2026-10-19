@@ -8,6 +8,7 @@ import 这里的 Base，方向不许反（spec §4.1）。引擎是惰性连接�
 
 from collections.abc import AsyncIterator
 
+from sqlalchemy.engine import URL
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -35,13 +36,37 @@ def build_engine(url: str) -> tuple[AsyncEngine, async_sessionmaker[AsyncSession
     return engine, async_sessionmaker(engine, expire_on_commit=False)
 
 
-# 连接串由 settings 拼成。charset=utf8mb4 必须带上：MySQL 客户端默认
-# 字符集是 latin1，不带的话中文 ENUM（进行中/售后）写进去就是乱码
-# ——这是 spec §12 第 6 条要实测的点。
-DATABASE_URL = (
-    f"mysql+aiomysql://{settings.db_user}:{settings.db_password}"
-    f"@{settings.db_host}:{settings.db_port}/{settings.db_name}?charset=utf8mb4"
-)
+def build_database_url(
+    *, user: str, password: str, host: str, port: int, name: str
+) -> URL:
+    """拼连接串。**用 `URL.create` 而不是 f-string**：口令里的 `@ : / ? #`
+    会被 URL 解析器当成结构字符，症状是"连不上主机"，而真正的问题是
+    口令没转义。`URL.create` 负责编码，`str(url)` 再交回给引擎。
+
+    `charset=utf8mb4` 必须带上：MySQL 客户端默认字符集是 latin1，不带的话
+    中文 ENUM（进行中/售后）写进去就是乱码——spec §12 第 6 条实测过。
+    """
+    return URL.create(
+        "mysql+aiomysql",
+        username=user,
+        password=password,
+        host=host,
+        port=port,
+        database=name,
+        query={"charset": "utf8mb4"},
+    )
+
+
+# **不能直接 `str(url)`**：SQLAlchemy 的 `URL.__str__` 默认把口令渲染成
+# `***`（防日志泄露），拿它去连库就是拿着星号当口令。要的是显式关闭隐藏
+# 的那份渲染结果。
+DATABASE_URL = build_database_url(
+    user=settings.db_user,
+    password=settings.db_password,
+    host=settings.db_host,
+    port=settings.db_port,
+    name=settings.db_name,
+).render_as_string(hide_password=False)
 
 engine, async_session_factory = build_engine(DATABASE_URL)
 

@@ -112,7 +112,7 @@ data: {"session_id":"demo"}
 
 | 验证 | 命令 | 结果 |
 |---|---|---|
-| 单测 | `uv run pytest -q` | **134 passed**（不打上游、不打真库） |
+| 单测 | `uv run pytest -q` | **142 passed**（不打上游、不打真库） |
 | 提取准确率 | `uv run python -m eval.run_extraction_eval` | `order_id` 10/10、`issue_type` 10/10（通过线 90%） |
 | System Prompt 硬边界 | `uv run python -m eval.run_prompt_probe` | 6 条探针：有无工具同一问题的对照、不许提及工具名、该拒绝时拒绝 |
 | 验收 1 + 2 | `uv run python -m eval.run_chat_eval` | 20 chunk 流式到达（首 token 0.84s）；第二轮承接第一轮话题 |
@@ -154,7 +154,7 @@ app/
   main.py          只做装配
 sql/               建表与种子数据（教程版本 DDL）
 eval/              评估集与四个真实模型验收脚本
-tests/             134 个单测，不打上游、不打真库
+tests/             142 个单测，不打上游、不打真库
 static/index.html  单文件聊天页
 dev-notes/         ch01.md · ch02.md，逐阶段开发留痕（含翻车与返工）
 docs/superpowers/  各章的 spec 与实施计划

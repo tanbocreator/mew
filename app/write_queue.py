@@ -85,6 +85,9 @@ class WriteQueue:
     def dropped(self) -> int:
         """累计被丢弃的消息**条数**（不是批次数）。
 
+        两种丢法都算：队列满（`enqueue`）和落库失败（worker）。只统计前者
+        会让"库挂了"看起来像零丢失。
+
         累计值，`drain()` 不重置——它是对外的健康指标，抹掉等于把
         「刚才丢过数据」这件事藏起来。
         """
@@ -119,4 +122,7 @@ class WriteQueue:
                 async with self._session_factory() as session:
                     await append_many(session, batch)
             except Exception:
+                # 落库失败同样是"丢弃"：`dropped` 是对外的健康指标，
+                # 只记队列满的话，库一直挂着的进程会显示 dropped=0。
+                self._dropped += len(batch)
                 logger.exception("写队列落库失败，丢弃这一批 %d 条", len(batch))
