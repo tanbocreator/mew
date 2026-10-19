@@ -270,20 +270,33 @@ async def _stream_reply(
             # 是协议违规（OpenAI 要求每个 tool_call 都有对应的 tool 消息），而
             # 报错要到下一轮才出现、现场早没了。断连时这一整个 enqueue 要么都
             # 没执行、要么都执行了——批量投递天然就是原子的。
-            queue.enqueue(
-                [
-                    MessageRow(
-                        conversation_id,
-                        "assistant",
-                        preamble or None,  # 没有前言就是 NULL，不是空串
-                        [_wire_tool_call(first)],
-                        None,
-                    ),
-                    MessageRow(
-                        conversation_id, "tool", outcome.content, None, first["id"]
-                    ),
-                ]
-            )
+            #
+            # **例外：查不到就不落（用户 2026-10-19 的规矩）。** 跳过的是
+            # **整对**，不是只跳过 tool 那一条——只跳一半会留下悬空 tool_call，
+            # 正好撞上上面说的协议违规。所以"没找到"这一轮的库里只剩
+            # user + 最终回答两条，读回来是合法的对话；已经推给用户看过的
+            # 前言只存在于页面上，不进历史。
+            # **故障照写**（`ok=False`）：故障是有诊断价值的记录，
+            # "没找到"只是这一轮没问到。
+            if outcome.not_found:
+                logger.info(
+                    "工具 %s 没有查到结果，这一对轨迹不落库", outcome.name
+                )
+            else:
+                queue.enqueue(
+                    [
+                        MessageRow(
+                            conversation_id,
+                            "assistant",
+                            preamble or None,  # 没有前言就是 NULL，不是空串
+                            [_wire_tool_call(first)],
+                            None,
+                        ),
+                        MessageRow(
+                            conversation_id, "tool", outcome.content, None, first["id"]
+                        ),
+                    ]
+                )
 
             # 第二轮：**不 bind_tools**（spec §7.3）。摘掉而不是"绑着但忽略"，
             # 是对"只做单轮"最硬的保证——模型压根无从再调。`first` 已经是

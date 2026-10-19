@@ -9,7 +9,7 @@ import asyncio
 import pytest
 from langchain_core.tools import tool
 
-from app.tools.runner import run_tool
+from app.tools.runner import ToolNotFound, run_tool
 
 
 def _call(name: str, args: dict, call_id: str = "call_1") -> dict:
@@ -50,6 +50,7 @@ async def test_runner_returns_tool_call_id_and_name() -> None:
     assert outcome.tool_call_id == "call_abc"
     assert outcome.name == "ok_tool"
     assert outcome.ok is True
+    assert outcome.not_found is False  # 正常结果不许被误标成"没找到"
     assert "已发货" in outcome.content
 
 
@@ -73,6 +74,28 @@ class _Spy:
     async def ainvoke(self, tool_call: dict):
         self._calls.append(tool_call)
         return await self._inner.ainvoke(tool_call)
+
+
+@pytest.mark.asyncio
+async def test_runner_does_not_retry_when_there_is_no_result(monkeypatch) -> None:
+    """查不到是**确定的结果**，不是抖动：不重试，也不渲染成故障。
+
+    `max_retries` 开到 3——不开的话"重试一次"的实现也能让次数对上。
+    这条同时钉住 `ok=True` + `not_found=True` 这个组合：工具没坏，
+    只是没有结果。编排层据此决定这一对轨迹不落库（2026-10-19 的规矩）。
+    """
+    monkeypatch.setattr("app.tools.runner.settings.tool_max_retries", 3)
+    counter: list[int] = []
+    tool = _counting_tool(
+        failures=99, counter=counter, exc=ToolNotFound("常见问题库里没有找到")
+    )
+
+    outcome = await run_tool(tool, _call("flaky", {"order_id": "A1"}))
+
+    assert counter == [1]  # 只调了一次
+    assert outcome.ok is True  # 工具没坏
+    assert outcome.not_found is True  # 但也没有结果
+    assert outcome.content == "常见问题库里没有找到"  # 原话回灌，不包装成故障
 
 
 @pytest.mark.asyncio

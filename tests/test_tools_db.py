@@ -5,7 +5,8 @@ SQL 语义（LIKE 转义、取前 N 条）已经在 `test_repositories_faq.py` /
 多出来的那三件事：
 
 1. **查不到 ≠ 失败**。`ok=False` 的意思是"工具没跑成"，不是"没查到"。
-   查不到是 `ok=True` + 一句明说没有的话，这个区别决定了回灌给模型的语气。
+   查不到是 `ok=True, not_found=True` + 一句明说没有的话，这个区别决定了
+   回灌给模型的语气，也决定编排层落不落这一对轨迹（没找到不落，故障照写）。
 2. **`create_ticket` 从 contextvar 拿会话**（spec §6.5），签名里不许有它。
 3. **`ticket_type` 是三个值不是九个**（spec §5.3）——复用了 ch01 的
    `IssueType` 就是数据库层的 `DataError`。
@@ -97,8 +98,9 @@ class TestQueryFaq:
     ) -> None:
         """验收 3：查不到就是查不到，不许返回不相干的条目凑数。
 
-        `ok is True` 是这条的重点——**查不到不是失败**。种子库里全是退货、
-        发票、发货这类条目，搜「邮费」一条都不沾边。
+        `ok is True` 是这条的重点——**查不到不是失败**。`not_found is True`
+        是另一层：它和"跑失败"分开，编排层才不会把"没问到"写进历史。
+        种子库里全是退货、发票、发货这类条目，搜「邮费」一条都不沾边。
         """
         async with sqlite_session_factory() as s:
             await _seed_faq(s, "退货政策是什么？", "七天无理由。", category="售后")
@@ -109,6 +111,7 @@ class TestQueryFaq:
         )
 
         assert out.ok is True  # 工具跑成了，只是没查到
+        assert out.not_found is True  # 编排层据此不落这一对轨迹
         assert "没有找到" in out.content
         assert "退货" not in out.content  # 尤其不能把不相干的条目塞回来
 
@@ -132,6 +135,7 @@ class TestQueryFaq:
         )
 
         assert out.ok is True
+        assert out.not_found is True
         assert "没有找到" in out.content
         assert "退货" not in out.content  # 一个 % 不该把全表捞出来
 

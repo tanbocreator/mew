@@ -9,6 +9,8 @@
 2. **第二轮不绑工具**（spec §7.3）。这是"只做单轮"最硬的保证，而它只体现
    在 `bind_tools` 被调了几次上。
 3. **断连不留半条工具轨迹**（Review Focus 4）。
+4. **没找到就不落，故障照写**（用户 2026-10-19 的规矩）。跳过的是整对，
+   不是只跳过 tool 那一条——只跳一半正好撞上第 1 条的协议违规。
 
 走的全是生产代码路径：真路由、真工具、真仓储、真 SQLite、真写队列。
 只有上游模型是假的（吐的还是真 `AIMessageChunk`，且按真上游的分片形状吐）。
@@ -213,6 +215,62 @@ async def test_execute_tool_restores_the_previous_conversation_context():
         current_conversation_id.reset(token)
 
     assert outcome.ok is True
+
+
+@pytest.mark.asyncio
+async def test_faq_miss_is_not_persisted(
+    _wired_client, write_queue, sqlite_session_factory, monkeypatch
+):
+    """查不到就不落库（用户 2026-10-19 的规矩）。
+
+    跳过的是**整对**：assistant(tool_calls) 和 tool 一条都不写，因为只跳一半
+    会留下悬空 tool_call，下一轮喂回上游就是协议违规。库里这一轮只剩
+    user + 最终回答，读回来是合法的对话。
+
+    **但第二轮照常拿到工具结果**——不落库只影响历史，不影响这一轮模型
+    知不知道"没查到"。这两件事很容易一起改错。
+    """
+    # query_faq 自己开事务，指向测试的 SQLite（faq 表是空的 → 必然没命中）
+    monkeypatch.setattr("app.tools.faq.async_session_factory", sqlite_session_factory)
+    model = FakeToolModel(
+        tool_calls=(("query_faq", '{"question": "邮费是多少"}', "call_faq"),)
+    )
+    async with _wired_client(model) as client:
+        resp = await client.post("/api/chat", json=_body(message="邮费是多少"))
+    await flush(write_queue)
+
+    # 用户该看到的徽章照发，落不落库是另一回事
+    assert "tool_start" in [e for e, _ in sse_events(resp.text)]
+
+    rows = await _full_rows(sqlite_session_factory)
+    assert [r.role for r in rows] == ["user", "assistant"]
+    assert rows[1].tool_calls is None  # 那一行是最终回答，不是工具调用
+    assert "您的订单已发货" in rows[1].content
+
+    # 第二轮确实带上了"没查到"的结果
+    second_round = model.received[1]
+    assert any(isinstance(m, ToolMessage) for m in second_round)
+    assert "没有找到" in second_round[-1].content
+
+
+@pytest.mark.asyncio
+async def test_tool_failure_is_still_persisted(
+    _wired_client, write_queue, sqlite_session_factory
+):
+    """故障照写——和"没找到"相反（用户 2026-10-19 的规矩的后半句）。
+
+    故障是有诊断价值的记录：查回历史能看出"上一轮工具真的挂过"，
+    而"没找到"只是这一轮没问到。参数校验失败是最省事的故障造法
+    （`order_id` 缺失，pydantic 在进函数体之前就拦下）。
+    """
+    model = FakeToolModel(tool_calls=(("query_order", '{"oops": 1}', "call_bad"),))
+    async with _wired_client(model) as client:
+        await client.post("/api/chat", json=_body())
+    await flush(write_queue)
+
+    rows = await _full_rows(sqlite_session_factory)
+    assert [r.role for r in rows] == ["user", "assistant", "tool", "assistant"]
+    assert rows[2].content.startswith("参数不合法")  # 故障原话留在库里
 
 
 @pytest.mark.asyncio

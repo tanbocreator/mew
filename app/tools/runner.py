@@ -35,6 +35,22 @@ def set_current_conversation(conversation_id: int) -> Token:
     return current_conversation_id.set(conversation_id)
 
 
+class ToolNotFound(Exception):
+    """工具**查了、但没有结果**（比如 `query_faq` 一条都没命中）。
+
+    由工具自己抛，`run_tool` 把它翻成 `not_found=True` 的正常结果——
+    **不是失败**：回灌给模型的语气是"库里确实没有"，不是"工具出故障了"。
+    两条理由让它是异常而不是返回值：
+
+    - 工具的正常返回类型是"数据"（str / dict），"没有数据"硬塞进返回值里
+      要靠约定识别，而约定是最容易在新增工具时忘掉的东西；
+    - 抛出来之后 `run_tool` 能**只在一处**决定它不重试、不按故障渲染。
+
+    注意它必须被 `run_tool` 在 `except Exception` **之前**接住，否则会被
+    当成可重试的故障——同一个确定的结果重试几次都是没有结果。
+    """
+
+
 @dataclass(frozen=True)
 class ToolOutcome:
     """一次工具执行的结果，成功失败都长这样（失败也是要回灌的内容）。"""
@@ -44,6 +60,9 @@ class ToolOutcome:
     ok: bool
     content: str
     elapsed_ms: int
+    # 「查了但没有结果」，区别于 `ok=False` 的「没跑成」。编排层据此决定
+    # 这一对工具轨迹落不落库：没找到不落，故障照写（用户 2026-10-19 的规矩）。
+    not_found: bool = False
 
 
 def _as_text(content: Any) -> str:
@@ -80,6 +99,10 @@ async def run_tool(tool: BaseTool, tool_call: dict) -> ToolOutcome:
     `wait_for` 会把取消传播进来，必须继续往上抛：把它吞成一条"工具失败"
     回灌给模型，用户重连后就会看到一句从没发生过的"查询失败"。
 
+    另有一类**不是失败**的结果：工具抛 `ToolNotFound`（查了但没有）。
+    它既不重试、也不渲染成故障，只把 `not_found` 标出来——编排层拿它决定
+    这对轨迹落不落库（见 `ToolNotFound` 的 docstring）。
+
     两类失败的处理刻意不同（spec §6.2 / §6.3）：
     - **参数校验失败不重试**：同样的参数重试一百次还是同样的结果，
       重试只是把确定的失败拖成慢的失败。直接回灌，让模型改参数重问。
@@ -101,6 +124,17 @@ async def run_tool(tool: BaseTool, tool_call: dict) -> ToolOutcome:
         try:
             message = await asyncio.wait_for(
                 tool.ainvoke(tool_call), timeout=settings.tool_timeout_seconds
+            )
+        except ToolNotFound as exc:
+            # 必须在 `except Exception` 之前。查不到是**确定的结果**，不是
+            # 抖一下——重试只会把"没有"再问一遍，而且重试计数会把它记成故障。
+            return ToolOutcome(
+                tool_call_id=tool_call_id,
+                name=tool.name,
+                ok=True,  # 工具跑成了，只是没查到（阶段 7 就定下的口径）
+                content=str(exc),
+                elapsed_ms=_elapsed_ms(started),
+                not_found=True,
             )
         except ValidationError as exc:
             return ToolOutcome(
