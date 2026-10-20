@@ -109,6 +109,104 @@ app/main.py          ← 只做装配：建 app、挂路由、异常处理器、
 `eval/` 跑真实验收，`tests/` 是单测，两者**不共用代码路径**是刻意的：
 单测不打上游也不打真库，评估打真实上游，混在一起会导致单测变慢变贵。
 
+## 功能地图：实现了什么、怎么实现
+
+### ch01 · 纯对话链路
+
+**1. SSE 流式对话 `POST /api/chat`** —— `app/routers/chat.py`
+
+请求分两段，界限是「HTTP 状态码有没有发出去」：
+
+- **依赖阶段** `_turn_dep`：`session_id → conversation_id`（没有就建会话）→ 读最近
+  `HISTORY_READ_LIMIT` 条历史 → `build_context` 裁剪 → **`await` 落库本轮 user**。
+  超预算返 400，DB 失败返 503。
+- **流式阶段** `_stream_reply`：`astream` 逐 chunk 推 `event: token`；上游异常推
+  `event: error`，正常结束推 `event: done`；收尾统一在 `finally` 投写队列（断连也写）。
+
+**2. Prompt 模板与能力边界** —— `app/prompts/customer_service.py`
+
+模板化 System Prompt（品牌名 / 类目可注入）。核心不是话术，是**能力边界**：ch02 起从
+「不能查」改成「必须用工具查、只信工具返回、查不到直说」；禁止承诺金额/时效、禁止
+编造单号、不许提工具名。内容正确性由 `eval.run_prompt_probe` 验证，不做单测。
+
+**3. 结构化提取 `POST /api/extract`** —— `app/routers/extract.py`
+
+`with_structured_output(AfterSalesInfo, method="function_calling")` + `ainvoke`。
+上游失败返 502；输出不符合 schema 返 500 并带回原始输出。`app/schemas.py` 的
+`Field(description=...)` 和枚举**就是 Prompt**；`app/prompts/extraction.py` 补
+schema 表达不了的规则（没提订单号必须 null，不许编）。
+
+**4. 多轮上下文** —— `app/memory.py`
+
+- `SessionStore`：内存 `session_id → conversation_id`，两道上限
+  （`MAX_SESSIONS` / `SESSION_TTL_SECONDS`），惰性淘汰 + LRU，读也算活动；
+  重启丢映射是刻意接受的。
+- `rows_to_langchain`：库里原样 OpenAI 线格式 → LangChain 消息，
+  `function.arguments` 要 `json.loads` 回对象。
+- `build_context`：`trim_messages` 按预算从尾部裁；**轮次下限优先于预算**，
+  连下限都放不下才 400；当前轮 user 永不参与裁剪。
+
+### ch02 · Function Calling 工具链
+
+**5. 四张表与仓储** —— `app/models.py`、`app/repositories/`
+
+`conversations` / `messages` / `faq` / `tickets`。跨方言要点集中在 `models.py`
+（`BIGINT_ID` 的 `with_variant`、中文 ENUM 默认值给在 Python 侧）。仓储统一
+「一个函数一个完整短事务，写函数自带 commit」。细节：
+
+- `recent()` 按自增 id 倒序取 N 条再反转——秒级时间戳分不出同一轮里几条消息的先后。
+- FAQ 检索：`question` / `answer` 任一列 LIKE，通配符必须转义，空关键词返空。
+- 工单号 `T + YYYYMMDD + 3 位当天序号`，并发撞号靠主键约束兜底，rollback 后重试一次。
+
+**6. 五个工具** —— `app/tools/`
+
+| 工具 | 实现要点 |
+|---|---|
+| `query_order` / `query_product` | 确定性 mock：`hashlib` 播种（不能用内置 `hash()`），同入参同结果 |
+| `query_logistics` | 收**订单号**不收快递单号（单轮约束）；轨迹时序严格递增 |
+| `query_faq` | 真查表；没命中抛 `ToolNotFound` → `ok=True, not_found=True` |
+| `create_ticket` | 真写库：先建单、再置会话「已转人工」；`conversation_id` 走 `ContextVar`，不进签名 |
+
+`run_tool` 外壳：超时/异常重试；参数校验失败不重试；`ToolNotFound` 不重试、
+不渲染成故障；所有失败变成一句给模型读的人话（「别凭常识推测」）；缺
+`tool_call_id` 时补一个。
+
+**7. 单轮工具链编排** —— `app/routers/chat.py`
+
+```
+第 1 轮 bind_tools(5 个) → token 照推
+   └ 有 tool_call → tool_start → 执行第一个（多给的丢弃 + warning）→ tool_end
+       → 「前言 + tool_call」和「工具结果」整对落库
+           └ not_found 时整对不落库，只留 user + 最终回答
+第 2 轮 不绑工具，回灌结果 → token 流；一个字没吐则按成败说兜底话术
+```
+
+`invalid_tool_calls` 按**故障**处理（推两个事件 + 回灌「参数无法解析」），否则
+页面是一张空白回复卡。第二轮**摘掉工具**是「只做单轮」最硬的保证。
+
+**8. 消息落库与写队列** —— `app/write_queue.py`、`app/main.py`
+
+响应开始前 user 直接 `await` 写库；开始后一律 `put_nowait` 投队列（断连时
+`finally` 里的 `await` 会被再次取消）。队列满 / 落库失败丢弃并记 `dropped`。
+关停顺序：先 `drain()` 再 `engine.dispose()`。
+
+**9. 聊天页面** —— `static/index.html`
+
+单文件零依赖。手写 SSE 解析（`fetch + getReader`，`EventSource` 只支持 GET）；
+`sessionId` 刷新即换、`userId` 存 localStorage 跨会话稳定；流式渲染用
+`appendChild` 文本节点；工具徽章区分已完成 / 没查到 / 失败；出错不自动重发。
+
+### 验收脚本各自验什么
+
+| 脚本 | 验什么 |
+|---|---|
+| `scripts.smoke_llm` / `scripts.smoke_db` | 上游、MySQL 连通性 |
+| `eval.run_extraction_eval` | 提取准确率 ≥90%（字段级） |
+| `eval.run_prompt_probe` | Prompt 边界两头：没工具不许编、有工具必须真查 |
+| `eval.run_chat_eval` | 流式多 chunk + 多轮续接 |
+| `eval.run_tool_eval` | 真上游 + 真库 + 真 HTTP：工具事件序列、命中落 4 条、没找到落 2 条 |
+| `uv run pytest -q` | 142 个单测，不打上游、不打真库 |
+
 ## 六个坑（都已踩过一次，别再踩）
 
 1. **`fastapi.sse` 的两种用法只有一种对。**
