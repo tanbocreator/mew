@@ -12,15 +12,15 @@
 | **ch02** | **Function Calling 工具链**：四张表落库 + 五个工具 + 单轮工具链编排 | ✅ **已完成**（12 个任务 + 评审修复） |
 | ch03+ | Agent 循环 / 向量检索 / Langfuse | 未开始 |
 
-### 分支现状（三条都没合并，仓库**没有配置远程**）
+### 分支现状（仓库**没有配置远程**）
 
 ```
-main                     37a5bcc  ← 只有 ch01 的三个文档提交，没有任何代码
-ch01-pure-conversation   96647d9  ← main + ch01 全部实现 +（误带的）ch02 spec
-ch02-function-calling    4cd563e  ← 当前分支；ch01 + ch02 全部实现
+main                     86749d6  ← 真身：ch01 + ch02 全部实现，工作在这里
+ch01-pure-conversation   96647d9  ← 历史台阶（ch01 实现 + 误带的 ch02 spec），不再用
 ```
 
-`ch02-function-calling` 是真身，前两条只是历史台阶。**改代码前确认自己在哪条上。**
+`ch02-function-calling` 已合并进 main 后删除（快进合并，合并后 142 个单测全绿）。
+后续章节从 `main` 开新分支。
 
 ### 权威文档（改代码前先读）
 
