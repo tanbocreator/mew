@@ -1,10 +1,11 @@
 # CLAUDE.md
 
-本文件为 Claude Code（claude.ai/code）在本仓库中工作时提供指导。
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
 ## 这是什么
 
 电商智能客服系统，**按章推进**——每一章是一个能独立验收的闭环，不是按层堆叠。
+面向人的总览（快速开始、验收结果、关键取舍）在 `README.md`；本文件只写给改代码的人。
 
 | 章 | 主题 | 状态 |
 |---|---|---|
@@ -15,8 +16,8 @@
 ### 分支现状（仓库**没有配置远程**）
 
 ```
-main                     86749d6  ← 真身：ch01 + ch02 全部实现，工作在这里
-ch01-pure-conversation   96647d9  ← 历史台阶（ch01 实现 + 误带的 ch02 spec），不再用
+main                     ← 真身：ch01 + ch02 全部实现，工作在这里
+ch01-pure-conversation   ← 历史台阶（ch01 实现 + 误带的 ch02 spec），不再用
 ```
 
 `ch02-function-calling` 已合并进 main 后删除（快进合并，合并后 142 个单测全绿）。
@@ -35,10 +36,14 @@ ch01-pure-conversation   96647d9  ← 历史台阶（ch01 实现 + 误带的 ch0
 ## 常用命令
 
 ```bash
+uv sync                                  # 装依赖（Python 3.12，uv 非打包布局）
 uv run uvicorn app.main:app --reload     # 起服务；聊天页在 http://localhost:8000/
 
 uv run pytest -q                         # 全部单测，142 个，不碰真实上游、不碰真库
 uv run pytest tests/test_db.py -q        # 单个文件
+uv run pytest 'tests/test_db.py::test_name' -q   # 单条用例
+
+# 未配置 lint / formatter（pyproject 里没有 ruff / black / mypy），别自创检查命令
 
 # 连通性冒烟
 uv run python -m scripts.smoke_llm       # 上游模型
