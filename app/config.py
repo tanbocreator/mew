@@ -31,6 +31,16 @@ class Settings(BaseSettings):
     # 开着它用户一点也看不到，纯等。
     llm_extra_body: str = ""
 
+    # ── 嵌入模型（Ollama 本地 BGE-M3，OpenAI 兼容端点）──
+    # 和聊天模型分开配：DeepSeek 不提供 embeddings，嵌入走本机 Ollama。
+    # api_key 是 OpenAI SDK 的必填项，Ollama 忽略它的值；它不承载任何密钥。
+    # embed_dim 会被写进 Milvus 集合 schema，集合建好后改不了——所以冒烟脚本
+    # 必须先把「上游真实维度 = 1024」验掉，别等建完库灌了一半才发现对不上。
+    embed_base_url: str = "http://localhost:11434/v1"
+    embed_api_key: str = "ollama"
+    embed_model: str = "bge-m3"
+    embed_dim: int = 1024
+
     # ── 多轮上下文 ──
     context_token_budget: int = 4000
     min_keep_turns: int = 2
