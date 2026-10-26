@@ -15,6 +15,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from app.db import async_session_factory, engine
+from app.rag.lifecycle import close_rag_clients, warmup_rag
 from app.routers import chat, extract
 from app.write_queue import WriteQueue
 
@@ -37,15 +38,21 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     queue = WriteQueue(async_session_factory)
     queue.start()
     app.state.write_queue = queue
+    # 预热失败只 warning（见 app/rag/lifecycle.py）：Ollama 没起时
+    # 聊天、订单、工单照常可用，不能因为 RAG 把进程起不来。
+    await warmup_rag()
     try:
         yield
     finally:
-        # dispose 必须在 finally 里：drain 抛异常（worker 被取消、队列满且
-        # 没人消费）时跳过 dispose，进程退出前连接还挂在库里。
+        # 关闭顺序：drain → 关 Milvus → 关嵌入 → dispose。
+        # 三层 finally 保证任何一步抛异常，后面几步都照跑。
         try:
             await queue.drain()
         finally:
-            await engine.dispose()
+            try:
+                await close_rag_clients()
+            finally:
+                await engine.dispose()
 
 
 app = FastAPI(title="Mew help 智能客服", version="0.1.0", lifespan=lifespan)
