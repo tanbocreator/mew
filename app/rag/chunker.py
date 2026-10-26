@@ -23,6 +23,13 @@ _HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*#*\s*$")
 
 _FENCE_PREFIXES = ("```", "~~~")
 
+# 句界只看句末标点与换行。分号「；」刻意不算：中文长句里分号连接的
+# 分句共享同一个主题，从分号切开会让每块都缺半句语义。
+_SENTENCE_SPLIT = re.compile(r"(?<=[。！？!?])|\n")
+
+# 表格分隔行（| --- | --- |）；还需同时含 - 与 | 才算分隔行。
+_TABLE_SEP_RE = re.compile(r"^\s*\|?[\s:|-]+\|?\s*$")
+
 # 标题栈按层级 1..6 索引，0 位不用。
 _STACK_SIZE = 7
 
@@ -91,9 +98,9 @@ def chunk_markdown(
 
     def flush() -> None:
         nonlocal current_lines
-        answer = "\n".join(current_lines).strip()
+        body_text = "\n".join(current_lines).strip()
         current_lines = []
-        if not answer:
+        if not body_text:
             return
 
         if current_level == 0:
@@ -113,20 +120,25 @@ def chunk_markdown(
                 if title
             )
 
-        chunks.append(
-            ChunkDraft(
-                category=_truncate(category, _CATEGORY_LIMIT, "category"),
-                questions=questions,
-                answer=answer,
-                section_path=(
-                    _truncate(section_path, _SECTION_PATH_LIMIT, "section_path")
-                    if section_path
-                    else None
-                ),
-                content_type=content_type,
-                is_key_clause=is_key_clause,
-            )
+        truncated_category = _truncate(category, _CATEGORY_LIMIT, "category")
+        truncated_path = (
+            _truncate(section_path, _SECTION_PATH_LIMIT, "section_path")
+            if section_path
+            else None
         )
+
+        # 同一个 section 的正文可能切成多块：元数据相同，answer 不同。
+        for piece in _split_body(body_text, max_chars, overlap_chars):
+            chunks.append(
+                ChunkDraft(
+                    category=truncated_category,
+                    questions=questions,
+                    answer=piece,
+                    section_path=truncated_path,
+                    content_type=content_type,
+                    is_key_clause=is_key_clause,
+                )
+            )
 
     for line in body.split("\n"):
         if line.lstrip().startswith(_FENCE_PREFIXES):
@@ -152,6 +164,229 @@ def chunk_markdown(
 
     flush()
     return chunks
+
+
+def _split_body(body: str, max_chars: int, overlap_chars: int) -> list[str]:
+    """把一个 section 的正文切成若干块。
+
+    三种块各有自己的切法：
+    - 文本：按句子边界累积，块间带「完整句子」的重叠；
+    - 表格：按行切，表头与分隔行在每个块里复写；
+    - 代码：整块不可拆（拆开的代码没有意义），但允许与紧邻的
+      一段短文合并进同一块——代码示例与它的说明本就是一个语义单元。
+    """
+    pieces: list[str] = []
+    last_text: str | None = None
+    last_kind: str | None = None
+
+    for kind, content in _blocks(body):
+        if kind == "table":
+            pieces.extend(_split_table(content, max_chars))
+            last_text = None
+            last_kind = "table"
+            continue
+
+        if kind == "code":
+            if (
+                last_kind == "text"
+                and pieces
+                and len(pieces[-1]) + 1 + len(content) <= max_chars
+            ):
+                pieces[-1] = pieces[-1] + "\n" + content
+            else:
+                pieces.append(content)
+            last_text = None
+            last_kind = "code"
+            continue
+
+        text_pieces = _split_paragraph(content, max_chars, overlap_chars)
+        for position, piece in enumerate(text_pieces):
+            candidate = piece
+            if last_text is not None:
+                prefix = _overlap_prefix(last_text, overlap_chars)
+                if prefix and len(prefix) + len(piece) <= max_chars:
+                    candidate = prefix + piece
+
+            if (
+                position == 0
+                and last_kind == "code"
+                and pieces
+                and len(pieces[-1]) + 1 + len(candidate) <= max_chars
+            ):
+                pieces[-1] = pieces[-1] + "\n" + candidate
+            else:
+                pieces.append(candidate)
+
+            last_text = piece
+        last_kind = "text"
+
+    return pieces
+
+
+def _blocks(body: str) -> list[tuple[str, str]]:
+    """把正文拆成按原顺序排列的 `("text" | "code" | "table", 内容)`。
+
+    代码块从围栏行收到下一个同种围栏行；未闭合的围栏吃到正文末尾
+    （宁可当代码，也不把半截代码当普通文本按句切开）。
+    表格用「当前行含 | 且下一行是合法分隔行」识别。
+    """
+    lines = body.split("\n")
+    blocks: list[tuple[str, str]] = []
+    text_lines: list[str] = []
+
+    def flush_text() -> None:
+        nonlocal text_lines
+        content = "\n".join(text_lines).strip()
+        if content:
+            blocks.append(("text", content))
+        text_lines = []
+
+    index = 0
+    while index < len(lines):
+        line = lines[index]
+        stripped = line.lstrip()
+
+        if stripped.startswith(_FENCE_PREFIXES):
+            flush_text()
+            fence = stripped[:3]
+            code = [line]
+            index += 1
+            while index < len(lines):
+                code.append(lines[index])
+                if lines[index].lstrip().startswith(fence):
+                    index += 1
+                    break
+                index += 1
+            blocks.append(("code", "\n".join(code)))
+            continue
+
+        if _is_table_start(lines, index):
+            flush_text()
+            table = [line, lines[index + 1]]
+            index += 2
+            while (
+                index < len(lines)
+                and lines[index].strip()
+                and "|" in lines[index]
+            ):
+                table.append(lines[index])
+                index += 1
+            blocks.append(("table", "\n".join(table)))
+            continue
+
+        if not line.strip():
+            flush_text()
+            index += 1
+            continue
+
+        text_lines.append(line)
+        index += 1
+
+    flush_text()
+    return blocks
+
+
+def _is_table_start(lines: list[str], index: int) -> bool:
+    if "|" not in lines[index] or index + 1 >= len(lines):
+        return False
+    separator = lines[index + 1]
+    return (
+        "|" in separator
+        and "-" in separator
+        and _TABLE_SEP_RE.match(separator) is not None
+    )
+
+
+def _split_paragraph(
+    text: str, max_chars: int, overlap_chars: int
+) -> list[str]:
+    """按句子边界累积成块；单句超长时按 `max_chars` 硬切兜底。
+
+    累积上限取 `max_chars - overlap_chars`：给下一块开头的重叠句
+    预留位置，否则带重叠的块会稳定超出上限。
+    """
+    # 整段本来就装得下：原样返回，不重排句子与换行。切块的目的是
+    # 让每块可独立阅读，而不是把所有文本都重写过一遍。
+    if len(text) <= max_chars:
+        return [text]
+
+    target = max(1, max_chars - overlap_chars)
+    pieces: list[str] = []
+    current = ""
+
+    def push() -> None:
+        nonlocal current
+        if current:
+            pieces.append(current)
+            current = ""
+
+    for sentence in _sentences(text):
+        if len(sentence) > max_chars:
+            logger.warning(
+                "单句超过 %d 字符，按上限硬切：%s…", max_chars, sentence[:30]
+            )
+            push()
+            for start in range(0, len(sentence), max_chars):
+                pieces.append(sentence[start : start + max_chars])
+            continue
+
+        if current and len(current) + len(sentence) > target:
+            push()
+        current += sentence
+
+    push()
+    return pieces
+
+
+def _split_table(content: str, max_chars: int) -> list[str]:
+    """按数据行切表：表头与分隔行在每个块里复写，单行永不拆开。
+
+    一行本身超过上限也整行保留——拆开的表格行既读不懂，
+    也无法再拼回原来的列语义。
+    """
+    lines = content.split("\n")
+    if len(lines) < 3:
+        return [content]
+
+    header = "\n".join(lines[:2])
+    chunks: list[str] = []
+    current = header
+    has_row = False
+
+    for row in lines[2:]:
+        candidate = current + "\n" + row
+        if has_row and len(candidate) > max_chars:
+            chunks.append(current)
+            current = header + "\n" + row
+        else:
+            current = candidate
+        has_row = True
+
+    chunks.append(current)
+    return chunks
+
+
+def _overlap_prefix(prev_text: str, overlap_chars: int) -> str:
+    """从上一块尾部取**完整句子**做重叠；最后一句本身超限则不重叠。"""
+    if overlap_chars <= 0:
+        return ""
+
+    sentences = _sentences(prev_text)
+    if not sentences or len(sentences[-1]) > overlap_chars:
+        return ""
+
+    picked: list[str] = []
+    total = 0
+    for sentence in reversed(sentences):
+        if total + len(sentence) > overlap_chars:
+            break
+        picked.append(sentence)
+        total += len(sentence)
+    return "".join(reversed(picked))
+
+
+def _sentences(text: str) -> list[str]:
+    return [part.strip() for part in _SENTENCE_SPLIT.split(text) if part.strip()]
 
 
 def _split_front_matter(text: str) -> tuple[dict[str, object], str]:

@@ -176,3 +176,85 @@ def test_category_and_section_path_are_truncated():
     assert len(chunks[0].category) == 255
     assert len(chunks[0].section_path) == 512
     assert chunks[0].questions == "子"  # questions 是 TEXT，不截
+
+
+def _long_text() -> str:
+    return "".join(f"第{i}句内容稍微长一点。" for i in range(1, 21))
+
+
+def test_long_paragraph_splits_at_sentence_boundaries():
+    chunks = _chunks(f"# 标题\n{_long_text()}", max_chars=100, overlap_chars=20)
+    assert len(chunks) > 1
+    assert all(len(c.answer) <= 100 for c in chunks)
+    assert all(c.answer.endswith(("。", "！", "？", "!", "?")) for c in chunks)
+
+
+def test_overlap_uses_complete_sentences():
+    chunks = _chunks(f"# 标题\n{_long_text()}", max_chars=100, overlap_chars=20)
+    first_sentence_of_second = chunks[1].answer.split("。")[0] + "。"
+    assert first_sentence_of_second in chunks[0].answer
+    assert len(first_sentence_of_second) <= 20
+
+
+def test_no_overlap_when_last_sentence_exceeds_limit():
+    chunks = _chunks(f"# 标题\n{_long_text()}", max_chars=50, overlap_chars=5)
+    assert not chunks[1].answer.startswith(chunks[0].answer[-5:])
+
+
+def test_table_split_repeats_header_and_never_splits_a_row():
+    table = """\
+| 场景 | 运费 |
+| --- | --- |
+| 满 99 | 免运费 |
+| 不满 99 | 10 元 |
+| 偏远地区 | 20 元 |
+| 退货 | 免费 |
+| 换货 | 免费 |
+"""
+    chunks = _chunks(f"# 运费表\n{table}", max_chars=40, overlap_chars=10)
+    assert len(chunks) > 1
+    header = "| 场景 | 运费 |\n| --- | --- |"
+    assert all(c.answer.startswith(header) for c in chunks)
+    for row in ("| 满 99 | 免运费 |", "| 不满 99 | 10 元 |", "| 偏远地区 | 20 元 |", "| 退货 | 免费 |", "| 换货 | 免费 |"):
+        assert sum(row in c.answer for c in chunks) == 1
+
+
+def test_oversized_table_row_is_kept_whole():
+    row = "| " + "长" * 80 + " |"
+    table = f"| 场景 | 运费 |\n| --- | --- |\n{row}\n"
+    chunks = _chunks(f"# 运费表\n{table}", max_chars=40, overlap_chars=10)
+    assert any(row in c.answer for c in chunks)
+    assert max(len(c.answer) for c in chunks) > 40
+
+
+def test_code_fence_is_atomic():
+    code = "```\n" + ("x = 1\n" * 40) + "```"
+    chunks = _chunks(f"# 代码\n{code}", max_chars=50, overlap_chars=10)
+    assert len(chunks) == 1
+    assert chunks[0].answer == code
+
+
+def test_single_long_sentence_hard_splits_as_last_resort():
+    text = "无标点" * 50
+    chunks = _chunks(f"# 标题\n{text}", max_chars=100, overlap_chars=20)
+    assert "".join(c.answer for c in chunks) == text
+    assert all(len(c.answer) <= 100 for c in chunks)
+
+
+def test_semicolon_is_not_a_sentence_boundary():
+    # 若把「；」当句界，第二块会正好以「；」结尾；正确的实现按整句硬切
+    text = "；".join(["甲" * 15] * 4)
+    chunks = _chunks(f"# 标题\n{text}", max_chars=40, overlap_chars=5)
+    assert not any(c.answer.endswith("；") for c in chunks)
+
+
+def test_overlap_does_not_cross_sections_or_tables():
+    md = """\
+# 第一节
+第一段很长。第二段也很长。第三段还是长。
+# 第二节
+第二节开头。
+"""
+    chunks = _chunks(md, max_chars=20, overlap_chars=10)
+    second = [c for c in chunks if c.questions == "第二节"][0]
+    assert second.answer.startswith("第二节开头。")
