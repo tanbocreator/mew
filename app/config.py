@@ -41,6 +41,44 @@ class Settings(BaseSettings):
     embed_model: str = "bge-m3"
     embed_dim: int = 1024
 
+    # 单次请求带几条文本、等多久。离线构建时按批送，在线检索一条也走同一客户端。
+    # 超时按秒给：空闲后首条实测 4.1s（Ollama 卸载了模型），30s 足够覆盖冷启动。
+    embed_batch_size: int = 16
+    embed_timeout_seconds: float = 30
+
+    # 启动预热：在 lifespan 里先嵌入一条，把模型加载进显存。失败只 warning
+    # 不阻断启动——预热是优化，不是服务能起来的前提。
+    embed_warmup: bool = True
+    embed_warmup_timeout_seconds: float = 60
+
+    # ── 向量库（Milvus，与 MySQL 同机）──
+    # 只存 id + vector，正文与元数据以 MySQL 为权威。milvus_token 默认空串：
+    # 本地 standalone 不开认证；不给任何"看起来能用"的假凭据。
+    milvus_uri: str = "http://192.168.172.130:19530"
+    milvus_token: str = ""
+    milvus_collection: str = "knowledge"
+    # Strong：写完立刻可搜。验收流程是「构建完马上检索」，最终一致会读出空结果。
+    milvus_consistency_level: str = "Strong"
+
+    # ── 在线检索 ──
+    # Top-K 与相似度下限（COSINE，越大越像）。阈值是标定出来的，不是拍的：
+    # 改动必须重跑 eval.run_rag_eval --case calibrate。
+    rag_top_k: int = 3
+    rag_score_threshold: float = 0.4
+
+    # ── 知识库构建 ──
+    knowledge_dir: str = "knowledge"
+    chunk_max_chars: int = 500
+    chunk_overlap_chars: int = 80
+
+    # ── 对话挖掘 ──
+    # 语义去重阈值：问题向量的余弦 ≥ 该值视为重复，只留一条。
+    qa_dedup_threshold: float = 0.95
+    qa_mining_batch_size: int = 8
+    qa_mining_conversation_limit: int = 200
+    # 单个会话拼成转写文本的字符上限，超了截断——防止一次塞爆上下文。
+    qa_transcript_max_chars: int = 4000
+
     # ── 多轮上下文 ──
     context_token_budget: int = 4000
     min_keep_turns: int = 2
