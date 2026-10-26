@@ -80,6 +80,7 @@ class MilvusVectorStore:
     ) -> None:
         self._collection_name = collection
         self._dim = dim
+        self._consistency_level = consistency_level
         self._client = client or AsyncMilvusClient(
             uri=uri,
             token=token,
@@ -104,6 +105,9 @@ class MilvusVectorStore:
                 vector_field_name="vector",
                 metric_type="COSINE",
                 auto_id=False,
+                # 客户端构造时的一致性不会自动带到每个请求（见 search），
+                # 建集合时也显式给一次，保证集合属性与检索口径一致。
+                consistency_level=self._consistency_level,
             ),
         )
 
@@ -134,6 +138,12 @@ class MilvusVectorStore:
                 anns_field="vector",
                 search_params={"metric_type": "COSINE"},
                 limit=limit,
+                # 必须显式带：pymilvus 3.x 的 fast client 不会把构造参数里的
+                # consistency_level 带进 search。实测 1024 维临时集合里，
+                # 刚 upsert 完立刻搜，8 次里有 1-4 次返回空；带上 Strong
+                # 后 8/8 都能立刻看到。正式构建与验收之间虽然有间隔，
+                # 但这属于「配置写了却没生效」，不能靠时间差掩盖。
+                consistency_level=self._consistency_level,
             ),
         )
 

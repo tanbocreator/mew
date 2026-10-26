@@ -79,6 +79,10 @@ async def test_ensure_collection_creates_with_cosine_and_dim():
     assert created["vector_field_name"] == "vector"
     assert created["metric_type"] == "COSINE"
     assert created["auto_id"] is False
+    # 一致性要同时落在集合和每次检索上：只在客户端构造时给一次，
+    # pymilvus 3.x 的 fast client **不会**把它带到 search 请求里，
+    # 于是刚写入的向量可能搜不到（实测 8 次里偶发 1-4 次空结果）。
+    assert created["consistency_level"] == "Strong"
 
 
 @pytest.mark.asyncio
@@ -161,6 +165,7 @@ async def test_search_passes_cosine_params_and_limit():
     assert kwargs["anns_field"] == "vector"
     assert kwargs["search_params"] == {"metric_type": "COSINE"}
     assert kwargs["limit"] == 3
+    assert kwargs["consistency_level"] == "Strong"
 
 
 @pytest.mark.asyncio
