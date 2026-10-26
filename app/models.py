@@ -18,9 +18,11 @@ from datetime import datetime
 from sqlalchemy import (
     JSON,
     BigInteger,
+    Boolean,
     DateTime,
     Enum,
     ForeignKey,
+    Index,
     Integer,
     String,
     Text,
@@ -104,3 +106,73 @@ class Ticket(Base):
         Enum("待处理", "已处理", name="ticket_status"), default="待处理"
     )
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+
+
+class KnowledgeChunk(Base):
+    """知识库 chunk 的权威原文（spec §6）；Milvus 只存 id + 向量。
+
+    `category/questions/answer` 三列拼成向量化文本，`section_path` 等
+    其余列是检索后展示与溯源的元数据，不进向量。`prev/next_chunk_id`
+    只对文档切出来的块有意义，FAQ / 挖掘出的 QA 对不设指针。
+    """
+
+    __tablename__ = "knowledge_chunks"
+
+    id: Mapped[int] = mapped_column(BIGINT_ID, primary_key=True, autoincrement=True)
+    category: Mapped[str] = mapped_column(String(255), nullable=False)
+    questions: Mapped[str] = mapped_column(Text, nullable=False)
+    answer: Mapped[str] = mapped_column(Text, nullable=False)
+    section_path: Mapped[str | None] = mapped_column(String(512))
+    content_type: Mapped[str | None] = mapped_column(String(32))
+    is_key_clause: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    # 自引用外键：删除某块时相邻指针自动置 NULL（DDL 的 ON DELETE SET NULL）。
+    prev_chunk_id: Mapped[int | None] = mapped_column(
+        BIGINT_ID, ForeignKey("knowledge_chunks.id", ondelete="SET NULL")
+    )
+    next_chunk_id: Mapped[int | None] = mapped_column(
+        BIGINT_ID, ForeignKey("knowledge_chunks.id", ondelete="SET NULL")
+    )
+    # Milvus 主键是字符串形式回填，与集合里的 VARCHAR 主键对齐。
+    vector_id: Mapped[str | None] = mapped_column(String(64))
+    # 默认值给在 Python 侧：SQLite 测试库由 create_all 建，不信 DDL 默认值。
+    vectorize_status: Mapped[str] = mapped_column(
+        Enum("pending", "done", name="vectorize_status"),
+        nullable=False,
+        default="pending",
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, server_default=func.now(), onupdate=func.now()
+    )
+    # 索引名与 DDL 一致；用 index=True 会生成 ix_ 前缀的另一套名字。
+    __table_args__ = (
+        Index("idx_category", "category"),
+        Index("idx_vectorize_status", "vectorize_status"),
+    )
+
+
+class QaExtractionStaging(Base):
+    """历史对话抽 QA 的暂存表：分批抽取 → 整体去重 → 保留项入知识库。
+
+    `status` 三个状态就是去重的状态机：抽出来是 `extracted`，去重后
+    要么 `kept` 要么 `discarded`。`source_ref` 只在这里用于「这批会话
+    挖过没有」的幂等判断，不进最终知识库。
+    """
+
+    __tablename__ = "qa_extraction_staging"
+
+    id: Mapped[int] = mapped_column(BIGINT_ID, primary_key=True, autoincrement=True)
+    batch_no: Mapped[str] = mapped_column(String(64), nullable=False)
+    source_ref: Mapped[str | None] = mapped_column(String(255))
+    question: Mapped[str] = mapped_column(Text, nullable=False)
+    answer: Mapped[str] = mapped_column(Text, nullable=False)
+    status: Mapped[str] = mapped_column(
+        Enum("extracted", "kept", "discarded", name="qa_staging_status"),
+        nullable=False,
+        default="extracted",
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+    __table_args__ = (
+        Index("idx_batch_no", "batch_no"),
+        Index("idx_status", "status"),
+    )

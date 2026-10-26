@@ -56,3 +56,16 @@ async def search_by_keyword(
         FaqHit(question=f.question, answer=f.answer, category=f.category)
         for f in rows
     ]
+
+
+async def list_all(session: AsyncSession) -> list[FaqHit]:
+    """全量读出 FAQ，按 id 升序。构建知识库时把它们整体灌进 knowledge_chunks。
+
+    不设 limit：这张表是配置数据（种子 7 条），不是用户聊天记录；
+    真要涨到需要分批的量级，再像历史对话那样在 SQL 侧限死。
+    """
+    rows = await session.scalars(select(Faq).order_by(Faq.id))
+    return [
+        FaqHit(question=f.question, answer=f.answer, category=f.category)
+        for f in rows
+    ]
