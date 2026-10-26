@@ -1,5 +1,6 @@
 from app.prompts.customer_service import render_system_message
 from app.prompts.extraction import EXTRACTION_PROMPT
+from app.tools import TOOLS_BY_NAME
 
 
 def test_render_system_message_substitutes_variables():
@@ -27,3 +28,16 @@ def test_system_message_allows_tools_but_forbids_making_things_up():
 def test_extraction_prompt_renders_with_text_only():
     msgs = EXTRACTION_PROMPT.format_messages(text="订单 123 要退货")
     assert "订单 123 要退货" in msgs[-1].content
+
+
+def test_query_faq_description_requests_full_question_and_semantics():
+    description = TOOLS_BY_NAME["query_faq"].description
+    assert "完整" in description
+    assert "语义" in description
+    assert "关键词" not in description  # spec §12.1：不要留下关键词检索的暗示
+
+
+def test_system_prompt_requires_faq_tool_before_clarifying():
+    content = render_system_message(brand_name="测试商城", business_scope="服饰").content
+    assert "完整原话" in content
+    assert "不要先反问" in content
