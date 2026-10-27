@@ -48,6 +48,7 @@ def test_rag_settings_defaults():
         "rag_score_threshold": 0.4,
         "rag_judge_accept_score": 0.8,
         "rag_judge_reject_score": 0.5,
+        "rag_judge_timeout_seconds": 3,
         "knowledge_dir": "knowledge",
         "chunk_max_chars": 500,
         "chunk_overlap_chars": 80,

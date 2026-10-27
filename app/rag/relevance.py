@@ -10,6 +10,7 @@ dense-only 对「知识库里根本没有的主题」没有缺席概念：用户
 这里不引入关键词表、不做多路融合。
 """
 
+import asyncio
 import logging
 import re
 from typing import Protocol, Sequence, TypeVar
@@ -34,8 +35,9 @@ _VERDICT_RE = re.compile(r"^\s*\[(\d+)\]\s*(相关|不相关)\s*$", re.MULTILINE
 
 
 class JudgeableHit(Protocol):
-    """判定只需要这三段文本；`KnowledgeHit` 与评估脚本的行对象都满足。"""
+    """判定与分档需要的字段；`KnowledgeHit` 与评估脚本的行对象都满足。"""
 
+    score: float
     category: str
     questions: str
     answer: str
@@ -67,13 +69,18 @@ async def filter_relevant(
 
     model = model or get_chat_model()
     try:
-        output = await model.ainvoke(
-            [
-                SystemMessage(content=JUDGE_SYSTEM_PROMPT),
-                HumanMessage(content=_render_judge_input(question, hits)),
-            ]
+        # 判定必须自己设 deadline：工具整体只有 TOOL_TIMEOUT_SECONDS，
+        # 慢上游会把「检索成功 + 判定慢」拖成工具超时，fail-open 就失效了。
+        output = await asyncio.wait_for(
+            model.ainvoke(
+                [
+                    SystemMessage(content=JUDGE_SYSTEM_PROMPT),
+                    HumanMessage(content=_render_judge_input(question, hits)),
+                ]
+            ),
+            timeout=settings.rag_judge_timeout_seconds,
         )
-    except Exception as exc:  # noqa: BLE001 - 判定失败必须 fail-open
+    except Exception as exc:  # noqa: BLE001 - 判定失败/超时都必须 fail-open
         logger.warning("相关性判定失败（%s），退回 dense 命中", exc)
         return list(hits)
 

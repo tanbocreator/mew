@@ -71,6 +71,10 @@ class Settings(BaseSettings):
     # 0.5 直接判无，中间才花一次 LLM 调用批量判定。判定失败 fail-open。
     rag_judge_accept_score: float = 0.8
     rag_judge_reject_score: float = 0.5
+    # 判定必须有自己的 deadline：工具整体只有 TOOL_TIMEOUT_SECONDS（5s），
+    # 一次慢上游会把「检索成功 + 判定慢」拖成工具超时，fail-open 就失效了。
+    # 超时按判定失败处理，退回 dense 命中。
+    rag_judge_timeout_seconds: float = 3
 
     # ── 知识库构建 ──
     knowledge_dir: str = "knowledge"

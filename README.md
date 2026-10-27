@@ -15,6 +15,7 @@ cp .env.example .env                       # 填 LLM_API_KEY 与数据库口令
 
 mysql -h <host> -u root -p --default-character-set=utf8mb4 < sql/01_schema.sql
 mysql -h <host> -u root -p --default-character-set=utf8mb4 < sql/02_seed.sql  # 7 条 FAQ
+mysql -h <host> -u root -p --default-character-set=utf8mb4 < sql/03_schema.sql # ch03 两张表
 
 # ch03 前置：本地 Ollama 有 bge-m3（1024 维），Milvus 可达
 ollama pull bge-m3
@@ -175,7 +176,7 @@ MySQL 是正文与元数据的权威，Milvus 只存 `id + vector`。中断只�
 
 | 验证 | 命令 | 结果 |
 |---|---|---|
-| 单测 | `uv run pytest -q` | **256 passed**（不打上游、不打真库） |
+| 单测 | `uv run pytest -q` | **257 passed**（不打上游、不打真库） |
 | 提取准确率 | `uv run python -m eval.run_extraction_eval` | `order_id` 10/10、`issue_type` 10/10（通过线 90%） |
 | System Prompt 硬边界 | `uv run python -m eval.run_prompt_probe` | 6 条探针；关键词断言要人复核，模型偶尔会在「不绑工具」那条编造物流 |
 | 验收 1 + 2 | `uv run python -m eval.run_chat_eval` | 20 chunk 流式到达（首 token 0.84s）；第二轮承接第一轮话题 |
@@ -216,7 +217,7 @@ curl -X POST localhost:8000/api/extract -H 'Content-Type: application/json' \
 app/
   config.py        配置唯一来源（pydantic-settings）
   db.py            全仓库唯一的建引擎处 + Base + get_session
-  models.py        五张表的 ORM 映射（含 knowledge_chunks / qa_extraction_staging）
+  models.py        六张表的 ORM 映射（含 knowledge_chunks / qa_extraction_staging）
   repositories/    conversations / messages / faq / tickets / knowledge
   tools/           五个工具 + 执行器（重试、超时、not_found）
   rag/             chunker / embedding / vector_store / build / search / mining /
@@ -232,7 +233,7 @@ knowledge/          4 篇 Markdown 知识文档（切块前原文）
 scripts/            build_knowledge / mine_qa / 连通性 smoke
 sql/                建表与种子数据（教程版本 DDL）
 eval/               评估集与五个真实服务验收脚本
-tests/              256 个单测，不打上游、不打真库
+tests/              257 个单测，不打上游、不打真库
 static/index.html   单文件聊天页
 dev-notes/          ch01.md · ch02.md · ch03.md，逐阶段开发留痕（含翻车与返工）
 docs/superpowers/   各章的 spec 与实施计划

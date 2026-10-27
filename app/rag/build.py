@@ -119,6 +119,8 @@ async def build_knowledge(
     if reset:
         # 顺序不能反：先删向量，再清 MySQL。反过来的话删 MySQL 后
         # Milvus 里会留一批指向不存在 chunk 的向量。
+        # 已知缺口：drop 成功、clear 之前进程死掉，MySQL 会留下 done 行但
+        # 集合已空；下一次非 reset 构建不会自愈（spec §7.5 接受这个缺口）。
         await store.drop()
         async with factory() as session:
             removed = await clear_chunks(session)

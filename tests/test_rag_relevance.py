@@ -4,12 +4,14 @@
 怎么失败」，不重复测检索。假模型吐真实的 `AIMessage`，生产代码路径不变。
 """
 
+import asyncio
 import logging
 from dataclasses import dataclass
 
 import pytest
 from langchain_core.messages import AIMessage
 
+from app.config import settings
 from app.rag.relevance import filter_relevant
 
 
@@ -96,6 +98,30 @@ async def test_judge_failure_fails_open(caplog) -> None:
 
     with caplog.at_level(logging.WARNING):
         kept = await filter_relevant("邮费是多少", hits, model=model)
+
+    assert kept == hits
+    assert "判定失败" in caplog.text
+    assert "退回" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_judge_timeout_fails_open(caplog, monkeypatch) -> None:
+    """判定慢不能拖垮整个工具：自己的 deadline 到了就退回 dense 命中。
+
+    `run_tool` 外层只有 5 秒，判定若不设上限，慢上游会把「检索成功」
+    变成 `ok=False` 的超时故障。
+    """
+
+    class SlowModel:
+        async def ainvoke(self, messages):
+            await asyncio.sleep(1)
+            return AIMessage(content="[1] 相关")
+
+    monkeypatch.setattr(settings, "rag_judge_timeout_seconds", 0.01)
+    hits = _hits(0.67, 0.62)
+
+    with caplog.at_level(logging.WARNING):
+        kept = await filter_relevant("邮费是多少", hits, model=SlowModel())
 
     assert kept == hits
     assert "判定失败" in caplog.text

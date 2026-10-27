@@ -40,10 +40,9 @@ from app.rag.chunker import ChunkDraft, vector_text
 from app.rag.embedding import EmbeddingError, get_embedder
 from app.rag.lifecycle import close_rag_clients
 from app.rag.relevance import filter_relevant
-from app.rag.search import KnowledgeHit, search_faq
+from app.rag.search import RagInconsistentError, search_faq
 from app.rag.vector_store import (
     MilvusVectorStore,
-    VectorHit,
     VectorStoreError,
     get_vector_store,
 )
@@ -78,29 +77,6 @@ def parse_sse(text: str) -> list[tuple[str, dict]]:
     return events
 
 
-async def _top_hits(embedder, store, question: str) -> list[KnowledgeHit]:
-    """返回与在线 `search_faq` 同形的命中，顺序与 Milvus 分数一致。"""
-    vector = await embedder.embed_query(question)
-    hits: list[VectorHit] = await store.search(vector, limit=3)
-    async with async_session_factory() as session:
-        rows = await get_chunks_by_ids(session, [hit.id for hit in hits])
-    row_map = {row.id: row for row in rows}
-    return [
-        KnowledgeHit(
-            chunk_id=hit.id,
-            score=hit.score,
-            category=row_map[hit.id].category,
-            questions=row_map[hit.id].questions,
-            answer=row_map[hit.id].answer,
-            section_path=row_map[hit.id].section_path,
-            content_type=row_map[hit.id].content_type,
-            is_key_clause=row_map[hit.id].is_key_clause,
-        )
-        for hit in hits
-        if hit.id in row_map
-    ]
-
-
 async def calibrate() -> bool:
     print("\n" + "=" * 60)
     print("calibrate：相关性判定标定与「邮费」直查")
@@ -119,8 +95,8 @@ async def calibrate() -> bool:
     for question in POSITIVES + NEGATIVES:
         print(f"\n问题：{question}")
         try:
-            hits = await _top_hits(embedder, store, question)
-        except (VectorStoreError, EmbeddingError) as exc:
+            hits = await search_faq(question, embedder=embedder, store=store)
+        except (VectorStoreError, EmbeddingError, RagInconsistentError) as exc:
             print(
                 f"  检索不可用：{exc}\n"
                 "  先运行 `uv run python -m scripts.build_knowledge`，"

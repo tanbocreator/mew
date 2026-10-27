@@ -43,7 +43,7 @@ ch01-pure-conversation   ← 历史台阶（ch01 实现 + 误带的 ch02 spec）
 uv sync                                  # 装依赖（Python 3.12，uv 非打包布局）
 uv run uvicorn app.main:app --reload     # 起服务；聊天页在 http://localhost:8000/
 
-uv run pytest -q                         # 全部单测，256 个，不碰真实上游、不碰真库
+uv run pytest -q                         # 全部单测，257 个，不碰真实上游、不碰真库
 uv run pytest tests/test_db.py -q        # 单个文件
 uv run pytest 'tests/test_db.py::test_name' -q   # 单条用例
 
@@ -77,6 +77,7 @@ uv run python -m <任何脚本>                 # ⚠️ 一律用 -m，见下�
 ```bash
 mysql -h 192.168.172.130 -u root -p --default-character-set=utf8mb4 < sql/01_schema.sql
 mysql -h 192.168.172.130 -u root -p --default-character-set=utf8mb4 < sql/02_seed.sql   # 7 条 FAQ
+mysql -h 192.168.172.130 -u root -p --default-character-set=utf8mb4 < sql/03_schema.sql # ch03 两张表
 ```
 
 ## 硬约束
@@ -219,7 +220,8 @@ schema 表达不了的规则（没提订单号必须 null，不许编）。
 
 **10. Markdown 结构感知切块** —— `app/rag/chunker.py`
 
-front matter 读 `category` / `title`；按标题栈生成 `section_path`；正文超
+front matter 只认 `type` / `key_clause` / `title`；标题栈决定 `category` /
+`section_path`；正文超
 `CHUNK_MAX_CHARS` 递归切，优先句末标点，带 `CHUNK_OVERLAP_CHARS` 重叠；
 大表格按行拆且每块重复表头；代码块围栏内不切。**嵌入文本只拼
 `category + questions + answer`**，`section_path` / `content_type` /
@@ -267,7 +269,7 @@ lifespan 启动时预热嵌入（失败只 warning，不阻断起服务）；关
 | `eval.run_rag_eval --case calibrate` | 7 个问题：正例判定后保留、负例全拒 |
 | `eval.run_rag_eval --case e2e` | 真 HTTP：「邮费是多少」→ `query_faq` → 回答含 99/10 |
 | `eval.run_rag_eval --case resume` | 临时集合：1 done + 2 pending → 重跑全 done |
-| `uv run pytest -q` | 256 个单测，不打上游、不打真库 |
+| `uv run pytest -q` | 257 个单测，不打上游、不打真库 |
 
 ## 八个坑（都已踩过一次，别再踩）
 
