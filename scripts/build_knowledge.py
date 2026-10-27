@@ -14,7 +14,7 @@ import asyncio
 import sys
 
 from app.config import settings
-from app.db import async_session_factory
+from app.db import async_session_factory, engine
 from app.rag.build import build_knowledge, load_document_drafts
 from app.rag.embedding import close_embedder
 from app.rag.vector_store import close_vector_store
@@ -77,6 +77,9 @@ async def main() -> int:
     finally:
         await close_embedder()
         await close_vector_store()
+        # 不 dispose 的话，aiomysql 连接会在事件循环关闭后析构，
+        # 退出时甩一段 "Event loop is closed" 的吓人 traceback。
+        await engine.dispose()
 
     print(
         f"[完成] 文档 {report.documents} 个，新增块 {report.chunks_created}，"

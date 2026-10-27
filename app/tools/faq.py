@@ -13,10 +13,15 @@
 标 `not_found` 还另有一个用处：编排层**不把这一对工具轨迹落库**
 （用户 2026-10-19 的规矩：「查不到就不要写进库里」）。故障照写——
 故障是有诊断价值的记录，而"没找到"只是这一轮没问到。
+
+检索命中后在灰色区间做一次批量相关性判定（spec §9.4）：dense-only 会把
+"主题相近"的段落端给「货到付款」这类库里没有的主题，判定负责把它们拒掉。
+判定失败 fail-open，退回 dense 命中——它是增强，不是检索的前提。
 """
 
 from langchain_core.tools import tool
 
+from app.rag.relevance import filter_relevant
 from app.rag.search import search_faq
 from app.tools.runner import ToolNotFound
 
@@ -34,7 +39,7 @@ async def query_faq(question: str) -> str:
     # 只 strip 首尾空白：语义检索吃的是整句，截词、去客套话都会改变
     # 句向量，反而把本来能命中的问题推远。
     question = question.strip()
-    hits = await search_faq(question)
+    hits = await filter_relevant(question, await search_faq(question))
     if not hits:
         # 越明确越好（spec §9.3）：告诉模型"库里没有"，它才会老实说不知道。
         # 回一句空列表的话，模型很容易自己拿常识把答案补上。

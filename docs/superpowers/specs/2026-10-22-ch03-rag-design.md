@@ -25,6 +25,8 @@
 
 - **关键词召回 / 混合检索 / rerank**：本章只做 dense 单路。`faq` 表的
   `search_by_keyword` 保留但**不再在 `query_faq` 路径上**，不做兜底。
+  **例外（2026-10-27 用户批准）**：dense 召回后允许一次批量的 LLM 相关性判定，
+  用于把「主题相近」和「直接回答」分开；召回仍然只有 BGE-M3 一路，见 §9.4。
 - 多路召回融合、查询改写、多向量/稀疏向量（BGE-M3 的 sparse / colbert 输出不用）。
 - Agent 循环、多轮工具调用：ch02 的单轮编排一行不改。
 - 对话挖掘的增量调度平台：只做独立 CLI + 系统计划任务，不引 Celery / Airflow。
@@ -504,6 +506,36 @@ async def query_faq(question: str) -> str:
 
 **这是 Prompt 变更**，验收要覆盖「邮费是多少」的真实对话。
 
+### 9.4 相关性判定（2026-10-27 变更）
+
+**为什么加**：标定实测「支持货到付款吗」top-1 = 0.6798（命中「配送范围」），
+高于正例最低 0.6646；dense-only 对「知识库里没有的主题」没有缺席概念，
+总会返回最近的段落。单一绝对阈值无法分开，改文档措辞的裕度只有约 0.02，
+用户明确否掉。
+
+**怎么加**：`app/rag/relevance.py` 的 `filter_relevant(question, hits)`：
+dense 召回后，按 top-1 分数分三段处理。
+
+| top-1 | 行为 | 是否调用 LLM |
+|---|---|---|
+| `>= RAG_JUDGE_ACCEPT_SCORE`（0.8） | 直接采信全部命中 | 否 |
+| `< RAG_JUDGE_REJECT_SCORE`（0.5） | 直接视为没查到 | 否 |
+| 中间灰色区间 | 一次批量判定所有命中，只保留「直接回答」的 | 是，一次 |
+
+- 判定把所有命中放进**同一次**请求，逐条输出 `[n] 相关 / [n] 不相关`；
+  全部不相关 → `query_faq` 抛 `ToolNotFound`（`ok=True, not_found=True`）。
+- **判定失败 fail-open**：调用异常、输出无法解析、条数对不上，都退回 dense
+  命中并 `logger.warning`。判定是增强，不是检索可用性的前提；不能让一次
+  上游抖动把正常 FAQ 变成「查不到」。
+- **这不是关键词/混合检索**：召回路径仍然只有 BGE-M3；判定只在灰色区间
+  做一次语义判断，不引入词表、不做多路融合、不换向量库。
+- `query_faq` 的签名、返回格式、`ToolNotFound` 语义、落库行为全部不变；
+  判定在工具内部完成，模型看到的仍是编号列表。
+
+**标定口径随之改变**：`eval.run_rag_eval --case calibrate` 仍打印原始 top-3
+分数，但不再要求「单一阈值可分」；改为验证在线路径——正例经判定后至少保留
+一条，负例经判定后全部被拒。
+
 ## 10. 配置
 
 `app/config.py` 新增（全部有默认值；`.env.example` 同步）：
@@ -523,7 +555,9 @@ async def query_faq(question: str) -> str:
 | `milvus_collection` | `knowledge` | 集合名 |
 | `milvus_consistency_level` | `Strong` | 构建后立刻可搜 |
 | `rag_top_k` | `3` | 在线 Top-K |
-| `rag_score_threshold` | `0.4` | 初步值，需标定 |
+| `rag_score_threshold` | `0.4` | dense 召回下限 |
+| `rag_judge_accept_score` | `0.8` | top-1 达到此值直接采信，不调判定 |
+| `rag_judge_reject_score` | `0.5` | top-1 低于此值直接判无，不调判定 |
 | `knowledge_dir` | `knowledge` | 文档目录（相对仓库根） |
 | `chunk_max_chars` | `500` | 块最终最大字符数 |
 | `chunk_overlap_chars` | `80` | 相邻文本块重叠上限 |
@@ -577,6 +611,7 @@ timeout=embed_warmup_timeout_seconds)`；任何异常只 `logger.warning`，不�
 | `tests/test_repositories_knowledge.py` | SQLite：插入 pending、按键查重、指针、pending 顺序、mark done、按 id 取、删除、清空、staging 插入/状态/来源去重 |
 | `tests/test_rag_build.py` | 文档→pending→done、重跑幂等、故障后 pending 保留并续做、`--vectorize-only`、`--dry-run` 不写库、reset 顺序 |
 | `tests/test_rag_search.py` | Top-K、阈值过滤、缺 id 的跳过与全缺报错、空问题、嵌入/Milvus 故障传播 |
+| `tests/test_rag_relevance.py` | 高分区不调判定、低分区直接拒、灰色区间批量判定、全部不相关、解析失败/调用失败 fail-open、空命中不调模型 |
 | `tests/test_rag_mining.py` | 会话筛选与跳过已挖、分批、`extracted` 写入、精确/语义去重、`kept`/`discarded`、非法 source id、单批失败继续 |
 | `tests/test_tools_db.py::TestQueryFaq` | **重写**：注入假 `search_faq`，断言命中格式、空结果抛 `ToolNotFound`、问题原样透传、签名仍只有 `question` |
 | `tests/test_config.py` | 新配置默认值 |
@@ -643,10 +678,15 @@ uv run python -m scripts.build_knowledge
 - **正例**：邮费是多少 / 退货政策是什么 / 支持七天无理由吗 / 退款多久到账；
 - **负例**：今天天气怎么样 / 支持货到付款吗 / 你们老板是谁。
 
-选一个 `RAG_SCORE_THRESHOLD`，要求正例 top-1 过线、负例不过线；
-把每条的分数和最终阈值写进 `dev-notes/ch03.md` 与 `.env.example` 注释。
-**如果找不到同时满足的阈值，停下来问用户**——这说明「只做 dense 单路」在当前
-数据上分不开，属于选型/方案问题，不能偷偷加关键词规则。
+打印分数之后，对每条问题走**在线路径**（`filter_relevant`）：
+
+- 正例：判定后至少保留一条命中；
+- 负例：判定后一条都不保留（`query_faq` 会返回 `not_found`）。
+
+把每条的原始 top-1、判定结果、灰色区间阈值写进 `dev-notes/ch03.md` 与
+`.env.example` 注释。2026-10-27 的实测结论：原始 top-1 不可分
+（正例最低 0.6646 < 负例最高 0.6798），因此引入了 §9.4 的灰色区间判定；
+`RAG_SCORE_THRESHOLD` 仍是 dense 召回下限，不再承担正负例分离的职责。
 
 ### 13.4 回归
 
@@ -665,7 +705,7 @@ uv run python -m eval.run_rag_eval     # ch03 三条（calibrate / e2e / resume�
 |---|---|---|
 | 1 | Milvus 与 MySQL 当前未起 | 单测先走假实现；真实验收等用户拉起容器；README 写清 compose 步骤 |
 | 2 | 冷启动 4–6s > `TOOL_TIMEOUT_SECONDS=5` | 启动预热 + `OLLAMA_KEEP_ALIVE=-1`；不调大全局超时 |
-| 3 | 单一阈值分不开正/负例 | §13.3 标定；分不开就停下问用户，不加关键词兜底 |
+| 3 | 单一阈值分不开正/负例 | 已实测发生；按 §9.4 加灰色区间 LLM 判定，不加关键词兜底 |
 | 4 | 模型对「邮费是多少」先反问 | §9.3 Prompt 规则 + 工具描述；e2e 验证；仍失败则停下问用户 |
 | 5 | `AsyncMilvusClient.create_collection` 的 index_params / consistency 参数与文档版本有差异 | 先用 Context7 查当前版本文档；冒烟脚本实测；必要时退回同步 `MilvusClient` + `asyncio.to_thread`，`VectorStore` 接口不变——这是实现细节，不是换库 |
 | 6 | Milvus COSINE 的 `distance` 方向 | 冒烟脚本用两个已知向量验方向；适配器统一成「越大越相似」 |

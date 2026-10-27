@@ -66,6 +66,12 @@ class Settings(BaseSettings):
     rag_top_k: int = 3
     rag_score_threshold: float = 0.4
 
+    # 灰色区间相关性判定（spec §9.4）。dense-only 对「库里没有的主题」
+    # 没有缺席概念，总会返回最近的段落；top-1 高到 0.8 直接采信、低于
+    # 0.5 直接判无，中间才花一次 LLM 调用批量判定。判定失败 fail-open。
+    rag_judge_accept_score: float = 0.8
+    rag_judge_reject_score: float = 0.5
+
     # ── 知识库构建 ──
     knowledge_dir: str = "knowledge"
     chunk_max_chars: int = 500

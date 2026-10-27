@@ -46,6 +46,8 @@ def test_rag_settings_defaults():
         "milvus_consistency_level": "Strong",
         "rag_top_k": 3,
         "rag_score_threshold": 0.4,
+        "rag_judge_accept_score": 0.8,
+        "rag_judge_reject_score": 0.5,
         "knowledge_dir": "knowledge",
         "chunk_max_chars": 500,
         "chunk_overlap_chars": 80,
