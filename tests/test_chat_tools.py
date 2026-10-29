@@ -23,7 +23,8 @@ import pytest
 from langchain_core.messages import ToolMessage
 from sqlalchemy import select
 
-from app.models import Faq, Message
+from app.models import Message
+from app.rag.search import KnowledgeHit
 from app.repositories.conversations import create_conversation
 from app.repositories.messages import MessageRow, append_many
 from app.routers.chat import _execute_tool, _stream_reply
@@ -231,8 +232,11 @@ async def test_faq_miss_is_not_persisted(
     **但第二轮照常拿到工具结果**——不落库只影响历史，不影响这一轮模型
     知不知道"没查到"。这两件事很容易一起改错。
     """
-    # query_faq 自己开事务，指向测试的 SQLite（faq 表是空的 → 必然没命中）
-    monkeypatch.setattr("app.tools.faq.async_session_factory", sqlite_session_factory)
+    # query_faq 走语义检索，直接让检索返回空——"查了没有"是这一条要的输入
+    async def fake_search(question):
+        return []
+
+    monkeypatch.setattr("app.tools.faq.search_faq", fake_search)
     model = FakeToolModel(
         tool_calls=(("query_faq", '{"question": "邮费是多少"}', "call_faq"),)
     )
@@ -506,15 +510,27 @@ async def test_unicode_tool_result_round_trips(
 ):
     """Review Focus 3：工具结果含中文、emoji、换行，写库再读回来必须无损。
 
-    用真 `query_faq`（它的返回天然带中文和换行）而不是编一个字符串：
+    走真 `query_faq` 的格式化路径（不是编一个字符串直接塞 ToolMessage）：
     "工具结果"这条路走的是 `run_tool` → 事件 → ToolMessage → 落库 → 读回，
     每一段都可能有自己的编码习惯，只测其中一段等于没测。
     """
-    monkeypatch.setattr("app.tools.faq.async_session_factory", sqlite_session_factory)
     nasty = "退货要 🐱 完好\n第二行有换行\t还有制表符"
-    async with sqlite_session_factory() as session:
-        session.add(Faq(question="退货政策", answer=nasty, category="售后"))
-        await session.commit()
+
+    async def fake_search(question):
+        return [
+            KnowledgeHit(
+                chunk_id=1,
+                score=0.9,
+                category="售后",
+                questions="退货政策",
+                answer=nasty,
+                section_path=None,
+                content_type="faq",
+                is_key_clause=False,
+            )
+        ]
+
+    monkeypatch.setattr("app.tools.faq.search_faq", fake_search)
 
     model = FakeToolModel(tool_calls=[("query_faq", '{"question": "退货"}', "call_faq")])
     async with _wired_client(model) as client:

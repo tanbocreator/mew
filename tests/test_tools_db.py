@@ -1,8 +1,8 @@
-"""两个真查库的工具：`query_faq` 与 `create_ticket`。
+"""工具层：`query_faq` 的检索语义与 `create_ticket` 的真查库。
 
-SQL 语义（LIKE 转义、取前 N 条）已经在 `test_repositories_faq.py` /
-`test_repositories_tickets.py` 里钉过了，这里**不重复测仓储**——测的是工具层
-多出来的那三件事：
+检索语义（阈值、去重、索引失配）已经在 `test_rag_search.py` 里钉过了，
+这里**不重复测检索**——`query_faq` 只是个薄壳，测它把结果读成模型能用的
+样子、把"没查到"和"跑失败"分开。剩下的重点是工单：
 
 1. **查不到 ≠ 失败**。`ok=False` 的意思是"工具没跑成"，不是"没查到"。
    查不到是 `ok=True, not_found=True` + 一句明说没有的话，这个区别决定了
@@ -15,7 +15,9 @@ SQL 语义（LIKE 转义、取前 N 条）已经在 `test_repositories_faq.py` /
 import pytest
 from sqlalchemy import select
 
-from app.models import Conversation, Faq, Ticket
+from app.models import Conversation, Ticket
+from app.rag.embedding import EmbeddingError
+from app.rag.search import KnowledgeHit
 from app.repositories.conversations import create_conversation
 from app.tools import ALL_TOOLS, TOOLS_BY_NAME
 from app.tools.runner import current_conversation_id, run_tool, set_current_conversation
@@ -28,21 +30,17 @@ def _call(name: str, args: dict, call_id: str = "call_1") -> dict:
 
 @pytest.fixture
 def db_tools(sqlite_session_factory, monkeypatch):
-    """把工具自己开的事务指到 SQLite 上。
+    """把 `create_ticket` 自己开的事务指到 SQLite 上。
 
-    打在**工具模块**上而不是 `app.db` 上：两个工具用的是
+    `query_faq` 不再直接查库（检索走 `app.rag.search`，由
+    `test_rag_search.py` 用假 embedder/store 覆盖），所以这里只剩工单。
+    打在**工具模块**上而不是 `app.db` 上：工具用的是
     `from app.db import async_session_factory`，名字在建模块时就绑好了，
     改 `app.db` 里那个改名不影响已导入的引用。同一个坑 ch01 的
     `test_lifespan.py` 也踩过一次。
     """
-    monkeypatch.setattr("app.tools.faq.async_session_factory", sqlite_session_factory)
     monkeypatch.setattr("app.tools.ticket.async_session_factory", sqlite_session_factory)
     return sqlite_session_factory
-
-
-async def _seed_faq(session, question: str, answer: str, category: str = "售后") -> None:
-    session.add(Faq(question=question, answer=answer, category=category))
-    await session.commit()
 
 
 async def _conversation_status(factory, conversation_id: int) -> str:
@@ -75,69 +73,130 @@ def test_registry_has_five_tools() -> None:
 
 class TestQueryFaq:
     @pytest.mark.asyncio
-    async def test_returns_the_matching_answer(
-        self, db_tools, sqlite_session_factory
-    ) -> None:
-        """验收 2 的路径：命中种子数据并把它带回给模型。"""
-        async with sqlite_session_factory() as s:
-            await _seed_faq(
-                s, "退货政策是什么？", "自签收之日起 7 天内可申请无理由退货。"
-            )
-
-        out = await run_tool(
-            TOOLS_BY_NAME["query_faq"], _call("query_faq", {"question": "退货政策"})
+    async def test_hit_is_formatted_numbered_list(self, monkeypatch) -> None:
+        """命中后要排成模型好读的编号列表，而不是把 dataclass 直接扔回去。"""
+        hit = KnowledgeHit(
+            chunk_id=1,
+            score=0.9,
+            category="配送与运费",
+            questions="运费标准",
+            answer="满 99 元免运费，不满收 10 元。",
+            section_path="配送与运费 > 运费标准",
+            content_type="policy",
+            is_key_clause=False,
         )
 
-        assert out.ok is True
-        assert "7 天" in out.content
-        assert "退货政策是什么" in out.content
+        async def fake_search(question):
+            return [hit]
 
-    @pytest.mark.asyncio
-    async def test_reports_miss_for_unknown_keyword(
-        self, db_tools, sqlite_session_factory
-    ) -> None:
-        """验收 3：查不到就是查不到，不许返回不相干的条目凑数。
-
-        `ok is True` 是这条的重点——**查不到不是失败**。`not_found is True`
-        是另一层：它和"跑失败"分开，编排层才不会把"没问到"写进历史。
-        种子库里全是退货、发票、发货这类条目，搜「邮费」一条都不沾边。
-        """
-        async with sqlite_session_factory() as s:
-            await _seed_faq(s, "退货政策是什么？", "七天无理由。", category="售后")
-            await _seed_faq(s, "发票怎么开？", "确认收货后 3 个工作日。", category="支付")
+        monkeypatch.setattr("app.tools.faq.search_faq", fake_search)
 
         out = await run_tool(
             TOOLS_BY_NAME["query_faq"], _call("query_faq", {"question": "邮费是多少"})
         )
-
-        assert out.ok is True  # 工具跑成了，只是没查到
-        assert out.not_found is True  # 编排层据此不落这一对轨迹
-        assert "没有找到" in out.content
-        assert "退货" not in out.content  # 尤其不能把不相干的条目塞回来
+        assert out.ok is True
+        assert out.not_found is False
+        assert "找到 1 条相关内容" in out.content
+        assert "问：运费标准" in out.content
+        assert "答：满 99 元免运费" in out.content
 
     @pytest.mark.asyncio
-    async def test_wildcard_in_question_does_not_dump_the_table(
-        self, db_tools, sqlite_session_factory
-    ) -> None:
-        """Review Focus 2 在工具层的复现：模型原样转述了用户那句「满 100 减 20%」。
+    async def test_empty_result_is_not_found_not_failure(self, monkeypatch) -> None:
+        """没召回命中不是失败：`ok=True, not_found=True`，语气是"查了没有"。"""
 
-        工具层必须**原样透传**给仓储、不许自己做任何清洗——转义的责任在
-        仓储那一层。这里钉的是"透传"这件事：工具要是顺手 strip 掉 % 或者
-        去拼 SQL，转义那几条测试就白写了。
+        async def fake_search(question):
+            return []
+
+        monkeypatch.setattr("app.tools.faq.search_faq", fake_search)
+
+        out = await run_tool(
+            TOOLS_BY_NAME["query_faq"], _call("query_faq", {"question": "邮费是多少"})
+        )
+        assert out.ok is True
+        assert out.not_found is True
+        assert "知识库里没有找到" in out.content
+
+    @pytest.mark.asyncio
+    async def test_grey_zone_rejection_becomes_not_found(self, monkeypatch) -> None:
+        """dense 返回了灰色区间命中，但相关性判定全拒 → 仍是「查了没有」。
+
+        判定放在工具内部，所以 `not_found` 的语义不变；这里只钉住接线，
+        判定逻辑本身由 `test_rag_relevance.py` 覆盖。
         """
-        async with sqlite_session_factory() as s:
-            await _seed_faq(s, "满减怎么计算？", "按实付金额计算。", category="支付")
-            await _seed_faq(s, "退货政策是什么？", "七天无理由。", category="售后")
+        hit = KnowledgeHit(
+            chunk_id=1,
+            score=0.67,
+            category="配送与运费",
+            questions="配送范围",
+            answer="全国大部分地区可送达。",
+            section_path=None,
+            content_type="policy",
+            is_key_clause=False,
+        )
+        seen = []
+
+        async def fake_search(question):
+            return [hit]
+
+        async def fake_filter(question, hits):
+            seen.append((question, hits))
+            return []
+
+        monkeypatch.setattr("app.tools.faq.search_faq", fake_search)
+        monkeypatch.setattr("app.tools.faq.filter_relevant", fake_filter)
 
         out = await run_tool(
             TOOLS_BY_NAME["query_faq"],
-            _call("query_faq", {"question": "满 100 减 20% 怎么算"}),
+            _call("query_faq", {"question": "  支持货到付款吗  "}),
         )
-
         assert out.ok is True
         assert out.not_found is True
-        assert "没有找到" in out.content
-        assert "退货" not in out.content  # 一个 % 不该把全表捞出来
+        assert "知识库里没有找到" in out.content
+        assert seen == [("支持货到付款吗", [hit])]
+
+    @pytest.mark.asyncio
+    async def test_question_is_passed_verbatim(self, monkeypatch) -> None:
+        """语义检索吃整句：工具只 strip 首尾空白，不截词、不改写。"""
+        seen = []
+
+        async def fake_search(question):
+            seen.append(question)
+            return []
+
+        monkeypatch.setattr("app.tools.faq.search_faq", fake_search)
+
+        await run_tool(
+            TOOLS_BY_NAME["query_faq"],
+            _call("query_faq", {"question": "  邮费是多少  "}),
+        )
+        assert seen == ["邮费是多少"]  # tool 负责 strip，语义检索收整句
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("exc", [EmbeddingError("x"), RuntimeError("x")])
+    async def test_retrieval_failure_is_failure_not_not_found(
+        self, monkeypatch, exc
+    ) -> None:
+        """嵌入挂了、Milvus 挂了都是**跑不成**，要按故障回灌给模型。"""
+
+        async def fake_search(question):
+            raise exc
+
+        monkeypatch.setattr("app.tools.faq.search_faq", fake_search)
+
+        out = await run_tool(
+            TOOLS_BY_NAME["query_faq"], _call("query_faq", {"question": "邮费是多少"})
+        )
+        assert out.ok is False
+        assert out.not_found is False
+        assert "执行出错" in out.content
+        assert "不要凭常识推测" in out.content
+
+
+def test_query_faq_signature_still_only_question() -> None:
+    assert (
+        set(TOOLS_BY_NAME["query_faq"].args_schema.model_json_schema()["properties"])
+        == {"question"}
+    )
 
 
 class TestCreateTicket:
@@ -244,11 +303,11 @@ def test_ticket_type_is_limited_to_the_three_enum_values() -> None:
 
 
 def test_db_tools_are_async() -> None:
-    """两个查库的工具必须是 async 函数，不能是同步函数里套 asyncio.run。
+    """这两个工具必须都是 async 函数，不能是同步函数里套 asyncio.run。
 
-    同步版的 `ainvoke` 会被 LangChain 丢进线程池执行，而
-    `async_session_factory` 的连接绑在创建它的事件循环上——在线程里
-    新起一个循环去用它，症状是挂死或者乱码，不是一条干净的报错。
+    `create_ticket` 的数据库连接绑在创建它的事件循环上，同步版被 LangChain
+    丢进线程池执行时，症状是挂死或者乱码，不是一条干净的报错；
+    `query_faq` 要 await 嵌入与 Milvus 客户端，同步函数根本没法写。
     """
     for name in ("query_faq", "create_ticket"):
         assert TOOLS_BY_NAME[name].coroutine is not None, name

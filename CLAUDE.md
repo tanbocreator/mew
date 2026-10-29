@@ -11,17 +11,19 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 |---|---|---|
 | **ch01** | **纯对话链路**：SSE 流式对话 + Prompt 模板 + 结构化提取 + 最简多轮上下文 | ✅ 已完成 |
 | **ch02** | **Function Calling 工具链**：四张表落库 + 五个工具 + 单轮工具链编排 | ✅ **已完成**（12 个任务 + 评审修复） |
-| ch03+ | Agent 循环 / 向量检索 / Langfuse | 未开始 |
+| **ch03** | **RAG 知识库**：Markdown 切块 + 对话挖掘 + MySQL/Milvus 双写 + 稠密检索 + 灰色区间判定 | ✅ **已完成**（15 个任务 + 评审修复） |
+| ch04+ | Agent 循环 / Langfuse | 未开始 |
 
 ### 分支现状（仓库**没有配置远程**）
 
 ```
-main                     ← 真身：ch01 + ch02 全部实现，工作在这里
+main                     ← 真身：ch01 + ch02 全部实现
+ch03-rag                 ← 当前工作分支：ch03 RAG 知识库，验收通过后合并回 main
 ch01-pure-conversation   ← 历史台阶（ch01 实现 + 误带的 ch02 spec），不再用
 ```
 
-`ch02-function-calling` 已合并进 main 后删除（快进合并，合并后 142 个单测全绿）。
-后续章节从 `main` 开新分支。
+`ch02-function-calling` 已合并进 main 后删除。ch03 的验收与文档完成后
+再合并；**不要直接改 main**。后续章节从 `main` 开新分支。
 
 ### 权威文档（改代码前先读）
 
@@ -31,7 +33,9 @@ ch01-pure-conversation   ← 历史台阶（ch01 实现 + 误带的 ch02 spec）
 | `docs/superpowers/specs/2026-10-12-ch02-data-layer-design.md` | ch02 数据层设计（四张表） |
 | `docs/superpowers/specs/2026-10-13-ch02-function-calling-design.md` | ch02 工具链 spec，**ch02 冲突时以它为准** |
 | `docs/superpowers/plans/2026-10-14-ch02-function-calling.md` | 12 个任务的实施计划，是 spec 的论证 |
-| `dev-notes/ch01.md` · `dev-notes/ch02.md` | 逐阶段开发留痕，翻车与返工都在里面，**排查问题先看它** |
+| `docs/superpowers/specs/2026-10-22-ch03-rag-design.md` | ch03 RAG spec（含 §9.4 灰色区间判定变更），**ch03 冲突时以它为准** |
+| `docs/superpowers/plans/2026-10-23-ch03-rag.md` | 15 个任务的实施计划 |
+| `dev-notes/ch01.md` · `dev-notes/ch02.md` · `dev-notes/ch03.md` | 逐阶段开发留痕，翻车与返工都在里面，**排查问题先看它** |
 
 ## 常用命令
 
@@ -39,7 +43,7 @@ ch01-pure-conversation   ← 历史台阶（ch01 实现 + 误带的 ch02 spec）
 uv sync                                  # 装依赖（Python 3.12，uv 非打包布局）
 uv run uvicorn app.main:app --reload     # 起服务；聊天页在 http://localhost:8000/
 
-uv run pytest -q                         # 全部单测，142 个，不碰真实上游、不碰真库
+uv run pytest -q                         # 全部单测，257 个，不碰真实上游、不碰真库
 uv run pytest tests/test_db.py -q        # 单个文件
 uv run pytest 'tests/test_db.py::test_name' -q   # 单条用例
 
@@ -48,12 +52,22 @@ uv run pytest 'tests/test_db.py::test_name' -q   # 单条用例
 # 连通性冒烟
 uv run python -m scripts.smoke_llm       # 上游模型
 uv run python -m scripts.smoke_db        # MySQL：版本 + 中文 ENUM 往返 + 回滚，连不上就是配置错
+uv run python -m scripts.smoke_embedding # Ollama BGE-M3，验维度 1024
+uv run python -m scripts.smoke_milvus    # Milvus：建临时集合、写入、检索、删除
+
+# 知识库（Ollama + Milvus + MySQL 都要在）
+uv run python -m scripts.build_knowledge             # 文档 + FAQ + 挖掘保留项 → 知识库
+uv run python -m scripts.build_knowledge --vectorize-only   # 只补 pending
+uv run python -m scripts.build_knowledge --reset     # 破坏性，只能人手动跑
+uv run python -m scripts.mine_qa --limit 5 --batch-size 5   # 挖掘 QA 到暂存表
 
 # 真实模型验收（会花钱打上游），都必须在仓库根目录用 -m 形式跑
 uv run python -m eval.run_extraction_eval   # 提取准确率，≥90% 才退出码 0
-uv run python -m eval.run_prompt_probe      # System Prompt 硬边界
+uv run python -m eval.run_prompt_probe      # System Prompt 硬边界（关键词断言，需人复核）
 uv run python -m eval.run_chat_eval         # 验收 1（流式）+ 验收 2（多轮续接）
 uv run python -m eval.run_tool_eval         # ch02 三条工具链验收（真上游 + 真库）
+uv run python -m eval.run_rag_eval          # ch03 全部：calibrate + e2e + resume
+uv run python -m eval.run_rag_eval --case calibrate   # 只跑标定（真 Ollama/Milvus/MySQL）
 
 uv run python -m <任何脚本>                 # ⚠️ 一律用 -m，见下「六个坑」
 ```
@@ -63,6 +77,7 @@ uv run python -m <任何脚本>                 # ⚠️ 一律用 -m，见下�
 ```bash
 mysql -h 192.168.172.130 -u root -p --default-character-set=utf8mb4 < sql/01_schema.sql
 mysql -h 192.168.172.130 -u root -p --default-character-set=utf8mb4 < sql/02_seed.sql   # 7 条 FAQ
+mysql -h 192.168.172.130 -u root -p --default-character-set=utf8mb4 < sql/03_schema.sql # ch03 两张表
 ```
 
 ## 硬约束
@@ -87,14 +102,16 @@ app/config.py        ← 配置唯一来源（pydantic-settings）
    ↓
 app/db.py            ← 全仓库唯一的建引擎处 + Base + get_session 依赖
    ↓
-app/models.py        ← 四张表的 ORM 映射
+app/models.py        ← 六张表的 ORM 映射（含 knowledge_chunks / qa_extraction_staging）
    ↓
-app/repositories/    ← 仓储层（conversations / messages / faq / tickets）
+app/repositories/    ← 仓储层（conversations / messages / faq / tickets / knowledge）
+   ↓
+app/rag/             ← 切块 / 嵌入 / Milvus / 构建 / 检索 / 挖掘 / 相关性判定 / 生命周期
    ↓
 app/tools/           ← 工具层：注册表 + runner（重试/超时/not_found）+ 五个工具
 app/write_queue.py   ← 响应开始后的写入队列（后台 worker 落库）
 app/llm.py           ← 模型工厂，把配置翻译成一个 ChatOpenAI
-app/prompts/         ← Prompt 模板（customer_service.py / extraction.py）
+app/prompts/         ← Prompt 模板（customer_service.py / extraction.py / mining.py）
 app/memory.py        ← 会话存储 + token 预算裁剪
 app/schemas.py       ← 请求体与提取结果模型
    ↓
@@ -102,6 +119,9 @@ app/routers/         ← chat.py（SSE）/ extract.py
    ↓
 app/main.py          ← 只做装配：建 app、挂路由、异常处理器、静态页
 ```
+
+`knowledge/` 是切块前的 Markdown 原文，`scripts/` 是构建、挖掘与连通性入口。
+两者都在 `app/` 之外，只通过 CLI 和 `app.rag` 交互。
 
 **依赖单向，不许反向。** `routers/` 不被任何下层 import，`main.py` 只做装配不做业务——
 这是为了后续章节能插进来而不动已有代码。
@@ -196,18 +216,62 @@ schema 表达不了的规则（没提订单号必须 null，不许编）。
 `sessionId` 刷新即换、`userId` 存 localStorage 跨会话稳定；流式渲染用
 `appendChild` 文本节点；工具徽章区分已完成 / 没查到 / 失败；出错不自动重发。
 
+### ch03 · RAG 知识库
+
+**10. Markdown 结构感知切块** —— `app/rag/chunker.py`
+
+front matter 只认 `type` / `key_clause` / `title`；标题栈决定 `category` /
+`section_path`；正文超
+`CHUNK_MAX_CHARS` 递归切，优先句末标点，带 `CHUNK_OVERLAP_CHARS` 重叠；
+大表格按行拆且每块重复表头；代码块围栏内不切。**嵌入文本只拼
+`category + questions + answer`**，`section_path` / `content_type` /
+`is_key_clause` / `prev/next` 只入库不向量化。政策文档 `questions` 用章节标题，
+FAQ / 挖掘 QA 用真实用户问法。
+
+**11. 两张表与双写构建** —— `app/models.py`、`app/rag/build.py`
+
+`knowledge_chunks` 权威（正文 + 元数据 + `status`/`vector_id`），
+`qa_extraction_staging` 是挖掘暂存。构建顺序固定：MySQL 写 `pending` →
+BGE-M3 嵌入 → Milvus `upsert`（pk = chunk id）→ 回填 `vector_id`、置 `done`。
+中断只会留 `pending`，重跑同一主键 upsert 天然幂等。`--reset` 删集合，
+**只能人手动跑**。FAQ 表行和 `kept` 暂存行也在同一次构建里入库。
+
+**12. 对话挖掘** —— `app/rag/mining.py`、`scripts/mine_qa.py`
+
+按 `source_ref` 跳过已挖过的会话 → `with_structured_output(QaExtraction)` 抽
+QA → 先精确归一化去重，再与「已有知识问题 + 本批保留项」做余弦去重
+（`QA_DEDUP_THRESHOLD`）→ `kept/discarded`。挖掘**不自动构建**，人看过
+暂存表再跑 `build_knowledge`。
+
+**13. 在线检索与灰色区间判定** —— `app/rag/search.py`、`app/rag/relevance.py`
+
+`search_faq`：问题嵌入 → Milvus top-K（`consistency_level="Strong"` 显式传）→
+按 `RAG_SCORE_THRESHOLD` 丢低分 → 用 MySQL 回填正文，**保持 Milvus 顺序**。
+`filter_relevant`：top-1 ≥ 0.8 全采信、< 0.5 全拒、中间一次批量 LLM 判定；
+失败/解析不了/编号对不上一律 fail-open 退回 dense 命中。`query_faq` 契约不变，
+全拒时仍抛 `ToolNotFound`。
+
+**14. 生命周期** —— `app/rag/lifecycle.py`、`app/main.py`
+
+lifespan 启动时预热嵌入（失败只 warning，不阻断起服务）；关闭时按
+「关 Milvus → 关嵌入 → dispose 引擎」顺序收尾。
+
 ### 验收脚本各自验什么
 
 | 脚本 | 验什么 |
 |---|---|
 | `scripts.smoke_llm` / `scripts.smoke_db` | 上游、MySQL 连通性 |
+| `scripts.smoke_embedding` / `scripts.smoke_milvus` | Ollama BGE-M3（维度 1024）、Milvus 建集合/写入/检索/删除 |
 | `eval.run_extraction_eval` | 提取准确率 ≥90%（字段级） |
-| `eval.run_prompt_probe` | Prompt 边界两头：没工具不许编、有工具必须真查 |
+| `eval.run_prompt_probe` | Prompt 边界两头：没工具不许编、有工具必须真查（关键词断言，需人复核） |
 | `eval.run_chat_eval` | 流式多 chunk + 多轮续接 |
 | `eval.run_tool_eval` | 真上游 + 真库 + 真 HTTP：工具事件序列、命中落 4 条、没找到落 2 条 |
-| `uv run pytest -q` | 142 个单测，不打上游、不打真库 |
+| `eval.run_rag_eval --case calibrate` | 7 个问题：正例判定后保留、负例全拒 |
+| `eval.run_rag_eval --case e2e` | 真 HTTP：「邮费是多少」→ `query_faq` → 回答含 99/10 |
+| `eval.run_rag_eval --case resume` | 临时集合：1 done + 2 pending → 重跑全 done |
+| `uv run pytest -q` | 257 个单测，不打上游、不打真库 |
 
-## 六个坑（都已踩过一次，别再踩）
+## 八个坑（都已踩过一次，别再踩）
 
 1. **`fastapi.sse` 的两种用法只有一种对。**
    必须用装饰器形式 `@router.post(..., response_class=EventSourceResponse)` + async generator
@@ -236,6 +300,14 @@ schema 表达不了的规则（没提订单号必须 null，不许编）。
    `app/db.py` 用 `URL.create(...)` 拼连接串，但 SQLAlchemy 的 `URL.__str__`
    默认 `hide_password=True`（防日志泄露）。直接 `str(url)` 去连库就是拿星号当口令，
    症状是"口令明明对却认证失败"。必须 `render_as_string(hide_password=False)`。
+
+7. **Milvus 的一致性级别必须显式传。** pymilvus 3.x 的 fast client 不会从
+   client / collection 级继承：`create_collection` 与**每一次** `search` 都要
+   `consistency_level="Strong"`。漏了 `search` 那条的症状是"刚构建完检索为空"。
+
+8. **BGE-M3 是 1024 维，维度写进 Milvus schema。** 换嵌入模型或改 `EMBED_DIM`
+   必须先 `--reset` 重建集合，否则 upsert 报维度不匹配。Ollama 空闲会卸模型，
+   首条实测 4.1s，所以 `EMBED_TIMEOUT_SECONDS=30` + 启动预热，别把冷启动当故障。
 
 ## 测试约定
 
@@ -270,6 +342,11 @@ schema 表达不了的规则（没提订单号必须 null，不许编）。
 | 编排第二轮**摘掉工具**回灌，而不是"绑着但忽略" | 绑着就等于再给模型一次胡说八道的机会；摘掉才是真的收敛 |
 | `query_logistics` 收**订单号**不收快递单号 | 模型手上只有订单号；多一次查表换快递单号是多余的一跳 |
 | `create_ticket` 用 `contextvars.ContextVar` 拿 `conversation_id` | 见上「工具形参」——它是隐式上下文，不是模型该填的参数 |
+| **ch03 不改 `query_faq` 的契约** | 模型看到的签名、返回格式、`ToolNotFound` 语义都不变，只换内部检索实现 |
+| **MySQL 是知识库唯一权威，Milvus 只存 id + vector** | 删集合重建不碰正文；`pending → done` 状态机让中断续做天然幂等 |
+| **dense 单路 + 灰色区间 LLM 判定** | 实测绝对阈值不可分（正例最低 0.6646 < 负例最高 0.6798）；判定只在 `[0.5, 0.8)` 花一次调用，失败 fail-open，不是第二条召回路径 |
+| **嵌入文本 = `category + questions + answer`** | 只有这三段进向量；改它等于重建全部向量，其余元数据只入库 |
+| **挖掘不自动入库** | 暂存表先给人看，`kept` 项由下一次 `build_knowledge` 带进知识库 |
 
 ## 工作方式
 

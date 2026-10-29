@@ -36,6 +36,24 @@ from app.routers.chat import get_write_queue
 from app.write_queue import WriteQueue
 
 
+@pytest.fixture(autouse=True)
+def _no_rag_lifecycle(monkeypatch):
+    """全仓单测一律不碰真 Ollama / Milvus。
+
+    `fastapi.testclient.TestClient(app)` 会**真的跑 lifespan**（`extract`
+    路由的用例就是这么用的），而 ch03 的 lifespan 现在包含嵌入预热。
+    不拦的话，每建一次 TestClient 都会去连一次 localhost:11434——单测
+    因此变慢，且在「上游通不通」上变得依赖机器状态。
+    RAG 生命周期的真实行为由 `tests/test_lifespan.py` 单独注入桩验证。
+    """
+
+    async def noop():
+        return None
+
+    monkeypatch.setattr("app.main.warmup_rag", noop)
+    monkeypatch.setattr("app.main.close_rag_clients", noop)
+
+
 class FakeChatModel:
     """按预置 token 列表流式吐字；记录收到的消息供断言。
 

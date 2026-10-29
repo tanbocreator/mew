@@ -20,6 +20,21 @@ from app.repositories.conversations import create_conversation
 from app.repositories.messages import MessageRow
 
 
+@pytest.fixture(autouse=True)
+def _no_rag_lifecycle(monkeypatch):
+    """lifespan 测试一律不碰真 Ollama / Milvus。
+
+    真实预热与关闭由下面对应的三条用例单独钉；其余用例只关心
+    写队列与引擎，别让启动顺手去连 192.168.172.130。
+    """
+
+    async def noop():
+        return None
+
+    monkeypatch.setattr("app.main.warmup_rag", noop)
+    monkeypatch.setattr("app.main.close_rag_clients", noop)
+
+
 async def _count_messages(factory, conversation_id: int) -> int:
     async with factory() as session:
         return await session.scalar(
@@ -85,3 +100,78 @@ async def test_shutdown_disposes_engine_even_if_drain_fails(monkeypatch):
             pass
 
     assert disposed == [True]
+
+
+@pytest.mark.asyncio
+async def test_lifespan_calls_warmup_and_close(monkeypatch, sqlite_session_factory):
+    monkeypatch.setattr("app.main.async_session_factory", sqlite_session_factory)
+    calls = []
+
+    async def warm():
+        calls.append("warm")
+
+    async def close():
+        calls.append("close")
+
+    monkeypatch.setattr("app.main.warmup_rag", warm)
+    monkeypatch.setattr("app.main.close_rag_clients", close)
+
+    async with app.router.lifespan_context(app):
+        pass
+
+    assert calls == ["warm", "close"]
+
+
+@pytest.mark.asyncio
+async def test_warmup_failure_only_warns(monkeypatch, caplog):
+    """预热失败不许让进程起不来：Ollama 没起时聊天仍应可用。"""
+    from app.rag import lifecycle
+
+    class BrokenEmbedder:
+        async def warmup(self):
+            raise RuntimeError("Ollama 没起")
+
+    monkeypatch.setattr(lifecycle, "get_embedder", lambda: BrokenEmbedder())
+    monkeypatch.setattr(lifecycle.settings, "embed_warmup", True)
+
+    with caplog.at_level("WARNING"):
+        await lifecycle.warmup_rag()
+
+    assert "预热失败" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_close_order_is_milvus_then_embedder(monkeypatch):
+    from app.rag import lifecycle
+
+    calls = []
+
+    async def close_store():
+        calls.append("milvus")
+
+    async def close_embedder():
+        calls.append("embedder")
+
+    monkeypatch.setattr(lifecycle, "close_vector_store", close_store)
+    monkeypatch.setattr(lifecycle, "close_embedder", close_embedder)
+    await lifecycle.close_rag_clients()
+    assert calls == ["milvus", "embedder"]
+
+
+@pytest.mark.asyncio
+async def test_close_continues_after_milvus_failure(monkeypatch):
+    from app.rag import lifecycle
+
+    calls = []
+
+    async def fail_store():
+        calls.append("milvus")
+        raise RuntimeError("boom")
+
+    async def close_embedder():
+        calls.append("embedder")
+
+    monkeypatch.setattr(lifecycle, "close_vector_store", fail_store)
+    monkeypatch.setattr(lifecycle, "close_embedder", close_embedder)
+    await lifecycle.close_rag_clients()
+    assert calls == ["milvus", "embedder"]

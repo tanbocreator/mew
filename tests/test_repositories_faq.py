@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 from app.models import Faq
-from app.repositories.faq import search_by_keyword
+from app.repositories.faq import list_all, search_by_keyword
 
 
 async def _insert_faq(session, *, question, answer, category) -> None:
@@ -80,6 +80,15 @@ async def test_search_empty_keyword_returns_nothing(sqlite_session):
         sqlite_session, question="满减怎么算", answer="满 100 减 20", category="支付"
     )
     assert await search_by_keyword(sqlite_session, "") == []
+
+
+@pytest.mark.asyncio
+async def test_list_all_returns_rows_in_id_order(sqlite_session):
+    """构建知识库要按 id 顺序把 FAQ 全量读出来，顺序必须稳定。"""
+    await _insert_faq(sqlite_session, question="问1", answer="答1", category="售后")
+    await _insert_faq(sqlite_session, question="问2", answer="答2", category="支付")
+    hits = await list_all(sqlite_session)
+    assert [h.question for h in hits] == ["问1", "问2"]
 
 
 def test_seed_contains_return_policy_and_lacks_shipping_fee():
