@@ -176,3 +176,76 @@ class QaExtractionStaging(Base):
         Index("idx_batch_no", "batch_no"),
         Index("idx_status", "status"),
     )
+
+
+class LowConfidenceQuestion(Base):
+    """低置信度问题池（spec §6.2）：检索无命中/证据不足时的用户原话。
+
+    本章只写不读；`user_feedback` 入口留给 ch09。`conversation_id`
+    可空——评估脚本直调工具时没有会话。
+    """
+
+    __tablename__ = "low_confidence_questions"
+
+    id: Mapped[int] = mapped_column(BIGINT_ID, primary_key=True, autoincrement=True)
+    conversation_id: Mapped[int | None] = mapped_column(
+        BIGINT_ID, ForeignKey("conversations.id"), nullable=True
+    )
+    raw_question: Mapped[str] = mapped_column(Text, nullable=False)
+    source: Mapped[str] = mapped_column(
+        Enum(
+            "retrieval_low_conf",
+            "self_check",
+            "user_feedback",
+            name="low_confidence_source",
+        ),
+        nullable=False,
+    )
+    reason: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+    __table_args__ = (
+        Index("idx_source", "source"),
+        Index("idx_created_at", "created_at"),
+    )
+
+
+class FaithCase(Base):
+    """ch04 忠实度编造个案台账（spec §6.2）。
+
+    `eval_id` 唯一，一题一行；`seen_count` 跨轮累计。复发时状态退回
+    「未解决」，但 `resolved_at` 保留，用来辨认「同一题又编了」。
+    """
+
+    __tablename__ = "faith_cases"
+
+    id: Mapped[int] = mapped_column(BIGINT_ID, primary_key=True, autoincrement=True)
+    eval_id: Mapped[str] = mapped_column(String(16), nullable=False)
+    bucket: Mapped[str] = mapped_column(String(24), nullable=False)
+    query: Mapped[str] = mapped_column(String(512), nullable=False)
+    strategy: Mapped[str] = mapped_column(
+        String(24), nullable=False, default="hybrid_rerank"
+    )
+    answer: Mapped[str] = mapped_column(Text, nullable=False)
+    reason: Mapped[str] = mapped_column(Text, nullable=False)
+    citations: Mapped[list[dict] | None] = mapped_column(JSON)
+    judge_model: Mapped[str | None] = mapped_column(String(64))
+    # 默认值给在 Python 侧：SQLite 测试库由 create_all 建，不信 DDL 默认值。
+    status: Mapped[str] = mapped_column(
+        Enum("未解决", "已解决", "无需解决", name="faith_case_status"),
+        nullable=False,
+        default="未解决",
+    )
+    seen_count: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    first_seen_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+    last_seen_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+    resolution: Mapped[str | None] = mapped_column(String(300))
+    resolved_at: Mapped[datetime | None] = mapped_column(DateTime)
+    __table_args__ = (
+        Index("uk_eval_id", "eval_id", unique=True),
+        # SQLite 的索引名是全库共享的，qa_extraction_staging 已经占了
+        # idx_status；MySQL 的索引名按表隔离，DDL 里两表都叫 idx_status。
+        # 生产表结构以 sql/04_schema.sql 为准，这里只在 MySQL 侧声明，
+        # 避免 SQLite 单测建表时撞名。
+        Index("idx_status", "status").ddl_if(dialect="mysql"),
+        Index("idx_last_seen_at", "last_seen_at"),
+    )
