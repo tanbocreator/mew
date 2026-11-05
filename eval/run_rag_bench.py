@@ -1,20 +1,25 @@
-"""ch04 检索评估与重排阈值标定（spec §13.3 / §13.6）。
+"""ch04 四策略检索评估、生成段、负例段与重排阈值标定（spec §13）。
 
-这一步只跑**检索段**：四策略（dense / bm25 / hybrid / hybrid_rerank）
-在 40 题上各跑 Top-10，算 Recall@1/3/5/10 与 MRR@10，按总表、桶、
-难度聚合，写 Markdown 报告。生成段与负例段在 Task 18 补上，这里先占位。
+一条命令跑完整套：
 
-运行方式（**打真 Ollama + Milvus + MySQL + 上游改写模型**）：
-
-    uv run python -m eval.run_rag_bench --case retrieval
-    uv run python -m eval.run_rag_bench --case calibrate-rerank
     uv run python -m eval.run_rag_bench --case full
+
+分段命令：
+
+    uv run python -m eval.run_rag_bench --case calibrate-rerank
+    uv run python -m eval.run_rag_bench --case retrieval
+    uv run python -m eval.run_rag_bench --case generation
+    uv run python -m eval.run_rag_bench --case negative
     uv run python -m eval.run_rag_bench --case retrieval --limit 10   # 开发期小跑
 
-退出码：0 全部通过；1 有检索失败/重排降级；2 数据集或 ground truth 错误。
-数据集错误**不静默跳过**——报告里少几题比数字错要危险得多。
+报告写 `eval/reports/<日期>-ch04-rag.md`，由代码生成，共 8 部分：
+环境 / 总表 / 分桶表 / 难度表 / 生成表 / 编造个案 / 结论 / 失败清单。
 
-`--limit` 只用于开发：报告标题会标注「部分运行」，不能当验收报告。
+退出码：0 全部通过；1 有检索失败、重排降级、裁判失败或硬断言失败；
+2 数据集或 ground truth 错误。数据集错误**不静默跳过**——报告里少几题
+比数字错要危险得多。
+
+真实运行打 Ollama + Milvus + MySQL + 上游模型；单测不 import 本模块。
 """
 
 import argparse
@@ -24,17 +29,22 @@ import json
 import sys
 import time
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
 
 import pymilvus
+from langchain_core.messages import HumanMessage, SystemMessage
 from pymilvus import AsyncMilvusClient
-from sqlalchemy import select
+from sqlalchemy import select, text
 
 from app.config import settings
 from app.db import async_session_factory
+from app.llm import get_chat_model
 from app.models import KnowledgeChunk
+from app.prompts.customer_service import render_system_message
+from app.rag.evidence import build_citations, render_evidence
+from app.rag.gate import assess_evidence
 from app.rag.lifecycle import close_rag_clients
 from app.rag.query_understanding import (
     QUERY_PLAN_VERSION,
@@ -42,7 +52,22 @@ from app.rag.query_understanding import (
     build_query_plan,
 )
 from app.rag.retrieval import Strategy, retrieve
-from eval.metrics import mrr_at_k, parse_expected, recall_at_k
+from app.repositories.faith_cases import list_faith_cases, upsert_faith_case
+from app.repositories.low_confidence import count_low_confidence
+from app.tools.faq import query_faq
+from app.tools.runner import run_tool
+from eval.metrics import (
+    citation_validity,
+    claim_faithfulness,
+    mrr_at_k,
+    parse_expected,
+    recall_at_k,
+)
+from eval.prompts import (
+    FAITH_JUDGE_SYSTEM_PROMPT,
+    FaithCheck,
+    render_faith_prompt,
+)
 
 BENCH_PATH = Path("eval/rag_bench.jsonl")
 CACHE_PATH = Path("eval/.cache/query_plans.jsonl")
@@ -54,9 +79,12 @@ STRATEGIES = (
     Strategy.HYBRID,
     Strategy.HYBRID_RERANK,
 )
+GENERATION_STRATEGIES = (Strategy.HYBRID, Strategy.HYBRID_RERANK)
 BUCKETS = ("A_policy", "B_model", "C_colloquial", "D_negative", "E_multi")
 DIFFICULTIES = ("easy", "medium", "hard")
 REQUIRED_FIELDS = {"id", "bucket", "difficulty", "query", "answerable"}
+# 裁判一次要给整段回答逐条判定，3 秒自评超时不够用；但也不能无限等。
+JUDGE_TIMEOUT_SECONDS = 60
 
 
 class BenchDataError(Exception):
@@ -69,6 +97,49 @@ class RetrievalRecord:
     elapsed_ms: int
     metrics: dict | None
     degraded: bool = False
+
+
+@dataclass
+class GenerationItem:
+    eval_id: str
+    strategy: str
+    status: str  # answered / refused / not_found / generation_failed / judge_failed / retrieval_failed
+    answer: str = ""
+    faithfulness: float | None = None
+    citation_valid: int = 0
+    citation_total: int = 0
+    gen_ms: int = 0
+
+
+@dataclass
+class JudgeCase:
+    eval_id: str
+    strategy: str
+    query: str
+    claim: str
+    supported: bool
+    evidence_n: int | None
+    reason: str
+
+
+@dataclass
+class GenerationRun:
+    items: list[GenerationItem] = field(default_factory=list)
+    judge_cases: list[JudgeCase] = field(default_factory=list)
+    flagged_ids: set[str] = field(default_factory=set)
+
+
+@dataclass
+class NegativeItem:
+    eval_id: str
+    status: str  # refused / not_found / answered / error
+
+
+@dataclass
+class NegativeRun:
+    items: list[NegativeItem] = field(default_factory=list)
+    delta: int = 0
+    expected: int = 0
 
 
 # ── 数据集 ──
@@ -95,8 +166,8 @@ def load_items() -> list[dict]:
 
 def validate_structure(items: list[dict]) -> None:
     seen: set[str] = set()
-    for item in items:
-        item_id = item.get("id", f"<第 {len(seen) + 1} 题>")
+    for position, item in enumerate(items, start=1):
+        item_id = item.get("id", f"<第 {position} 题>")
         missing = REQUIRED_FIELDS - set(item)
         if missing:
             raise BenchDataError(f"{item_id} 缺字段：{sorted(missing)}")
@@ -115,7 +186,9 @@ def validate_structure(items: list[dict]) -> None:
             for evidence in item["expected_evidence"]:
                 key = evidence.get("key", "")
                 if "|" not in key:
-                    raise BenchDataError(f"{item_id} 的 key 不是 category|questions：{key!r}")
+                    raise BenchDataError(
+                        f"{item_id} 的 key 不是 category|questions：{key!r}"
+                    )
                 if not evidence.get("contains"):
                     raise BenchDataError(f"{item_id} 的 {key!r} 缺 contains")
         elif item.get("expected_evidence"):
@@ -157,6 +230,17 @@ def validate_ground_truth(
 
 def dataset_sha256() -> str:
     return hashlib.sha256(BENCH_PATH.read_bytes()).hexdigest()
+
+
+async def missing_tables(names: list[str]) -> list[str]:
+    """生成段/负例段要写的表由 `sql/04_schema.sql` 建，缺表就停。
+
+    没有这张表时，写 `faith_cases` / 低置信度池会一路报 SQL 错，
+    最后只看到「生成段中断」，不如在开跑前直说该先灌哪个脚本。
+    """
+    async with async_session_factory() as session:
+        existing = set((await session.execute(text("SHOW TABLES"))).scalars().all())
+    return [name for name in names if name not in existing]
 
 
 # ── 改写缓存：四种策略共用同一份 plan ──
@@ -235,9 +319,9 @@ def _item_metrics(item: dict, hits: list) -> dict | None:
     }
 
 
-async def run_retrieval(items: list[dict], plans: dict[str, QueryPlan]) -> tuple[
-    dict[tuple[str, str], RetrievalRecord], list[str]
-]:
+async def run_retrieval(
+    items: list[dict], plans: dict[str, QueryPlan]
+) -> tuple[dict[tuple[str, str], RetrievalRecord], list[str]]:
     records: dict[tuple[str, str], RetrievalRecord] = {}
     failures: list[str] = []
 
@@ -270,7 +354,9 @@ async def run_retrieval(items: list[dict], plans: dict[str, QueryPlan]) -> tuple
                 and all(hit.rerank_score is None for hit in hits)
             )
             if degraded:
-                failures.append(f"{item['id']}：hybrid_rerank 结果没有重排分（重排降级）")
+                failures.append(
+                    f"{item['id']}：hybrid_rerank 结果没有重排分（重排降级）"
+                )
             records[(item["id"], strategy.value)] = RetrievalRecord(
                 hits=hits,
                 elapsed_ms=elapsed_ms,
@@ -280,6 +366,239 @@ async def run_retrieval(items: list[dict], plans: dict[str, QueryPlan]) -> tuple
         print(f"  [{index}/{len(items)}] {item['id']} {item['query']}")
 
     return records, failures
+
+
+# ── 生成段 ──
+
+
+async def run_generation(
+    items: list[dict], plans: dict[str, QueryPlan]
+) -> tuple[GenerationRun, list[str]]:
+    """正例 × hybrid / hybrid_rerank，直接走模型不走 HTTP。"""
+    positives = [item for item in items if item["answerable"]]
+    run = GenerationRun()
+    failures: list[str] = []
+    if not positives:
+        return run, failures
+
+    model = get_chat_model()
+    judge = model.with_structured_output(FaithCheck, method="function_calling")
+
+    for index, item in enumerate(positives, start=1):
+        query = item["query"]
+        plan = plans[query]
+        for strategy in GENERATION_STRATEGIES:
+            try:
+                hits = await retrieve(
+                    query,
+                    strategy=strategy,
+                    top_k=10,
+                    category=item.get("category"),
+                    plan=plan,
+                )
+                decision = await assess_evidence(query, hits, model=model)
+            except Exception as exc:
+                failures.append(
+                    f"{item['id']} / {strategy.value} 检索或闸门失败："
+                    f"{type(exc).__name__}: {exc}"
+                )
+                run.items.append(
+                    GenerationItem(
+                        eval_id=item["id"],
+                        strategy=strategy.value,
+                        status="retrieval_failed",
+                    )
+                )
+                continue
+
+            if decision.status != "ok":
+                run.items.append(
+                    GenerationItem(
+                        eval_id=item["id"],
+                        strategy=strategy.value,
+                        status=decision.status,
+                    )
+                )
+                continue
+
+            citations = build_citations(decision.hits)
+            evidence_text = render_evidence(citations)
+            prompt = (
+                f"用户问题：{query}\n\n{evidence_text}\n\n"
+                "请依据以上证据回答，用 [n] 标注依据。"
+            )
+
+            started = time.perf_counter()
+            try:
+                message = await model.ainvoke(
+                    [render_system_message(), HumanMessage(content=prompt)]
+                )
+            except Exception as exc:
+                failures.append(
+                    f"{item['id']} / {strategy.value} 生成失败："
+                    f"{type(exc).__name__}: {exc}"
+                )
+                run.items.append(
+                    GenerationItem(
+                        eval_id=item["id"],
+                        strategy=strategy.value,
+                        status="generation_failed",
+                        gen_ms=int((time.perf_counter() - started) * 1000),
+                    )
+                )
+                continue
+            gen_ms = int((time.perf_counter() - started) * 1000)
+            answer = message.text
+            valid, citation_count = citation_validity(answer, len(citations))
+
+            try:
+                check = await asyncio.wait_for(
+                    judge.ainvoke(
+                        [
+                            SystemMessage(content=FAITH_JUDGE_SYSTEM_PROMPT),
+                            HumanMessage(
+                                content=render_faith_prompt(query, answer, citations)
+                            ),
+                        ]
+                    ),
+                    timeout=JUDGE_TIMEOUT_SECONDS,
+                )
+                faithfulness = claim_faithfulness(
+                    [claim.supported for claim in check.claims]
+                )
+            except Exception as exc:
+                failures.append(
+                    f"{item['id']} / {strategy.value} 裁判失败："
+                    f"{type(exc).__name__}: {exc}"
+                )
+                run.items.append(
+                    GenerationItem(
+                        eval_id=item["id"],
+                        strategy=strategy.value,
+                        status="judge_failed",
+                        answer=answer,
+                        citation_valid=valid,
+                        citation_total=citation_count,
+                        gen_ms=gen_ms,
+                    )
+                )
+                continue
+
+            run.items.append(
+                GenerationItem(
+                    eval_id=item["id"],
+                    strategy=strategy.value,
+                    status="answered",
+                    answer=answer,
+                    faithfulness=faithfulness,
+                    citation_valid=valid,
+                    citation_total=citation_count,
+                    gen_ms=gen_ms,
+                )
+            )
+            for claim in check.claims:
+                run.judge_cases.append(
+                    JudgeCase(
+                        eval_id=item["id"],
+                        strategy=strategy.value,
+                        query=query,
+                        claim=claim.claim,
+                        supported=claim.supported,
+                        evidence_n=claim.evidence_n,
+                        reason=claim.reason,
+                    )
+                )
+
+            unsupported = [claim for claim in check.claims if not claim.supported]
+            if unsupported:
+                run.flagged_ids.add(item["id"])
+                reason = "；".join(
+                    f"{claim.claim}（{claim.reason}）" for claim in unsupported[:3]
+                )
+                snapshot = [
+                    {
+                        "n": citation.n,
+                        "chunk_id": citation.chunk_id,
+                        "section_path": citation.section_path,
+                        "question": citation.question,
+                        "answer": citation.answer,
+                    }
+                    for citation in citations
+                ]
+                try:
+                    async with async_session_factory() as session:
+                        await upsert_faith_case(
+                            session,
+                            eval_id=item["id"],
+                            bucket=item["bucket"],
+                            query=query,
+                            strategy=strategy.value,
+                            answer=answer,
+                            reason=reason,
+                            citations=snapshot,
+                            judge_model=settings.llm_model or None,
+                        )
+                except Exception as exc:
+                    failures.append(
+                        f"{item['id']} / {strategy.value} 写 faith_cases 失败："
+                        f"{type(exc).__name__}: {exc}"
+                    )
+        print(f"  [{index}/{len(positives)}] {item['id']} {query}")
+
+    return run, failures
+
+
+# ── 负例段：走生产 query_faq 路径 ──
+
+
+async def _count_low_confidence() -> int:
+    async with async_session_factory() as session:
+        return await count_low_confidence(session)
+
+
+async def run_negative(items: list[dict]) -> tuple[NegativeRun, list[str]]:
+    negatives = [item for item in items if not item["answerable"]]
+    run = NegativeRun(expected=len(negatives))
+    failures: list[str] = []
+    if not negatives:
+        return run, failures
+
+    before = await _count_low_confidence()
+    for index, item in enumerate(negatives, start=1):
+        outcome = await run_tool(
+            query_faq,
+            {
+                "name": "query_faq",
+                "args": {"question": item["query"]},
+                "id": f"bench-{item['id']}",
+                "type": "tool_call",
+            },
+            timeout_seconds=settings.rag_tool_timeout_seconds,
+            max_retries=0,
+        )
+        if not outcome.ok:
+            status = "error"
+            failures.append(f"{item['id']} 负例走了故障：{outcome.content}")
+        elif outcome.refused:
+            status = "refused"
+        elif outcome.not_found:
+            status = "not_found"
+        else:
+            status = "answered"
+            failures.append(
+                f"{item['id']} 负例没有拒答，返回了：{outcome.content[:120]}"
+            )
+        run.items.append(NegativeItem(eval_id=item["id"], status=status))
+        print(f"  [{index}/{len(negatives)}] {item['id']} {status}")
+
+    after = await _count_low_confidence()
+    run.delta = after - before
+    if run.delta != run.expected:
+        failures.append(f"低置信度池新增 {run.delta} 行，期望 {run.expected} 行")
+    return run, failures
+
+
+# ── 聚合与格式化 ──
 
 
 def _mean(values: list[float]) -> float | None:
@@ -295,9 +614,7 @@ def _summary(
     summary: dict[str, dict] = {}
     selected = [item for item in items if predicate is None or predicate(item)]
     for strategy in STRATEGIES:
-        rows = [
-            records.get((item["id"], strategy.value)) for item in selected
-        ]
+        rows = [records.get((item["id"], strategy.value)) for item in selected]
         rows = [row for row in rows if row is not None]
         metrics = [row.metrics for row in rows if row.metrics]
         summary[strategy.value] = {
@@ -314,6 +631,23 @@ def _summary(
 
 def _fmt(value: float | None, digits: int = 3) -> str:
     return "—" if value is None else f"{value:.{digits}f}"
+
+
+def _pct(numerator: int | float, denominator: int | float) -> str:
+    if not denominator:
+        return "—"
+    return f"{numerator / denominator * 100:.1f}%"
+
+
+def _cell(value) -> str:
+    """表格单元格：竖线会把 Markdown 表格切碎，换行会断行。"""
+    return (
+        str(value)
+        .replace("|", "\\|")
+        .replace("\n", " ")
+        .replace("\r", " ")
+        .strip()
+    )
 
 
 def _table(summary: dict[str, dict], *, latency: bool = True) -> str:
@@ -342,14 +676,23 @@ def _table(summary: dict[str, dict], *, latency: bool = True) -> str:
 def _difficulty_table(
     records: dict[tuple[str, str], RetrievalRecord], items: list[dict]
 ) -> str:
-    headers = ["难度", "题数", *[s.value for s in STRATEGIES]]
+    headers = [
+        "难度",
+        "正例题数",
+        "MRR@10 dense",
+        "MRR@10 bm25",
+        "MRR@10 hybrid",
+        "MRR@10 hybrid_rerank",
+    ]
     lines = [
         "| " + " | ".join(headers) + " |",
         "|" + "|".join(["---"] * len(headers)) + "|",
     ]
     for difficulty in DIFFICULTIES:
         summary = _summary(
-            records, items, predicate=lambda item, d=difficulty: item["difficulty"] == d
+            records,
+            items,
+            predicate=lambda item, d=difficulty: item["difficulty"] == d,
         )
         positives = [
             item
@@ -360,6 +703,211 @@ def _difficulty_table(
         cells.extend(_fmt(summary[s.value]["mrr"]) for s in STRATEGIES)
         lines.append("| " + " | ".join(cells) + " |")
     return "\n".join(lines)
+
+
+def _generation_rows(run: GenerationRun) -> list[str]:
+    headers = [
+        "策略",
+        "题数",
+        "误拒率",
+        "生成失败",
+        "裁判失败",
+        "Faithfulness",
+        "引用有效率",
+        "至少一条有效引用",
+        "平均生成延迟(ms)",
+    ]
+    lines = [
+        "| " + " | ".join(headers) + " |",
+        "|" + "|".join(["---"] * len(headers)) + "|",
+    ]
+    for strategy in GENERATION_STRATEGIES:
+        rows = [item for item in run.items if item.strategy == strategy.value]
+        judged = [item for item in rows if item.status == "answered"]
+        answered = [
+            item for item in rows if item.status in ("answered", "judge_failed")
+        ]
+        refused = [item for item in rows if item.status in ("refused", "not_found")]
+        generation_failed = [
+            item for item in rows if item.status == "generation_failed"
+        ]
+        judge_failed = [item for item in rows if item.status == "judge_failed"]
+        valid = sum(item.citation_valid for item in answered)
+        total = sum(item.citation_total for item in answered)
+        with_valid = sum(1 for item in answered if item.citation_valid >= 1)
+        cells = [
+            strategy.value,
+            str(len(rows)),
+            _pct(len(refused), len(rows)),
+            str(len(generation_failed)),
+            str(len(judge_failed)),
+            _fmt(
+                _mean(
+                    [
+                        item.faithfulness
+                        for item in judged
+                        if item.faithfulness is not None
+                    ]
+                )
+            ),
+            _pct(valid, total),
+            _pct(with_valid, len(answered)),
+            _fmt(_mean([item.gen_ms for item in answered]), 0),
+        ]
+        lines.append("| " + " | ".join(cells) + " |")
+    return lines
+
+
+def _sample(cases: list[JudgeCase], target: int) -> list[JudgeCase]:
+    """确定性等距抽样；不足 target 时全取。"""
+    if len(cases) <= target:
+        return list(cases)
+    step = len(cases) / target
+    return [cases[min(int(index * step), len(cases) - 1)] for index in range(target)]
+
+
+def _conclusion_lines(
+    items: list[dict],
+    records: dict[tuple[str, str], RetrievalRecord] | None,
+    generation: GenerationRun | None,
+    negative: NegativeRun | None,
+) -> list[str]:
+    lines = ["### 7.1 每桶最优策略（MRR@10）", ""]
+    bucket_summaries: dict[str, dict[str, dict]] = {}
+    if records is None:
+        lines.append("未运行检索段。")
+    else:
+        for bucket in BUCKETS:
+            bucket_summaries[bucket] = _summary(
+                records,
+                items,
+                predicate=lambda item, b=bucket: item["bucket"] == b,
+            )
+            bucket_items = [item for item in items if item["bucket"] == bucket]
+            if not bucket_items:
+                continue
+            best = max(
+                (
+                    (strategy.value, bucket_summaries[bucket][strategy.value]["mrr"])
+                    for strategy in STRATEGIES
+                    if bucket_summaries[bucket][strategy.value]["mrr"] is not None
+                ),
+                key=lambda pair: pair[1],
+                default=None,
+            )
+            label = f"{bucket}（{len(bucket_items)} 题）"
+            if best is None:
+                lines.append(f"- {label}：无正例，不计算 MRR")
+            else:
+                lines.append(f"- {label}：{best[0]}（MRR@10={best[1]:.3f}）")
+
+        total = _summary(records, items)
+        dense_mrr = total["dense"]["mrr"]
+        for strategy in (Strategy.HYBRID, Strategy.HYBRID_RERANK):
+            value = total[strategy.value]["mrr"]
+            if dense_mrr is None or value is None:
+                continue
+            delta = value - dense_mrr
+            relative = (
+                f"，相对 {delta / dense_mrr * 100:+.1f}%"
+                if dense_mrr > 0
+                else ""
+            )
+            lines.append(
+                f"- {strategy.value} 相对 dense：MRR@10 "
+                f"{value:.3f} − {dense_mrr:.3f} = {delta:+.3f}{relative}"
+            )
+
+    lines.extend(["", "### 7.2 验收检查", ""])
+
+    # 验收 1：四策略数字（D_negative 没有正例，不参与 Recall/MRR）。
+    positive_buckets = [
+        bucket
+        for bucket in BUCKETS
+        if any(item["bucket"] == bucket and item["answerable"] for item in items)
+    ]
+    if records is None:
+        lines.append("- 验收 1（四策略数字）：未运行检索段。")
+    else:
+        missing = [
+            f"{bucket}/{strategy.value}"
+            for bucket in positive_buckets
+            for strategy in STRATEGIES
+            if bucket_summaries[bucket][strategy.value]["mrr"] is None
+        ]
+        if missing:
+            lines.append(
+                "- 验收 1（四策略数字）：未通过 —— 缺少指标：" + "、".join(missing)
+            )
+        else:
+            lines.append(
+                "- 验收 1（四策略数字）：通过 —— "
+                + "、".join(positive_buckets)
+                + f" 共 {len(positive_buckets)} 个有正例的桶均有四策略 "
+                "Recall/MRR（D_negative 无正例）。"
+            )
+
+    # 验收 2：型号 BM25。
+    if records is None:
+        lines.append("- 验收 2（型号 BM25）：未运行检索段。")
+    else:
+        bm25_r10 = bucket_summaries["B_model"]["bm25"]["r10"]
+        if bm25_r10 is None:
+            lines.append("- 验收 2（型号 BM25）：未通过 —— B_model 没有指标。")
+        elif bm25_r10 > 0:
+            lines.append(
+                f"- 验收 2（型号 BM25）：通过 —— B_model 桶 BM25 "
+                f"Recall@10={bm25_r10:.3f} > 0。"
+            )
+        else:
+            lines.append(
+                "- 验收 2（型号 BM25）：未通过 —— B_model 桶 BM25 Recall@10=0。"
+            )
+
+    # 验收 3：引用有效率（生产默认 hybrid_rerank）。
+    if generation is None:
+        lines.append("- 验收 3（引用回原文）：未运行生成段。")
+    else:
+        rows = [
+            item
+            for item in generation.items
+            if item.strategy == Strategy.HYBRID_RERANK.value
+            and item.status in ("answered", "judge_failed")
+        ]
+        valid = sum(item.citation_valid for item in rows)
+        total = sum(item.citation_total for item in rows)
+        if total == 0:
+            lines.append(
+                "- 验收 3（引用回原文）：未通过 —— hybrid_rerank 没有产生引用。"
+            )
+        elif valid > 0:
+            lines.append(
+                "- 验收 3（引用回原文）：通过 —— hybrid_rerank 引用有效率 "
+                f"{valid}/{total} = {valid / total * 100:.1f}% > 0。"
+            )
+        else:
+            lines.append(
+                "- 验收 3（引用回原文）：未通过 —— hybrid_rerank 没有有效引用。"
+            )
+
+    # 验收 4：负例拒答入池。
+    if negative is None:
+        lines.append("- 验收 4（负例拒答入池）：未运行负例段。")
+    else:
+        refused = sum(
+            1 for item in negative.items if item.status in ("refused", "not_found")
+        )
+        passed = refused == len(negative.items) and negative.delta == negative.expected
+        verdict = "通过" if passed else "未通过"
+        lines.append(
+            f"- 验收 4（负例拒答入池）：{verdict} —— "
+            f"{refused}/{len(negative.items)} 拒答，"
+            f"低置信度池新增 {negative.delta} 行（期望 {negative.expected}）。"
+        )
+    return lines
+
+
+# ── 报告 ──
 
 
 async def _server_version() -> str:
@@ -380,7 +928,7 @@ async def _server_version() -> str:
 
 
 def _environment_lines(
-    *, chunk_count: int, sha256: str, elapsed_seconds: float
+    *, chunk_count: int, sha256: str, elapsed_seconds: float, milvus_version: str
 ) -> list[str]:
     rerank = (
         f"{settings.rerank_model_path}（{settings.rerank_device}）"
@@ -388,7 +936,8 @@ def _environment_lines(
         else "未配置"
     )
     return [
-        f"- Milvus：{settings.milvus_uri}，集合 `{settings.milvus_collection}`",
+        f"- Milvus：{settings.milvus_uri}，集合 `{settings.milvus_collection}`，"
+        f"版本 {milvus_version}",
         f"- pymilvus：{pymilvus.__version__}",
         f"- 嵌入模型：{settings.embed_model}（{settings.embed_dim} 维）",
         f"- 重排模型：{rerank}",
@@ -399,10 +948,90 @@ def _environment_lines(
     ]
 
 
-def write_report(
+async def _faith_lines(generation: GenerationRun | None) -> list[str]:
+    if generation is None:
+        return ["未运行（依赖生成段）。", ""]
+
+    lines = ["### 6.1 本轮落表（`faith_cases`）", ""]
+    flagged = sorted(generation.flagged_ids)
+    if not flagged:
+        lines.append("本轮没有判出不支持的断言。")
+    else:
+        async with async_session_factory() as session:
+            rows = await list_faith_cases(session, eval_ids=flagged)
+        lines.extend(
+            [
+                "| eval_id | 策略 | query | 不支持断言与理由 | 累计次数 |",
+                "|---|---|---|---|---|",
+            ]
+        )
+        for row in rows:
+            lines.append(
+                "| "
+                + " | ".join(
+                    [
+                        _cell(row.eval_id),
+                        _cell(row.strategy),
+                        _cell(row.query),
+                        _cell(row.reason),
+                        str(row.seen_count),
+                    ]
+                )
+                + " |"
+            )
+        if len(rows) < len(flagged):
+            lines.append("")
+            lines.append(
+                f"> 有 {len(flagged) - len(rows)} 题的个案没有读回来，"
+                "写库失败见失败清单。"
+            )
+
+    lines.extend(["", "### 6.2 裁判抽样（10 条人工核对）", ""])
+    supported = [case for case in generation.judge_cases if case.supported]
+    unsupported = [case for case in generation.judge_cases if not case.supported]
+    sample = _sample(supported, 7) + _sample(unsupported, 3)
+    if not sample:
+        lines.append("本轮裁判没有产出断言。")
+        return lines
+
+    lines.extend(
+        [
+            "| # | eval_id | 策略 | 断言 | 裁判 | 证据编号 | 理由 | 人工核对 |",
+            "|---|---|---|---|---|---|---|---|",
+        ]
+    )
+    for index, case in enumerate(sample, start=1):
+        lines.append(
+            "| "
+            + " | ".join(
+                [
+                    str(index),
+                    _cell(case.eval_id),
+                    _cell(case.strategy),
+                    _cell(case.claim),
+                    "支持" if case.supported else "不支持",
+                    f"[{case.evidence_n}]" if case.evidence_n is not None else "—",
+                    _cell(case.reason),
+                    "待核对",
+                ]
+            )
+            + " |"
+        )
+    lines.append("")
+    lines.append(
+        f"> 抽样：支持 {len(_sample(supported, 7))}/7 条，"
+        f"不支持 {len(_sample(unsupported, 3))}/3 条；"
+        "人工结论在验收运行后补入本表与 `dev-notes/ch04.md`，不修改裁判结果。"
+    )
+    return lines
+
+
+async def write_report(
     *,
     items: list[dict],
-    records: dict[tuple[str, str], RetrievalRecord],
+    records: dict[tuple[str, str], RetrievalRecord] | None,
+    generation: GenerationRun | None,
+    negative: NegativeRun | None,
     failures: list[str],
     chunk_count: int,
     sha256: str,
@@ -412,7 +1041,6 @@ def write_report(
     REPORTS_DIR.mkdir(parents=True, exist_ok=True)
     path = REPORTS_DIR / f"{date.today().isoformat()}-ch04-rag.md"
 
-    total = _summary(records, items)
     lines = [
         f"# ch04 RAG 评估报告（{date.today().isoformat()}）",
         "",
@@ -429,53 +1057,81 @@ def write_report(
             "## 1. 环境",
             "",
             *_environment_lines(
-                chunk_count=chunk_count, sha256=sha256, elapsed_seconds=elapsed_seconds
+                chunk_count=chunk_count,
+                sha256=sha256,
+                elapsed_seconds=elapsed_seconds,
+                milvus_version=await _server_version(),
             ),
             "",
             "## 2. 总表（检索段，Top-10）",
             "",
-            _table(total),
-            "",
-            "## 3. 分桶表（MRR@10 与 Recall）",
-            "",
         ]
     )
-    for bucket in BUCKETS:
-        bucket_items = [item for item in items if item["bucket"] == bucket]
-        if not bucket_items:
-            continue
+    if records is None:
+        lines.extend(["未运行（`--case retrieval`）。", ""])
+    else:
+        lines.extend([_table(_summary(records, items)), ""])
+
+    lines.extend(["## 3. 分桶表", ""])
+    if records is None:
+        lines.extend(["未运行（`--case retrieval`）。", ""])
+    else:
+        for bucket in BUCKETS:
+            bucket_items = [item for item in items if item["bucket"] == bucket]
+            if not bucket_items:
+                continue
+            lines.extend(
+                [
+                    f"### {bucket}（{len(bucket_items)} 题）",
+                    "",
+                    _table(
+                        _summary(
+                            records,
+                            items,
+                            predicate=lambda item, b=bucket: item["bucket"] == b,
+                        )
+                    ),
+                    "",
+                ]
+            )
+
+    lines.extend(["## 4. 难度表（MRR@10）", ""])
+    if records is None:
+        lines.extend(["未运行（`--case retrieval`）。", ""])
+    else:
+        lines.extend([_difficulty_table(records, items), ""])
+
+    lines.extend(["## 5. 生成表", ""])
+    if generation is None:
+        lines.extend(["未运行（`--case generation`）。", ""])
+    else:
+        lines.extend(_generation_rows(generation))
+        lines.append("")
+    if negative is None:
+        lines.extend(["- 负例拒答率：未运行（`--case negative`）。", ""])
+    else:
+        refused = sum(
+            1 for item in negative.items if item.status in ("refused", "not_found")
+        )
         lines.extend(
             [
-                f"### {bucket}（{len(bucket_items)} 题）",
-                "",
-                _table(_summary(records, items, predicate=lambda item, b=bucket: item["bucket"] == b)),
+                f"- 负例拒答率（生产 `query_faq` 路径）："
+                f"{refused}/{len(negative.items)} = "
+                f"{_pct(refused, len(negative.items))}；"
+                f"本次运行低置信度池新增 {negative.delta} 行"
+                f"（期望 {negative.expected}）。",
                 "",
             ]
         )
-    lines.extend(
-        [
-            "## 4. 难度表（MRR@10）",
-            "",
-            _difficulty_table(records, items),
-            "",
-            "## 5. 生成段",
-            "",
-            "未运行（`--case generation` 由 Task 18 实现）。",
-            "",
-            "## 6. 编造个案",
-            "",
-            "未运行（依赖生成段）。",
-            "",
-            "## 7. 结论",
-            "",
-            "待生成段跑完后补：每桶最优策略、混合/重排相对 dense 的提升、未达标项。",
-            "",
-            "## 8. 失败清单",
-            "",
-        ]
-    )
+
+    lines.extend(["## 6. 编造个案", ""])
+    lines.extend(await _faith_lines(generation))
+
+    lines.extend(["", "## 7. 结论", ""])
+    lines.extend(_conclusion_lines(items, records, generation, negative))
+    lines.extend(["", "## 8. 失败清单", ""])
     if failures:
-        lines.extend(f"- {failure}" for failure in failures)
+        lines.extend(f"- {_cell(failure)}" for failure in failures)
     else:
         lines.append("无。")
     lines.append("")
@@ -571,7 +1227,30 @@ async def main() -> int:
     started = time.perf_counter()
     failures: list[str] = []
     try:
-        index, chunk_count = await load_chunk_index()
+        required: list[str] = []
+        if args.case in ("generation", "full"):
+            required.append("faith_cases")
+        if args.case in ("negative", "full"):
+            required.append("low_confidence_questions")
+        if required:
+            try:
+                missing = await missing_tables(required)
+            except Exception as exc:
+                print(f"数据库读取失败：{type(exc).__name__}: {exc}")
+                return 2
+            if missing:
+                print(
+                    "缺少表：" + "、".join(missing) + "。请先人工执行：\n"
+                    "  mysql -h 192.168.172.130 -u root -p "
+                    "--default-character-set=utf8mb4 < sql/04_schema.sql"
+                )
+                return 2
+
+        try:
+            index, chunk_count = await load_chunk_index()
+        except Exception as exc:
+            print(f"知识库读取失败：{type(exc).__name__}: {exc}")
+            return 2
         problems = validate_ground_truth(items, index)
         if problems:
             print("\nground truth 校验失败（退出码 2，不静默跳过）：")
@@ -580,19 +1259,48 @@ async def main() -> int:
             return 2
 
         plans = await build_plans(selected, refresh=args.refresh_plans)
+        records = None
+        generation = None
+        negative = None
 
         if args.case in ("full", "calibrate-rerank"):
             failures.extend(await calibrate_rerank(selected, plans))
 
         if args.case in ("retrieval", "full"):
             print("\n" + "=" * 60)
-            print("retrieval：四策略 × 40 题")
+            print("retrieval：四策略 × 全部题目")
             print("=" * 60)
             records, retrieval_failures = await run_retrieval(selected, plans)
             failures.extend(retrieval_failures)
-            report = write_report(
+
+        if args.case in ("generation", "full"):
+            print("\n" + "=" * 60)
+            print("generation：正例 × hybrid / hybrid_rerank")
+            print("=" * 60)
+            try:
+                generation, generation_failures = await run_generation(
+                    selected, plans
+                )
+                failures.extend(generation_failures)
+            except Exception as exc:
+                failures.append(f"生成段中断：{type(exc).__name__}: {exc}")
+
+        if args.case in ("negative", "full"):
+            print("\n" + "=" * 60)
+            print("negative：负例 × 生产 query_faq 路径")
+            print("=" * 60)
+            try:
+                negative, negative_failures = await run_negative(selected)
+                failures.extend(negative_failures)
+            except Exception as exc:
+                failures.append(f"负例段中断：{type(exc).__name__}: {exc}")
+
+        if records is not None or generation is not None or negative is not None:
+            report = await write_report(
                 items=selected,
                 records=records,
+                generation=generation,
+                negative=negative,
                 failures=failures,
                 chunk_count=chunk_count,
                 sha256=dataset_sha256(),
@@ -600,20 +1308,13 @@ async def main() -> int:
                 limit=args.limit,
             )
             print(f"\n报告：{report}")
-        else:
-            records = {}
-
-        if args.case in ("generation", "negative", "full"):
-            print(
-                "\n生成段与负例段尚未实现（Task 18）；本轮不产生这两段的数字。"
-            )
 
         if failures:
             print(f"\n失败项（{len(failures)}）：")
             for failure in failures:
                 print(f"  ✗ {failure}")
             return 1
-        print("\n结论：检索段通过")
+        print("\n结论：全部通过")
         return 0
     finally:
         await close_rag_clients()
