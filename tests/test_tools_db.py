@@ -117,44 +117,6 @@ class TestQueryFaq:
         assert "知识库里没有找到" in out.content
 
     @pytest.mark.asyncio
-    async def test_grey_zone_rejection_becomes_not_found(self, monkeypatch) -> None:
-        """dense 返回了灰色区间命中，但相关性判定全拒 → 仍是「查了没有」。
-
-        判定放在工具内部，所以 `not_found` 的语义不变；这里只钉住接线，
-        判定逻辑本身由 `test_rag_relevance.py` 覆盖。
-        """
-        hit = KnowledgeHit(
-            chunk_id=1,
-            score=0.67,
-            category="配送与运费",
-            questions="配送范围",
-            answer="全国大部分地区可送达。",
-            section_path=None,
-            content_type="policy",
-            is_key_clause=False,
-        )
-        seen = []
-
-        async def fake_search(question):
-            return [hit]
-
-        async def fake_filter(question, hits):
-            seen.append((question, hits))
-            return []
-
-        monkeypatch.setattr("app.tools.faq.search_faq", fake_search)
-        monkeypatch.setattr("app.tools.faq.filter_relevant", fake_filter)
-
-        out = await run_tool(
-            TOOLS_BY_NAME["query_faq"],
-            _call("query_faq", {"question": "  支持货到付款吗  "}),
-        )
-        assert out.ok is True
-        assert out.not_found is True
-        assert "知识库里没有找到" in out.content
-        assert seen == [("支持货到付款吗", [hit])]
-
-    @pytest.mark.asyncio
     async def test_question_is_passed_verbatim(self, monkeypatch) -> None:
         """语义检索吃整句：工具只 strip 首尾空白，不截词、不改写。"""
         seen = []

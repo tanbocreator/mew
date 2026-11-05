@@ -46,9 +46,22 @@ def test_rag_settings_defaults():
         "milvus_consistency_level": "Strong",
         "rag_top_k": 3,
         "rag_score_threshold": 0.4,
-        "rag_judge_accept_score": 0.8,
-        "rag_judge_reject_score": 0.5,
-        "rag_judge_timeout_seconds": 3,
+        "rag_dense_top_k": 50,
+        "rag_sparse_top_k": 50,
+        "rag_fusion_top_k": 50,
+        "rag_rerank_top_n": 10,
+        "rag_rrf_k": 60,
+        "rag_rerank_min_score": 0.3,
+        "rag_rewrite_timeout_seconds": 3,
+        "rag_self_check_timeout_seconds": 3,
+        "rag_pool_timeout_seconds": 2,
+        "rag_tool_timeout_seconds": 15,
+        "rerank_model_path": "",
+        "rerank_device": "cuda",
+        "rerank_max_length": 512,
+        "rerank_batch_size": 16,
+        "rerank_warmup": True,
+        "rerank_warmup_timeout_seconds": 60,
         "knowledge_dir": "knowledge",
         "chunk_max_chars": 500,
         "chunk_overlap_chars": 80,
@@ -59,3 +72,14 @@ def test_rag_settings_defaults():
     }
     for name, value in expected.items():
         assert getattr(s, name) == value, name
+
+
+def test_judge_settings_are_gone():
+    """灰色区间判定已退役，配置项必须一起消失，不能留半截。"""
+    s = Settings(_env_file=None, llm_base_url="x", llm_api_key="y", llm_model="z")
+    for name in (
+        "rag_judge_accept_score",
+        "rag_judge_reject_score",
+        "rag_judge_timeout_seconds",
+    ):
+        assert not hasattr(s, name)
