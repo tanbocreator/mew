@@ -1,12 +1,13 @@
 """示例知识文档的哨兵。
 
 这些不是「文档写得对不对」的测试——那是内容评审。这里钉的是构建与验收
-依赖的**事实**：四份文档存在、运费数字还在、关键条款标记还在，以及两个
-刻意的缺席：
+依赖的**事实**：五份文档存在、型号参数还在、运费数字还在、关键条款标记
+还在，以及两个刻意的缺席：
 
 - 「邮费」不许出现在文档里。验收 1 要证明的是「邮费是多少」能靠语义
   召回运费说明；文档自己写了「邮费」就退化成词面命中，验收失去意义。
-- 「货到付款」不许出现，它是负样本，答成支持就是编造。
+- 负例题的题面词不许出现，其中以「货到付款」为代表。它们答成支持就是
+  编造——「库里没有」不能被我们自己写没。
 """
 
 from pathlib import Path
@@ -18,13 +19,16 @@ def _read(name: str) -> str:
     return (DOCS / name).read_text(encoding="utf-8")
 
 
-def test_four_docs_exist():
+def test_five_docs_exist():
     assert {p.name for p in DOCS.glob("*.md")} == {
         "退货政策.md",
         "配送与运费.md",
         "商品FAQ.md",
         "售后手册.md",
+        "型号与参数.md",
     }
+    models = _read("型号与参数.md")
+    assert "F30" in models and "K20" in models and "M10" in models
 
 
 def test_return_policy_contains_seven_day_and_refund_timing():
@@ -43,6 +47,19 @@ def test_shipping_doc_contains_fee_facts_and_avoids_postage_word():
 def test_no_doc_mentions_cash_on_delivery():
     for path in DOCS.glob("*.md"):
         assert "货到付款" not in path.read_text(encoding="utf-8"), path.name
+
+
+def test_negative_bench_terms_are_absent_from_all_docs():
+    """负例题面词一个都不许出现（spec §13.1）。
+
+    写进去之后检索会真的命中，「知识库没有」这个前提就没了——拒答验收
+    会变成测我们自己写的答案。
+    """
+    words = ["货到付款", "老板", "天气", "优惠券", "花呗", "代码"]
+    for path in DOCS.glob("*.md"):
+        text = path.read_text(encoding="utf-8")
+        leaked = [word for word in words if word in text]
+        assert not leaked, f"{path.name} 出现负例词 {leaked}"
 
 
 def test_manual_has_key_clause_marker_and_front_matter():
