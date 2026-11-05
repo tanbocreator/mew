@@ -15,7 +15,7 @@ from app.config import settings
 from app.db import async_session_factory
 from app.rag.chunker import ChunkDraft, chunk_markdown, vector_text
 from app.rag.embedding import EmbeddingClient, get_embedder
-from app.rag.vector_store import VectorStore, get_vector_store
+from app.rag.vector_store import VectorDocument, VectorStore, get_vector_store
 from app.repositories import faq as faq_repo
 from app.repositories.knowledge import (
     ChunkRow,
@@ -268,8 +268,19 @@ async def vectorize_pending(
             vector_text(row.category, row.questions, row.answer) for row in rows
         ]
         vectors = await embedder.embed_documents(texts)
+        # 同一份 text 既进 BGE-M3 也写 Milvus：dense 与 BM25 必须看同一段文字，
+        # 否则两路召回的口径对不上。
         await store.upsert(
-            [(row.id, vector) for row, vector in zip(rows, vectors)]
+            [
+                VectorDocument(
+                    id=row.id,
+                    vector=vector,
+                    text=text,
+                    category=row.category,
+                    content_type=row.content_type,
+                )
+                for row, vector, text in zip(rows, vectors, texts)
+            ]
         )
 
         async with factory() as session:

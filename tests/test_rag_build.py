@@ -9,7 +9,8 @@ from sqlalchemy import select
 
 from app.models import Faq, KnowledgeChunk, QaExtractionStaging
 from app.rag.build import build_knowledge, vectorize_pending
-from app.rag.chunker import ChunkDraft
+from app.rag.chunker import ChunkDraft, vector_text
+from app.rag.vector_store import VectorDocument
 from app.repositories.knowledge import (
     StagingDraft,
     insert_single_chunks,
@@ -37,8 +38,9 @@ class FakeEmbedder:
 
 
 class FakeStore:
-    def __init__(self, fail_upsert_at=None):
+    def __init__(self, fail_upsert_at=None, fail_with=None):
         self.fail_upsert_at = fail_upsert_at
+        self.fail_with = fail_with
         self.upserts = []
         self.ensure_calls = 0
         self.events = []
@@ -47,11 +49,19 @@ class FakeStore:
         self.ensure_calls += 1
 
     async def upsert(self, items):
-        self.upserts.append(items)
+        self.upserts.append(list(items))
+        if self.fail_with is not None:
+            raise self.fail_with
         if self.fail_upsert_at == len(self.upserts):
             raise RuntimeError("模拟中断")
 
-    async def search(self, vector, *, limit):
+    async def search(self, vector, *, limit, expr=None):
+        return []
+
+    async def bm25_search(self, query_text, *, limit, expr=None):
+        return []
+
+    async def hybrid_search(self, vector, query_text, *, limit, rrf_k, expr=None):
         return []
 
     async def delete(self, ids):
@@ -115,6 +125,16 @@ async def test_build_documents_faq_and_staging_create_pending(
     assert all(
         r.vectorize_status == "done" and r.vector_id == str(r.id) for r in rows
     )
+
+    # 写进 Milvus 的必须是完整文档：text 与 dense 同源，元数据透传。
+    documents = store.upserts[0]
+    assert all(isinstance(document, VectorDocument) for document in documents)
+    by_id = {row.id: row for row in rows}
+    for document in documents:
+        row = by_id[document.id]
+        assert document.text == vector_text(row.category, row.questions, row.answer)
+        assert document.category == row.category
+        assert document.content_type == row.content_type
 
 
 @pytest.mark.asyncio
@@ -301,6 +321,33 @@ async def test_build_failure_keeps_committed_document_chunks(
         rows = list(await session.scalars(select(KnowledgeChunk)))
     assert len(rows) == 2
     assert all(row.vectorize_status == "pending" for row in rows)
+
+
+@pytest.mark.asyncio
+async def test_upsert_value_error_fails_build_and_keeps_pending(
+    sqlite_session_factory,
+):
+    """upsert 抛 ValueError（如 text 超长）时构建失败，row 留在 pending。
+
+    「超 65535 字节」的判定本身在 `test_vector_store.py` 里用真适配器验；
+    这里只验 vectorize 的状态机：异常不吞、不 mark，重跑还能接上。
+    """
+    async with sqlite_session_factory() as session:
+        await insert_single_chunks(session, [_draft("问1")])
+
+    store = FakeStore(
+        fail_with=ValueError("chunk 1 的 text 有 65538 字节，超过上限")
+    )
+    with pytest.raises(ValueError):
+        await vectorize_pending(
+            embedder=FakeEmbedder(),
+            store=store,
+            session_factory=sqlite_session_factory,
+        )
+
+    async with sqlite_session_factory() as session:
+        row = (await session.scalars(select(KnowledgeChunk))).one()
+    assert row.vectorize_status == "pending"
 
 
 @pytest.mark.asyncio
