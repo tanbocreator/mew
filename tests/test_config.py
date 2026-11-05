@@ -1,4 +1,19 @@
+import pytest
+
 from app.config import Settings
+
+
+@pytest.fixture(autouse=True)
+def _isolate_dotenv(monkeypatch):
+    """配置默认值测试不能受本机 `.env` 影响。
+
+    `_env_file=None` 只关掉 dotenv 文件源，**关不掉环境变量**；而
+    `langsmith` 的 pytest 插件会在启动时把 `.env` 灌进 `os.environ`。
+    本机一旦在 `.env` 里配了 `RERANK_MODEL_PATH`，默认值断言就会红。
+    这里把所有配置字段对应的环境变量清掉，再让 `_env_file=None` 生效。
+    """
+    for name in Settings.model_fields:
+        monkeypatch.delenv(name.upper(), raising=False)
 
 
 def test_settings_reads_from_env(monkeypatch):
