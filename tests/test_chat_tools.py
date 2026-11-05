@@ -24,7 +24,9 @@ from langchain_core.messages import ToolMessage
 from sqlalchemy import select
 
 from app.models import Message
-from app.rag.search import KnowledgeHit
+from app.rag.gate import EvidenceDecision
+from app.rag.query_understanding import QueryPlan
+from app.rag.retrieval import RetrievedChunk
 from app.repositories.conversations import create_conversation
 from app.repositories.messages import MessageRow, append_many
 from app.routers.chat import _execute_tool, _stream_reply
@@ -232,11 +234,23 @@ async def test_faq_miss_is_not_persisted(
     **但第二轮照常拿到工具结果**——不落库只影响历史，不影响这一轮模型
     知不知道"没查到"。这两件事很容易一起改错。
     """
-    # query_faq 走语义检索，直接让检索返回空——"查了没有"是这一条要的输入
-    async def fake_search(question):
+    # query_faq 走混合检索 + 证据闸门，直接让两者返回"没有"
+    async def fake_plan(question):
+        return QueryPlan(question, [])
+
+    async def fake_retrieve(question, **kwargs):
         return []
 
-    monkeypatch.setattr("app.tools.faq.search_faq", fake_search)
+    async def fake_assess(question, hits):
+        return EvidenceDecision("not_found", None, [])
+
+    async def fake_record(**kwargs):
+        return True
+
+    monkeypatch.setattr("app.tools.faq.build_query_plan", fake_plan)
+    monkeypatch.setattr("app.tools.faq.retrieve", fake_retrieve)
+    monkeypatch.setattr("app.tools.faq.assess_evidence", fake_assess)
+    monkeypatch.setattr("app.tools.faq.record_low_confidence", fake_record)
     model = FakeToolModel(
         tool_calls=(("query_faq", '{"question": "邮费是多少"}', "call_faq"),)
     )
@@ -516,11 +530,15 @@ async def test_unicode_tool_result_round_trips(
     """
     nasty = "退货要 🐱 完好\n第二行有换行\t还有制表符"
 
-    async def fake_search(question):
+    async def fake_plan(question):
+        return QueryPlan(question, [])
+
+    async def fake_retrieve(question, **kwargs):
         return [
-            KnowledgeHit(
+            RetrievedChunk(
                 chunk_id=1,
                 score=0.9,
+                rerank_score=0.9,
                 category="售后",
                 questions="退货政策",
                 answer=nasty,
@@ -530,7 +548,12 @@ async def test_unicode_tool_result_round_trips(
             )
         ]
 
-    monkeypatch.setattr("app.tools.faq.search_faq", fake_search)
+    async def fake_assess(question, hits):
+        return EvidenceDecision("ok", None, hits)
+
+    monkeypatch.setattr("app.tools.faq.build_query_plan", fake_plan)
+    monkeypatch.setattr("app.tools.faq.retrieve", fake_retrieve)
+    monkeypatch.setattr("app.tools.faq.assess_evidence", fake_assess)
 
     model = FakeToolModel(tool_calls=[("query_faq", '{"question": "退货"}', "call_faq")])
     async with _wired_client(model) as client:
