@@ -19,7 +19,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ```
 main                     ← 真身：ch01 + ch02 + ch03 全部实现
-ch04-hybrid-rerank       ← 当前工作分支：ch04 混合检索与重排，验收后合并回 main
+ch04-hybrid-rerank       ← ch04 完成（20 任务 + 评审 + 全量评估），**待合并回 main**
 ch01-pure-conversation   ← 历史台阶（ch01 实现 + 误带的 ch02 spec），不再用
 ```
 
@@ -119,7 +119,7 @@ app/models.py        ← 八张表的 ORM 映射（含 knowledge_chunks / qa_ext
                         low_confidence_questions / faith_cases）
    ↓
 app/repositories/    ← 仓储层（conversations / messages / faq / tickets / knowledge /
-                        low_confidence / faith_cases）
+                        low_confidence / faith_cases / transcripts）
    ↓
 app/rag/             ← 切块 / 嵌入 / Milvus / 构建 / 挖掘 / 查询理解 / 混合检索 /
                         重排 / 证据闸门 / 引用 / 低置信度池 / 生命周期
@@ -127,7 +127,7 @@ app/rag/             ← 切块 / 嵌入 / Milvus / 构建 / 挖掘 / 查询理�
 app/tools/           ← 工具层：注册表 + runner（重试/超时/not_found/refused）+ 五个工具
 app/write_queue.py   ← 响应开始后的写入队列（后台 worker 落库）
 app/llm.py           ← 模型工厂，把配置翻译成一个 ChatOpenAI
-app/prompts/         ← Prompt 模板（customer_service.py / extraction.py / mining.py）
+app/prompts/         ← Prompt 模板（customer_service / extraction / qa_mining / rag）
 app/memory.py        ← 会话存储 + token 预算裁剪
 app/schemas.py       ← 请求体与提取结果模型
    ↓
