@@ -45,7 +45,7 @@ from app.models import KnowledgeChunk
 from app.prompts.customer_service import render_system_message
 from app.rag.evidence import build_citations, render_evidence
 from app.rag.gate import assess_evidence
-from app.rag.lifecycle import close_rag_clients
+from app.rag.lifecycle import close_rag_clients, warmup_rag
 from app.rag.query_understanding import (
     QUERY_PLAN_VERSION,
     QueryPlan,
@@ -1257,6 +1257,11 @@ async def main() -> int:
             for problem in problems:
                 print(f"  ✗ {problem}")
             return 2
+
+        # 先把嵌入与重排模型拉起来：否则单跑 `--case negative` 时第一题
+        # 会把 Ollama 冷启动（实测 15s+）算进 query_faq 的 15s 工具超时。
+        print("预热嵌入与重排模型…")
+        await warmup_rag()
 
         plans = await build_plans(selected, refresh=args.refresh_plans)
         records = None
