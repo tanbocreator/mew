@@ -70,8 +70,8 @@ class Settings(BaseSettings):
     rag_rerank_top_n: int = 10
     rag_rrf_k: int = 60
     # top-1 重排分下限；低于它按「证据不足」拒答。分数是 sigmoid 后的
-    # 0–1。2026-11-11 标定（`eval.run_rag_bench --case calibrate-rerank`）：
-    # 正例最低 0.0304 < 负例最高 0.6421，分布不可分，阈值设 0 关闭短路，
+    # 0–1。2026-11-18 最终标定（`eval.run_rag_bench --case calibrate-rerank`）：
+    # 正例最低 0.0378 < 负例最高 0.1385，分布不可分，阈值设 0 关闭短路，
     # 全部交给 LLM 自评判定。
     rag_rerank_min_score: float = 0.0
     # 查询改写、证据自评、低置信度入池各自的 deadline。工具整体另有

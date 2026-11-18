@@ -396,6 +396,35 @@ async def test_backfill_partial_missing_warns_and_skips(
 
 
 @pytest.mark.asyncio
+async def test_backfill_dedupes_duplicate_ids_keeps_max_score(
+    sqlite_session_factory,
+):
+    async with sqlite_session_factory() as session:
+        await _seed(session, 1, questions="问1", answer="答1")
+        await _seed(session, 2, questions="问2", answer="答2")
+
+    store = FakeStore(
+        dense=[
+            VectorHit(1, 0.4),
+            VectorHit(2, 0.8),
+            VectorHit(1, 0.9),
+        ]
+    )
+    hits = await retrieve(
+        "问题",
+        strategy=Strategy.DENSE,
+        plan=QueryPlan("问题", []),
+        embedder=FakeEmbedder(),
+        store=store,
+        session_factory=sqlite_session_factory,
+    )
+
+    # 同一 chunk 被 Milvus 返回多次时只留最高分，顺序按分数降序。
+    assert [hit.chunk_id for hit in hits] == [1, 2]
+    assert hits[0].score == 0.9
+
+
+@pytest.mark.asyncio
 async def test_backfill_all_missing_raises_inconsistent(sqlite_session_factory):
     store = FakeStore(dense=[VectorHit(99, 0.9)])
     with pytest.raises(RagInconsistentError):

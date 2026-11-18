@@ -8,6 +8,7 @@ Milvus 只回答「哪些 chunk id 像、排第几」，正文与元数据永远
 dense 召回会被同义文本稀释，而 BM25 只需要查询侧扩词。
 """
 
+import asyncio
 import logging
 from dataclasses import dataclass, replace
 from enum import Enum
@@ -142,7 +143,9 @@ async def _rerank(
     passages = [vector_text(c.category, c.questions, c.answer) for c in hits]
 
     try:
-        reranker = reranker or get_reranker()
+        # 首次懒加载是同步的 CUDA 读盘，必须挪出事件循环；预热关闭
+        # 或预热失败时，这一步会卡 5–15 秒。
+        reranker = reranker or await asyncio.to_thread(get_reranker)
         scores = await reranker.score(query, passages)
     except RagConfigError:
         raise

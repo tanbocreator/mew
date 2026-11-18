@@ -14,7 +14,7 @@
 | resume | 向量化中断后重跑补齐；临时集合，不碰正式 knowledge | MySQL + Milvus（假嵌入） |
 
 ch03 的 `calibrate` 已随灰色区间判定一起退役：ch04 用混合检索 + 重排
-替代它，标定在 `eval.run_ch04_eval` 的检索段里做。
+替代它，标定在 `eval.run_rag_bench` 的 calibrate-rerank 段里做。
 
 `eval/` 与 `tests/` 不共用代码路径是刻意的：评估打真服务，单测不打。
 """

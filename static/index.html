@@ -416,7 +416,11 @@ function saveFeedback(turn, rating) {
       question: turn.question,
       answer: turn.text,
       rating,
-      citations: turn.citations || [],
+      citations: (turn.citations || []).map((c) => ({
+        n: c.n,
+        chunk_id: c.chunk_id,
+        section_path: c.section_path || null,
+      })),
       created_at: new Date().toISOString(),
     });
     while (list.length > 200) list.shift();

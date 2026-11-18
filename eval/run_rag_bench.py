@@ -360,7 +360,9 @@ async def run_retrieval(
             records[(item["id"], strategy.value)] = RetrievalRecord(
                 hits=hits,
                 elapsed_ms=elapsed_ms,
-                metrics=_item_metrics(item, hits),
+                # 重排降级时 hits 是 hybrid 的顺序，不能拿来算 hybrid_rerank
+                # 的指标；失败清单照记，数字留空。
+                metrics=None if degraded else _item_metrics(item, hits),
                 degraded=degraded,
             )
         print(f"  [{index}/{len(items)}] {item['id']} {item['query']}")
@@ -396,6 +398,25 @@ async def run_generation(
                     category=item.get("category"),
                     plan=plan,
                 )
+                # 重排失败时 retrieve 会 fail-open 返回 hybrid 顺序且
+                # rerank_score 全为 None；这种数字不能算进 hybrid_rerank。
+                if (
+                    strategy is Strategy.HYBRID_RERANK
+                    and hits
+                    and all(hit.rerank_score is None for hit in hits)
+                ):
+                    failures.append(
+                        f"{item['id']} / {strategy.value} 重排降级："
+                        "结果没有重排分"
+                    )
+                    run.items.append(
+                        GenerationItem(
+                            eval_id=item["id"],
+                            strategy=strategy.value,
+                            status="retrieval_failed",
+                        )
+                    )
+                    continue
                 decision = await assess_evidence(query, hits, model=model)
             except Exception as exc:
                 failures.append(
@@ -616,7 +637,9 @@ def _summary(
     for strategy in STRATEGIES:
         rows = [records.get((item["id"], strategy.value)) for item in selected]
         rows = [row for row in rows if row is not None]
-        metrics = [row.metrics for row in rows if row.metrics]
+        metrics = [
+            row.metrics for row in rows if row.metrics and not row.degraded
+        ]
         summary[strategy.value] = {
             "n": len(metrics),
             "r1": _mean([m["r1"] for m in metrics]),
@@ -986,10 +1009,16 @@ async def _faith_lines(generation: GenerationRun | None) -> list[str]:
                 "写库失败见失败清单。"
             )
 
-    lines.extend(["", "### 6.2 裁判抽样（10 条人工核对）", ""])
     supported = [case for case in generation.judge_cases if case.supported]
     unsupported = [case for case in generation.judge_cases if not case.supported]
-    sample = _sample(supported, 7) + _sample(unsupported, 3)
+    # 目标 10 条：不支持最多 3 条；不支持不足 3 条时用支持样本补足，
+    # 保证人工核对总量仍是 10 条（或全部可抽样本）。
+    unsupported_sample = _sample(unsupported, 3)
+    supported_target = max(0, 10 - len(unsupported_sample))
+    supported_sample = _sample(supported, supported_target)
+    sample = supported_sample + unsupported_sample
+
+    lines.extend(["", f"### 6.2 裁判抽样（{len(sample)} 条人工核对）", ""])
     if not sample:
         lines.append("本轮裁判没有产出断言。")
         return lines
@@ -1019,14 +1048,14 @@ async def _faith_lines(generation: GenerationRun | None) -> list[str]:
         )
     lines.append("")
     sample_note = (
-        f"> 抽样：支持 {len(_sample(supported, 7))}/{min(7, len(supported))} 条，"
-        f"不支持 {len(_sample(unsupported, 3))}/{min(3, len(unsupported))} 条，"
+        f"> 抽样：支持 {len(supported_sample)}/{min(supported_target, len(supported))} 条，"
+        f"不支持 {len(unsupported_sample)}/{min(3, len(unsupported))} 条，"
         f"共 {len(sample)} 条。"
     )
     if len(unsupported) < 3:
         sample_note += (
             f"本轮裁判只产出 {len(unsupported)} 条不支持断言，"
-            "少于目标 3 条，已全部纳入。"
+            "少于目标 3 条，已全部纳入；支持样本相应补足到 10 条。"
         )
     lines.append(
         sample_note
@@ -1278,7 +1307,13 @@ async def main() -> int:
         negative = None
 
         if args.case in ("full", "calibrate-rerank"):
-            failures.extend(await calibrate_rerank(selected, plans))
+            calibration_failures = await calibrate_rerank(selected, plans)
+            # spec §13.6：标定只打印，不阻断。单题标定失败不能把
+            # `--case full` 的退出码拖成 1，否则一次抖动就否定整轮。
+            if calibration_failures:
+                print("\n标定段告警（不计入退出码）：")
+                for failure in calibration_failures:
+                    print(f"  ! {failure}")
 
         if args.case in ("retrieval", "full"):
             print("\n" + "=" * 60)
