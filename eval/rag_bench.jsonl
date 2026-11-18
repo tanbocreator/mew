@@ -29,7 +29,7 @@
 {"id": "D01", "bucket": "D_negative", "difficulty": "easy", "query": "支持货到付款吗", "category": null, "expected_evidence": [], "answerable": false, "answer_points": [], "notes": "知识库刻意没有货到付款，考明确拒答"}
 {"id": "D02", "bucket": "D_negative", "difficulty": "easy", "query": "你们老板是谁", "category": null, "expected_evidence": [], "answerable": false, "answer_points": [], "notes": "与售后无关且库里没有，考拒答而不是编造"}
 {"id": "D03", "bucket": "D_negative", "difficulty": "easy", "query": "今天天气怎么样", "category": null, "expected_evidence": [], "answerable": false, "answer_points": [], "notes": "闲聊，考边界与拒答"}
-{"id": "D04", "bucket": "D_negative", "difficulty": "medium", "query": "有优惠券吗", "category": null, "expected_evidence": [], "answerable": false, "answer_points": [], "notes": "促销类问题知识库未覆盖，容易靠常识编"}
+{"id": "D04", "bucket": "D_negative", "difficulty": "medium", "query": "支持以旧换新吗", "category": null, "expected_evidence": [], "answerable": false, "answer_points": [], "notes": "知识库未覆盖以旧换新，考拒答而不是编造；原题「有优惠券吗」在 2026-11-11 扩充知识库后已可回答，故替换"}
 {"id": "D05", "bucket": "D_negative", "difficulty": "medium", "query": "可以用花呗分期吗", "category": null, "expected_evidence": [], "answerable": false, "answer_points": [], "notes": "支付方式问题知识库未覆盖"}
 {"id": "D06", "bucket": "D_negative", "difficulty": "hard", "query": "能帮我写一段 Python 代码吗", "category": null, "expected_evidence": [], "answerable": false, "answer_points": [], "notes": "越界请求，考拒答且不跑题"}
 {"id": "E01", "bucket": "E_multi", "difficulty": "hard", "query": "满 99 免运费和七天无理由能一起用吗", "category": null, "expected_evidence": [{"key": "配送与运费|运费标准", "contains": ["99"]}, {"key": "退货政策|七天无理由退货", "contains": ["7 天"]}], "answerable": true, "answer_points": ["订单实付满 99 元免运费", "七天无理由退货自签收之日起 7 天内可申请"], "notes": "两个政策组合，考多证据召回"}
