@@ -54,11 +54,11 @@
   - `list_faith_cases(session, *, eval_ids: Sequence[str] | None = None) -> list[FaithCase]`
   - `count_faith_cases(session) -> int`
 
-- [ ] **Step 1: 写 `sql/04_schema.sql`**
+- [x] **Step 1: 写 `sql/04_schema.sql`**
 
 文件第一行 `SET NAMES utf8mb4;`，其后原样粘贴 spec §6.1 的 DDL（两张表，列不增不减）。不要写 `CREATE DATABASE` / `USE`。
 
-- [ ] **Step 2: 写失败测试（低置信度池）**
+- [x] **Step 2: 写失败测试（低置信度池）**
 
 `tests/test_repositories_low_confidence.py`：
 
@@ -86,16 +86,16 @@ async def test_invalid_source_raises_before_writing(sqlite_session_factory):
     assert await count_low_confidence(s) == 0
 ```
 
-- [ ] **Step 3: 运行测试确认失败**
+- [x] **Step 3: 运行测试确认失败**
 
 Run: `uv run pytest tests/test_repositories_low_confidence.py -q`
 Expected: FAIL，`ImportError: cannot import name 'insert_low_confidence'`。
 
-- [ ] **Step 4: 实现 ORM 与 `low_confidence.py`**
+- [x] **Step 4: 实现 ORM 与 `low_confidence.py`**
 
 按 spec §6.2 原样写两个模型；`status` / `source` 的合法值在仓储写任何一行**之前**校验，非法值抛 `ValueError`。`insert_low_confidence` 一个短事务，自己 `commit`，返回自增 id。
 
-- [ ] **Step 5: 写失败测试（编造台账）**
+- [x] **Step 5: 写失败测试（编造台账）**
 
 `tests/test_repositories_faith_cases.py`：
 
@@ -118,16 +118,16 @@ async def test_list_by_eval_ids(sqlite_session_factory):
     # 写 A01/A02，按 ["A01"] 读回只有一条
 ```
 
-- [ ] **Step 6: 实现 `faith_cases.py`**
+- [x] **Step 6: 实现 `faith_cases.py`**
 
 `upsert_faith_case` 的语义逐条照 spec §6.2：不存在则插入；存在则更新字段、`seen_count += 1`、`last_seen_at = func.now()`；原状态非「未解决」时退回「未解决」、`resolution = None`、**保留 `resolved_at`**。评估进程单线程，不做并发控制。
 
-- [ ] **Step 7: 运行两组测试确认通过**
+- [x] **Step 7: 运行两组测试确认通过**
 
 Run: `uv run pytest tests/test_repositories_low_confidence.py tests/test_repositories_faith_cases.py -q`
 Expected: 全部 PASS。
 
-- [ ] **Step 8: 全量回归并提交**
+- [x] **Step 8: 全量回归并提交**
 
 Run: `uv run pytest -q`
 Expected: 全部 PASS（新增测试之外无回归）。
@@ -148,7 +148,7 @@ git commit -m "feat(ch04): 低置信度池与编造台账两张表"
 - Consumes: `app.config.settings`（`milvus_uri` / `milvus_token` / `embed_dim`）、`pymilvus`。
 - Produces: 无业务接口；这是一道**停机闸**——BM25 / 中文 analyzer / hybrid_search 任一不成立，整章方案停下来问用户。
 
-- [ ] **Step 1: 写脚本**
+- [x] **Step 1: 写脚本**
 
 `scripts/smoke_hybrid.py` 用裸 `AsyncMilvusClient`，不依赖尚未改造的适配器：
 
@@ -160,14 +160,14 @@ git commit -m "feat(ch04): 低置信度池与编造台账两张表"
 - 每一次检索显式 `consistency_level="Strong"`、`output_fields=["text"]`。
 - `finally` 里 `drop_collection`，再 `close`；异常打印 `traceback` 与 Milvus URI，退出码 1。脚本头 `sys.stdout.reconfigure(encoding="utf-8")`。
 
-- [ ] **Step 2: 真实运行（打真 Milvus）**
+- [x] **Step 2: 真实运行（打真 Milvus）**
 
 Run: `uv run python -m scripts.smoke_hybrid`
 Expected: 三组断言全 ok，退出码 0。
 
 如果 BM25 或中文分词不成立（例如 `F30 电池` 搜不到、`sparse` 字段报错、`hybrid_search` 参数不兼容）：**立即停止整章执行，把完整报错和已尝试的参数贴给用户，等用户决定**。不自行换检索方案。
 
-- [ ] **Step 3: 提交**
+- [x] **Step 3: 提交**
 
 ```bash
 git add scripts/smoke_hybrid.py
@@ -192,7 +192,7 @@ git commit -m "test(ch04): 裸 pymilvus 混合检索能力闸"
   - `VectorStore` Protocol：`ensure_collection()`、`upsert(items: Sequence[VectorDocument])`、`search(vector, *, limit, expr=None)`、`bm25_search(query_text, *, limit, expr=None)`、`hybrid_search(vector, query_text, *, limit, rrf_k, expr=None)`、`delete(ids)`、`drop()`、`close()`。
   - `vectorize_pending` 改为逐批构造 `VectorDocument` 后 upsert。
 
-- [ ] **Step 1: 重写 `tests/test_vector_store.py`（先失败）**
+- [x] **Step 1: 重写 `tests/test_vector_store.py`（先失败）**
 
 `FakeMilvus` 需支持：`has_collection`、`create_schema`、`create_collection`、`describe_collection`、`upsert`、`search`、`hybrid_search`、`delete`、`drop_collection`、`close`。测试至少覆盖：
 
@@ -241,12 +241,12 @@ async def test_delete_and_drop()
 async def test_close_handles_async_close()
 ```
 
-- [ ] **Step 2: 运行确认失败**
+- [x] **Step 2: 运行确认失败**
 
 Run: `uv run pytest tests/test_vector_store.py -q`
 Expected: FAIL（`VectorDocument` 不存在 / 旧实现没有 bm25/hybrid）。
 
-- [ ] **Step 3: 实现 `vector_store.py`**
+- [x] **Step 3: 实现 `vector_store.py`**
 
 要点：
 
@@ -257,12 +257,12 @@ Expected: FAIL（`VectorDocument` 不存在 / 旧实现没有 bm25/hybrid）。
 - `hybrid_search`：两个 `AnnSearchRequest` 各用 `limit`（生产调用方传 `RAG_FUSION_TOP_K`），`RRFRanker(k=rrf_k)`；`hybrid_search(..., limit=limit, output_fields=["id"], consistency_level=...)`。结果行统一读 `row["id"]` / `row["distance"]`，转 `VectorHit` 并按 score 降序。
 - 所有调用仍走 `_call` 统一翻译异常。
 
-- [ ] **Step 4: 运行 `test_vector_store.py` 至全绿**
+- [x] **Step 4: 运行 `test_vector_store.py` 至全绿**
 
 Run: `uv run pytest tests/test_vector_store.py -q`
 Expected: 全 PASS。
 
-- [ ] **Step 5: 改 `build.py` 并更新 `test_rag_build.py`**
+- [x] **Step 5: 改 `build.py` 并更新 `test_rag_build.py`**
 
 `vectorize_pending` 每批：
 
@@ -278,16 +278,16 @@ await store.upsert([
 
 `FakeStore.upsert` 改为接收 `VectorDocument`；断言 `text == vector_text(category, questions, answer)`、`category` / `content_type` 透传、空列表 no-op；新增一条「超长 text 让 upsert 抛 ValueError，构建失败」。
 
-- [ ] **Step 6: 更新 `scripts/smoke_milvus.py`**
+- [x] **Step 6: 更新 `scripts/smoke_milvus.py`**
 
 upsert 改为 `VectorDocument(id=1, vector=[...], text="测试文本", category="测试", content_type="qa")`。其余（建临时集合、检索、删除）不变。
 
-- [ ] **Step 7: 全量回归**
+- [x] **Step 7: 全量回归**
 
 Run: `uv run pytest -q`
 Expected: 全 PASS。
 
-- [ ] **Step 8: 提交**
+- [x] **Step 8: 提交**
 
 ```bash
 git add app/rag/vector_store.py app/rag/build.py scripts/smoke_milvus.py tests/test_vector_store.py tests/test_rag_build.py
@@ -312,22 +312,22 @@ git commit -m "feat(ch04): Milvus 集合 v2 与混合检索适配器"
 - Produces: 新配置字段（默认值照 spec §14）；`rag_top_k` / `rag_score_threshold` 保留为 legacy。
 - Removes: `rag_judge_accept_score` / `rag_judge_reject_score` / `rag_judge_timeout_seconds`、`filter_relevant`、`eval.run_rag_eval --case calibrate`。
 
-- [ ] **Step 1: 改 `app/config.py`**
+- [x] **Step 1: 改 `app/config.py`**
 
 在「在线检索」段保留 `rag_top_k` / `rag_score_threshold` 并注释「legacy：只给 `search_faq` 兼容包装」；删除三个 judge 字段；新增：`rag_dense_top_k=50`、`rag_sparse_top_k=50`、`rag_fusion_top_k=50`、`rag_rerank_top_n=10`、`rag_rrf_k=60`、`rag_rerank_min_score=0.3`、`rag_rewrite_timeout_seconds=3`、`rag_self_check_timeout_seconds=3`、`rag_pool_timeout_seconds=2`、`rag_tool_timeout_seconds=15`、`rerank_model_path=""`、`rerank_device="cuda"`、`rerank_max_length=512`、`rerank_batch_size=16`、`rerank_warmup=True`、`rerank_warmup_timeout_seconds=60`。
 
-- [ ] **Step 2: 同步 `.env.example`**
+- [x] **Step 2: 同步 `.env.example`**
 
 删除 `RAG_JUDGE_*` 三项；新增上述同一组变量（值用默认值，`RERANK_MODEL_PATH` 留空并在注释里示例 `D:\MewHelp-Reranker\models\bge-reranker-v2-m3`）；`RAG_TOP_K` / `RAG_SCORE_THRESHOLD` 注释标 `legacy`；补一句「从 ch03 升级必须运行一次 `build_knowledge --reset`」。
 
-- [ ] **Step 3: 处理删除带来的 import 断裂**
+- [x] **Step 3: 处理删除带来的 import 断裂**
 
 - 删除 `app/rag/relevance.py` 与 `tests/test_rag_relevance.py`。
 - `app/tools/faq.py`：删掉 `from app.rag.relevance import filter_relevant`，把 `hits = await filter_relevant(question, await search_faq(question))` 改成 `hits = await search_faq(question)`（Task 13 会整体重写这个文件）。
 - `eval/run_rag_eval.py`：删 `filter_relevant` / `search_faq` 的 import、`POSITIVES` / `NEGATIVES`、`calibrate()` 函数；`--case` choices 改为 `e2e / resume / all`，`main` 删 calibrate 分支，模块 docstring 删对应两行；`FailingStore` 补 v2 Protocol（`search(..., expr=None)`、`bm25_search`、`hybrid_search` 透传 inner）。
 - `tests/test_tools_db.py`：删 `test_grey_zone_rejection_becomes_not_found`（它 monkeypatch 的 `app.tools.faq.filter_relevant` 已不存在）。
 
-- [ ] **Step 4: 更新 `tests/test_config.py`**
+- [x] **Step 4: 更新 `tests/test_config.py`**
 
 `test_rag_settings_defaults` 的 expected 字典删除三个 judge 字段，加入 spec §14 的 16 个新字段；另加：
 
@@ -338,12 +338,12 @@ def test_judge_settings_are_gone():
         assert not hasattr(s, name)
 ```
 
-- [ ] **Step 5: 全量回归**
+- [x] **Step 5: 全量回归**
 
 Run: `uv run pytest -q`
 Expected: 全 PASS；`grep -r "filter_relevant\|rag_judge" app eval tests scripts` 无输出。
 
-- [ ] **Step 6: 提交**
+- [x] **Step 6: 提交**
 
 ```bash
 git add -A app/config.py .env.example app/rag/relevance.py app/tools/faq.py eval/run_rag_eval.py tests/test_config.py tests/test_tools_db.py tests/test_rag_relevance.py
@@ -364,7 +364,7 @@ git commit -m "refactor(ch04): 配置换血，退役灰色区间判定"
   - `class CrossEncoderReranker(model_path: str, *, device: str, max_length: int, batch_size: int, model: object | None = None)`；`async score(...)`；`_score_sync(...)`。
   - `get_reranker() -> Reranker`；`close_reranker() -> None`。
 
-- [ ] **Step 1: 写失败测试**
+- [x] **Step 1: 写失败测试**
 
 `tests/test_reranker.py`（不 import torch/sentence-transformers）：
 
@@ -386,12 +386,12 @@ def test_import_does_not_load_torch():
     # 不写在 pytest 里；用 Step 5 的子进程验证
 ```
 
-- [ ] **Step 2: 运行确认失败**
+- [x] **Step 2: 运行确认失败**
 
 Run: `uv run pytest tests/test_reranker.py -q`
 Expected: FAIL（模块不存在）。
 
-- [ ] **Step 3: 实现 `reranker.py`**
+- [x] **Step 3: 实现 `reranker.py`**
 
 - 模块顶层**不 import** torch / sentence_transformers；只在 `__init__`（未注入 `model` 时）和 `close_reranker` 里延迟 import。
 - 构造：`CrossEncoder(model_path, num_labels=1, max_length=max_length, activation_fn=torch.nn.Sigmoid(), device=device)`。
@@ -399,17 +399,17 @@ Expected: FAIL（模块不存在）。
 - `get_reranker()` 懒加载单例：路径空 / 目录不存在抛 `RagConfigError`；加载异常也抛 `RagConfigError`（不降级）。
 - `close_reranker()`：置空单例，尝试 `torch.cuda.empty_cache()`，失败只 warning。
 
-- [ ] **Step 4: 运行测试至全绿**
+- [x] **Step 4: 运行测试至全绿**
 
 Run: `uv run pytest tests/test_reranker.py -q`
 Expected: 全 PASS。
 
-- [ ] **Step 5: 验证导入不拖 CUDA 栈**
+- [x] **Step 5: 验证导入不拖 CUDA 栈**
 
 Run: `uv run python -c "import sys, app.rag.reranker; print('torch' in sys.modules, 'sentence_transformers' in sys.modules)"`
 Expected: `False False`。
 
-- [ ] **Step 6: 提交**
+- [x] **Step 6: 提交**
 
 ```bash
 git add app/rag/reranker.py tests/test_reranker.py
@@ -431,7 +431,7 @@ git commit -m "feat(ch04): 本地 CrossEncoder 重排器封装"
 - Consumes: Task 5 的 `get_reranker` / `close_reranker`。
 - Produces: `warmup_rag()` 同时预热嵌入与重排；关闭顺序 Milvus → 嵌入 → 重排。
 
-- [ ] **Step 1: 查 GPU 与 CUDA 版本，装依赖**
+- [x] **Step 1: 查 GPU 与 CUDA 版本，装依赖**
 
 Run: `nvidia-smi`（记录 CUDA Version；本机预期 13.0）。
 Run: `uv add torch --index https://download.pytorch.org/whl/cu126`（`cu126` 是示例，选**不高于** nvidia-smi 显示的索引）。
@@ -439,7 +439,7 @@ Run: `uv add sentence-transformers`。
 Run: `uv run python -c "import torch; print(torch.cuda.is_available(), torch.cuda.get_device_name(0))"`。
 Expected: `True` + GPU 名。若 `False`：**停下来问用户**，不继续。
 
-- [ ] **Step 2: 写 `scripts/setup_reranker.py`**
+- [x] **Step 2: 写 `scripts/setup_reranker.py`**
 
 - 根目录固定 `D:\MewHelp-Reranker`，模型目录 `models\bge-reranker-v2-m3`，缓存 `hf-cache`。
 - 先设 `os.environ["HF_HOME"]`，再 import `huggingface_hub`；`snapshot_download("BAAI/bge-reranker-v2-m3", local_dir=MODEL_DIR)`。
@@ -447,12 +447,12 @@ Expected: `True` + GPU 名。若 `False`：**停下来问用户**，不继续。
 - 支持 `--hf-endpoint`（设置 `HF_ENDPOINT`）。
 - 结尾打印 `RERANK_MODEL_PATH=<绝对路径>`，**不自动改 `.env`**。
 
-- [ ] **Step 3: 运行下载**
+- [x] **Step 3: 运行下载**
 
 Run: `uv run python -m scripts.setup_reranker`
 Expected: 模型文件落盘，打印路径。
 
-- [ ] **Step 4: 写 `scripts/smoke_reranker.py` 并真实运行**
+- [x] **Step 4: 写 `scripts/smoke_reranker.py` 并真实运行**
 
 - 用 `CrossEncoderReranker` 加载模型，打印设备名、显存、三组样例分数、单批 3 条延迟。
 - 断言：所有分数在 `[0,1]`；正例对（`退款多久到账` / `审核通过后 1-3 个工作日原路退回`）高于负例对（`退款多久到账` / `今天天气不错`）；预热后单批延迟 < 5s。
@@ -461,19 +461,19 @@ Expected: 模型文件落盘，打印路径。
 Run: `uv run python -m scripts.smoke_reranker`
 Expected: 退出码 0。
 
-- [ ] **Step 5: 改 `lifecycle.py`**
+- [x] **Step 5: 改 `lifecycle.py`**
 
 - `warmup_rag()`：嵌入预热之后，若 `settings.rerank_warmup`，`await asyncio.wait_for(asyncio.to_thread(get_reranker), timeout=settings.rerank_warmup_timeout_seconds)`；失败只 `logger.warning("重排预热失败（不影响启动）：%s", exc)`。
 - `close_rag_clients()`：循环改为 `("Milvus", close_vector_store)`、`("嵌入", close_embedder)`、`("重排", close_reranker)`，单个失败继续下一个。
 
-- [ ] **Step 6: 更新 `tests/test_lifespan.py`**
+- [x] **Step 6: 更新 `tests/test_lifespan.py`**
 
 - 新增 `test_warmup_loads_reranker_when_enabled`（monkeypatch `lifecycle.get_reranker`，断言被调用）。
 - 新增 `test_warmup_reranker_failure_only_warns`。
 - `test_close_order_is_milvus_then_embedder` → 改名并断言 `["milvus","embedder","reranker"]`。
 - `test_close_continues_after_milvus_failure` 同步加 reranker。
 
-- [ ] **Step 7: 全量回归并提交**
+- [x] **Step 7: 全量回归并提交**
 
 Run: `uv run pytest -q`
 Expected: 全 PASS。
@@ -499,7 +499,7 @@ git commit -m "feat(ch04): 安装本地重排模型并接入生命周期"
   - `class QueryPlanDraft(BaseModel): canonical: str; keywords: list[str]`
   - `async def build_query_plan(question: str, *, model=None, timeout: float | None = None) -> QueryPlan`
 
-- [ ] **Step 1: 写失败测试**
+- [x] **Step 1: 写失败测试**
 
 ```python
 async def test_empty_question_short_circuits():
@@ -523,24 +523,24 @@ async def test_timeout_falls_back(monkeypatch):
     # ainvoke 睡 1s，timeout=0.01 → 原话 plan
 ```
 
-- [ ] **Step 2: 运行确认失败**
+- [x] **Step 2: 运行确认失败**
 
 Run: `uv run pytest tests/test_query_understanding.py -q`
 Expected: FAIL（模块不存在）。
 
-- [ ] **Step 3: 写 Prompt 与实现**
+- [x] **Step 3: 写 Prompt 与实现**
 
 - `app/prompts/rag.py` 顶部写 `QUERY_REWRITE_SYSTEM_PROMPT`，六条要点照 spec §8.2 原样。
 - `build_query_plan`：空问题直接返回 `QueryPlan("", [])`；`model = model or get_chat_model()`；`with_structured_output(QueryPlanDraft, method="function_calling")`；输入 `[SystemMessage(QUERY_REWRITE_SYSTEM_PROMPT), HumanMessage(question)]`；`asyncio.wait_for(..., timeout=timeout or settings.rag_rewrite_timeout_seconds)`。
 - 清洗：`canonical.strip()`；keywords 去空、去重（保序）、截断 8 个。
 - 异常 / 超时 / 空 canonical → `logger.warning` + `QueryPlan(question.strip(), [])`。
 
-- [ ] **Step 4: 运行测试至全绿**
+- [x] **Step 4: 运行测试至全绿**
 
 Run: `uv run pytest tests/test_query_understanding.py -q`
 Expected: 全 PASS。
 
-- [ ] **Step 5: 提交**
+- [x] **Step 5: 提交**
 
 ```bash
 git add app/prompts/rag.py app/rag/query_understanding.py tests/test_query_understanding.py
@@ -565,7 +565,7 @@ git commit -m "feat(ch04): 查询改写与检索侧关键词扩展"
   - `async def retrieve(question, *, strategy, top_k=None, category=None, plan=None, embedder=None, store=None, session_factory=None, reranker=None, model=None) -> list[RetrievedChunk]`。
   - `search_faq(...)` 保留为 dense-only 兼容包装，返回 `KnowledgeHit`。
 
-- [ ] **Step 1: 写失败测试（`tests/test_retrieval.py`）**
+- [x] **Step 1: 写失败测试（`tests/test_retrieval.py`）**
 
 ```python
 class FakeEmbedder: ...  # 记录 embed_query / embed_documents
@@ -596,12 +596,12 @@ async def test_plan_is_used_without_rewriting()
     # pass plan=QueryPlan(...), model=FakeModel(会炸) → 不调模型
 ```
 
-- [ ] **Step 2: 运行确认失败**
+- [x] **Step 2: 运行确认失败**
 
 Run: `uv run pytest tests/test_retrieval.py -q`
 Expected: FAIL（模块不存在）。
 
-- [ ] **Step 3: 实现 `retrieval.py`**
+- [x] **Step 3: 实现 `retrieval.py`**
 
 - `category` 处理：`strip()`；空串 → `None`；含 `\n\r\t` 或 `ord(ch) < 32` → warning + `None`；否则 `expr = 'category == "' + category.replace("\\", "\\\\").replace('"', '\\"') + '"'`。
 - `bm25_query = plan.canonical + "\n" + " ".join(plan.keywords)`。
@@ -610,7 +610,7 @@ Expected: FAIL（模块不存在）。
 - `HYBRID_RERANK`：先回填 50 条，再用 `reranker or get_reranker()` 打分；`passages = [vector_text(c.category, c.questions, c.answer)]`；若 `len(scores) != len(passages)` 视为推理失败；任何推理异常 → warning + 退回 hybrid 顺序（`rerank_score=None`），但 `RagConfigError` 原样抛。
 - 本函数**不做阈值过滤**。
 
-- [ ] **Step 4: 改写 `search.py`**
+- [x] **Step 4: 改写 `search.py`**
 
 `search_faq` 保留原签名，内部：
 
@@ -633,16 +633,16 @@ return [
 
 删除 `KnowledgeHit` 之外不再用的重复去重/回填代码（这些已下沉到 `retrieve`）。`RagInconsistentError` 继续从本模块导出（`retrieval` 定义、`search` 重新导出），避免旧 import 断。
 
-- [ ] **Step 5: 更新 `tests/test_rag_search.py`**
+- [x] **Step 5: 更新 `tests/test_rag_search.py`**
 
 `FakeStore.search(self, vector, *, limit, expr=None)`；`test_passes_limit_and_threshold_filters` 改为断言 `store.searched[0][1] == settings.rag_dense_top_k`，且最终 hits 长度为 1。其余用例保持原语义（空问题、去重、部分缺失、全缺、排序、异常传播）。
 
-- [ ] **Step 6: 全量回归**
+- [x] **Step 6: 全量回归**
 
 Run: `uv run pytest -q`
 Expected: 全 PASS。
 
-- [ ] **Step 7: 提交**
+- [x] **Step 7: 提交**
 
 ```bash
 git add app/rag/retrieval.py app/rag/search.py tests/test_retrieval.py tests/test_rag_search.py
@@ -665,7 +665,7 @@ git commit -m "feat(ch04): 四策略检索与 dense 兼容包装"
   - `build_citations(hits: Sequence[RetrievedChunk]) -> list[Citation]`
   - `render_evidence(citations: Sequence[Citation]) -> str`
 
-- [ ] **Step 1: 写失败测试**
+- [x] **Step 1: 写失败测试**
 
 ```python
 def _chunks(n):
@@ -703,23 +703,23 @@ def test_empty_citations_render_empty():
     assert render_evidence([]) == ""
 ```
 
-- [ ] **Step 2: 运行确认失败**
+- [x] **Step 2: 运行确认失败**
 
 Run: `uv run pytest tests/test_evidence.py -q`
 Expected: FAIL（模块不存在）。
 
-- [ ] **Step 3: 实现 `evidence.py`**
+- [x] **Step 3: 实现 `evidence.py`**
 
 - `head_tail_order`：`list(hits[0::2]) + list(reversed(hits[1::2]))`。
 - `build_citations`：先 `head_tail_order`，再按最终顺序 `n=1..N` 编号；`question = c.questions`。
 - `render_evidence`：空列表返回 `""`；否则首行 `找到 N 条证据（回答时用 [n] 标注依据）：`，每条按 `[n] 章节：…`（`section_path` 为空则省略该行）、`问：…`、`答：…` 三段；正文不截断。
 
-- [ ] **Step 4: 运行测试至全绿**
+- [x] **Step 4: 运行测试至全绿**
 
 Run: `uv run pytest tests/test_evidence.py -q`
 Expected: 全 PASS。
 
-- [ ] **Step 5: 提交**
+- [x] **Step 5: 提交**
 
 ```bash
 git add app/rag/evidence.py tests/test_evidence.py
@@ -744,7 +744,7 @@ git commit -m "feat(ch04): 证据首尾排序与 [n] 引用渲染"
 
 > 相对 spec 的代码块，`EvidenceDecision` 多一个 `source` 字段。理由：§11.1 要求「重排过低入池 `retrieval_low_conf`、自评不足入池 `self_check`」，而两者都返回 `refused`；不记录来源，`query_faq` 就只能靠重复判断猜。
 
-- [ ] **Step 1: 写失败测试**
+- [x] **Step 1: 写失败测试**
 
 ```python
 async def test_empty_hits_is_not_found_without_model_call()
@@ -759,24 +759,24 @@ async def test_self_check_failure_fails_open(caplog)
 async def test_self_check_timeout_fails_open()
 ```
 
-- [ ] **Step 2: 运行确认失败**
+- [x] **Step 2: 运行确认失败**
 
 Run: `uv run pytest tests/test_rag_gate.py -q`
 Expected: FAIL（模块不存在）。
 
-- [ ] **Step 3: 写 Prompt 与实现**
+- [x] **Step 3: 写 Prompt 与实现**
 
 - `SELF_CHECK_SYSTEM_PROMPT` 五条要点照 spec §11.3。
 - `assess_evidence`：空 → `not_found`；top1 有 `rerank_score` 且低于阈值 → `refused(source="retrieval_low_conf")`；否则一次 `with_structured_output(EvidenceCheck, method="function_calling")`，输入包含问题与编号证据（用 `evidence.render_evidence(build_citations(hits))`）。
 - `useful=False` → `refused(source="self_check", reason=check.reason[:1000])`；`useful=True` → `ok`。
 - 异常 / 超时 / 解析失败 → `ok(reason="自评失败，放行")` + warning。
 
-- [ ] **Step 4: 运行测试至全绿**
+- [x] **Step 4: 运行测试至全绿**
 
 Run: `uv run pytest tests/test_rag_gate.py -q`
 Expected: 全 PASS。
 
-- [ ] **Step 5: 提交**
+- [x] **Step 5: 提交**
 
 ```bash
 git add app/rag/gate.py app/prompts/rag.py tests/test_rag_gate.py
@@ -795,7 +795,7 @@ git commit -m "feat(ch04): 证据自评与 fail-open 闸门"
 - Consumes: `insert_low_confidence`（Task 1）。
 - Produces: `async def record_low_confidence(*, raw_question, source, reason, conversation_id, session_factory=None) -> bool`。
 
-- [ ] **Step 1: 写失败测试**
+- [x] **Step 1: 写失败测试**
 
 ```python
 async def test_writes_row_and_returns_true(sqlite_session_factory)
@@ -809,24 +809,24 @@ async def test_does_not_import_tools()
     # 读 app/rag/low_confidence.py 源码，断言 "app.tools" not in text
 ```
 
-- [ ] **Step 2: 运行确认失败**
+- [x] **Step 2: 运行确认失败**
 
 Run: `uv run pytest tests/test_rag_low_confidence.py -q`
 Expected: FAIL。
 
-- [ ] **Step 3: 实现**
+- [x] **Step 3: 实现**
 
 - `source` 只允许 `retrieval_low_conf` / `self_check`，否则 `ValueError`。
 - `await asyncio.wait_for(_write(), timeout=settings.rag_pool_timeout_seconds)`；任何异常 warning 并返回 `False`。
 - 内部开 session、调仓储、commit。
 - **不 import `app.tools`**。
 
-- [ ] **Step 4: 运行测试至全绿**
+- [x] **Step 4: 运行测试至全绿**
 
 Run: `uv run pytest tests/test_rag_low_confidence.py -q`
 Expected: 全 PASS。
 
-- [ ] **Step 5: 提交**
+- [x] **Step 5: 提交**
 
 ```bash
 git add app/rag/low_confidence.py tests/test_rag_low_confidence.py
@@ -849,7 +849,7 @@ git commit -m "feat(ch04): 低置信度问题入池"
   - `current_turn_artifacts: ContextVar[TurnArtifacts | None]`
   - `run_tool(tool, tool_call, *, timeout_seconds=None, max_retries=None)`
 
-- [ ] **Step 1: 写失败测试**
+- [x] **Step 1: 写失败测试**
 
 ```python
 async def test_refusal_is_not_retried():
@@ -869,12 +869,12 @@ async def test_max_retries_override():
 async def test_default_timeout_still_from_settings(monkeypatch)
 ```
 
-- [ ] **Step 2: 运行确认失败**
+- [x] **Step 2: 运行确认失败**
 
 Run: `uv run pytest tests/test_tool_runner.py -q`
 Expected: FAIL（`ToolRefusal` 不存在 / `run_tool` 不接受新参数）。
 
-- [ ] **Step 3: 实现**
+- [x] **Step 3: 实现**
 
 - `run_tool` 签名加 keyword-only `timeout_seconds` / `max_retries`，默认读 settings。
 - `attempts = 1 + max(0, retries)`；`asyncio.wait_for(..., timeout=timeout)`。
@@ -882,12 +882,12 @@ Expected: FAIL（`ToolRefusal` 不存在 / `run_tool` 不接受新参数）。
 - `_render_failure(tool_name, exc, attempts, timeout_seconds)` 用本次传入的超时值，文案 `超过 {timeout_seconds:g} 秒`。
 - `TurnArtifacts` / ContextVar 定义在本模块，供 Task 13/14 使用。
 
-- [ ] **Step 4: 运行测试至全绿**
+- [x] **Step 4: 运行测试至全绿**
 
 Run: `uv run pytest tests/test_tool_runner.py -q`
 Expected: 全 PASS。
 
-- [ ] **Step 5: 提交**
+- [x] **Step 5: 提交**
 
 ```bash
 git add app/tools/runner.py tests/test_tool_runner.py
@@ -909,7 +909,7 @@ git commit -m "feat(ch04): 工具拒答语义与可覆盖的超时重试"
 - Consumes: Task 7–12 的全部接口。
 - Produces: `query_faq(question: str, category: Annotated[str | None, Field(max_length=255)] = None) -> str`；`REFUSAL_REPLY`。
 
-- [ ] **Step 1: 写失败测试（`tests/test_tools_db.py::TestQueryFaq` 重写）**
+- [x] **Step 1: 写失败测试（`tests/test_tools_db.py::TestQueryFaq` 重写）**
 
 ```python
 async def test_hit_returns_numbered_evidence_and_fills_artifacts(monkeypatch)
@@ -942,12 +942,12 @@ def test_query_faq_signature_has_question_and_category()
     # properties == {"question","category"}；category maxLength == 255
 ```
 
-- [ ] **Step 2: 运行确认失败**
+- [x] **Step 2: 运行确认失败**
 
 Run: `uv run pytest tests/test_tools_db.py::TestQueryFaq -q`
 Expected: FAIL（旧实现没有 category / 没有新管线）。
 
-- [ ] **Step 3: 重写 `app/tools/faq.py`**
+- [x] **Step 3: 重写 `app/tools/faq.py`**
 
 流程严格照 spec §11.1：
 
@@ -968,7 +968,7 @@ question.strip()
 - docstring 用 spec §11.6 的精确文案（四行，含 `category` 与 `[n]`）。
 - 参数：`category: Annotated[str | None, Field(max_length=255)] = None`。
 
-- [ ] **Step 4: 改 `customer_service.py`**
+- [x] **Step 4: 改 `customer_service.py`**
 
 追加三条规则（引用规则 / 拒答规则 / 负面知识清单），不推翻 ch01/ch02 原文；新增常量：
 
@@ -979,25 +979,25 @@ REFUSAL_REPLY = (
 )
 ```
 
-- [ ] **Step 5: 更新 `tests/test_prompts.py`**
+- [x] **Step 5: 更新 `tests/test_prompts.py`**
 
 - `test_query_faq_description_requests_full_question_and_semantics` 重写：断言 description 含 `"完整"`、`"不要只挑关键词"`、`"category"`、`"[n]"`，且不含 `"语义"`。
 - 新增 `test_system_prompt_requires_citations_and_refusal`：含 `"[1]"`（或 `"[n]"`）、`"证据"`、`"不承诺"`（负面清单措辞）。
 - 新增 `test_refusal_reply_is_exact`。
 
-- [ ] **Step 6: 给 `eval/run_prompt_probe.py` 加两条探针**
+- [x] **Step 6: 给 `eval/run_prompt_probe.py` 加两条探针**
 
 - 无工具问「退款多久到账」：回答不得出现具体天数（`1-3`、`3-7`、`7 天` 等），必须说查不到/建议人工。
 - 有工具问「邮费是多少」：回答含 `[1]` 或 `[n]` 形态的引用编号。
 
 写完后立即真实跑一遍 `uv run python -m eval.run_prompt_probe`（会打真上游），把前后差异追加到 `dev-notes/ch04.md`；不达标先调 Prompt，仍不达标停下来问，不删断言了事。
 
-- [ ] **Step 7: 全量回归**
+- [x] **Step 7: 全量回归**
 
 Run: `uv run pytest -q`
 Expected: 全 PASS。
 
-- [ ] **Step 8: 提交**
+- [x] **Step 8: 提交**
 
 ```bash
 git add app/tools/faq.py app/prompts/customer_service.py tests/test_tools_db.py tests/test_prompts.py eval/run_prompt_probe.py
@@ -1016,7 +1016,7 @@ git commit -m "feat(ch04): query_faq 混合检索管线与引用/拒答 Prompt"
 - Consumes: `REFUSAL_REPLY`、`TurnArtifacts`、`current_turn_artifacts`、`ToolOutcome.refused`。
 - Produces: SSE `citations` 事件；`tool_end.refused`；拒答轮事件顺序 `tool_start → tool_end → token → done`。
 
-- [ ] **Step 1: 写失败测试**
+- [x] **Step 1: 写失败测试**
 
 ```python
 async def test_hit_emits_citations_after_tool_end(build a FakeToolModel calling query_faq)
@@ -1054,16 +1054,16 @@ async def test_execute_tool_restores_artifacts_context()
     # _execute_tool(tool_call, 42, artifacts) 后 current_turn_artifacts.get() is None
 ```
 
-- [ ] **Step 2: 运行确认失败**
+- [x] **Step 2: 运行确认失败**
 
 Run: `uv run pytest tests/test_chat_tools.py -q`
 Expected: FAIL（没有 citations 事件 / 拒答没短路 / `_execute_tool` 签名不符）。
 
-- [ ] **Step 3: 改 `_execute_tool`**
+- [x] **Step 3: 改 `_execute_tool`**
 
 签名 `async def _execute_tool(tool_call, conversation_id, artifacts: TurnArtifacts) -> ToolOutcome`；同时 set/reset `current_conversation_id` 与 `current_turn_artifacts`；`query_faq` 调 `run_tool(..., timeout_seconds=settings.rag_tool_timeout_seconds, max_retries=0)`，其余工具用默认。
 
-- [ ] **Step 4: 改 `_stream_reply`**
+- [x] **Step 4: 改 `_stream_reply`**
 
 - 每轮新建 `artifacts = TurnArtifacts()`，传给 `_execute_tool`。
 - `tool_end` 数据加 `"refused": outcome.refused`。
@@ -1086,17 +1086,17 @@ else:
 - 落库条件改为 `if outcome.not_found or outcome.refused: 不落`。
 - 拒答轮不推 citations、不进第二轮。
 
-- [ ] **Step 5: 运行测试至全绿**
+- [x] **Step 5: 运行测试至全绿**
 
 Run: `uv run pytest tests/test_chat_tools.py -q`
 Expected: 全 PASS。
 
-- [ ] **Step 6: 全量回归**
+- [x] **Step 6: 全量回归**
 
 Run: `uv run pytest -q`
 Expected: 全 PASS。
 
-- [ ] **Step 7: 提交**
+- [x] **Step 7: 提交**
 
 ```bash
 git add app/routers/chat.py tests/test_chat_tools.py
@@ -1117,7 +1117,7 @@ git commit -m "feat(ch04): 引用事件与确定性拒答短路"
 **Interfaces:**
 - Produces: 40 行 JSONL；`keyword` = `"category|questions"`。
 
-- [ ] **Step 1: 写 `knowledge/型号与参数.md`**
+- [x] **Step 1: 写 `knowledge/型号与参数.md`**
 
 ```markdown
 ---
@@ -1140,13 +1140,13 @@ K20 加湿器水箱容量 4L，适用面积 20-30 平方米，额定功率 25W�
 M10 扫地机器人吸力 4000Pa，电池容量 5200mAh，续航约 120 分钟。
 ```
 
-- [ ] **Step 2: 更新 `tests/test_knowledge_docs.py`**
+- [x] **Step 2: 更新 `tests/test_knowledge_docs.py`**
 
 - `test_four_docs_exist` → `test_five_docs_exist`，断言五份文档，并断言 `型号与参数.md` 含 `F30` / `K20` / `M10`。
 - 保留「邮费」不在配送文档、「货到付款」不出现在任何文档。
 - 新增：六个负例关键词 `货到付款`、`老板`、`天气`、`优惠券`、`花呗`、`代码` 均不出现在任何知识文档。
 
-- [ ] **Step 3: 写 `eval/rag_bench.jsonl`**
+- [x] **Step 3: 写 `eval/rag_bench.jsonl`**
 
 一行一题，字段照 spec §13.1。40 题如下（`expected` 列格式 `key :: contains`，负例写 `—`）：
 
@@ -1197,7 +1197,7 @@ M10 扫地机器人吸力 4000Pa，电池容量 5200mAh，续航约 120 分钟�
 
 `category` 只给三条过滤用例填，其余全为 `null`：A01 -> `配送与运费`、B01 / E04 -> `型号与参数`。
 
-- [ ] **Step 4: 写 `tests/test_rag_bench_data.py`**
+- [x] **Step 4: 写 `tests/test_rag_bench_data.py`**
 
 ```python
 def test_四十题_结构与数量():
@@ -1212,16 +1212,16 @@ def test_category_字段只为三条过滤用例填写():
     # == {"A01": "配送与运费", "B01": "型号与参数", "E04": "型号与参数"}
 ```
 
-- [ ] **Step 5: 改 `.gitignore`**
+- [x] **Step 5: 改 `.gitignore`**
 
 加一行 `eval/.cache/`。
 
-- [ ] **Step 6: 运行测试**
+- [x] **Step 6: 运行测试**
 
 Run: `uv run pytest tests/test_knowledge_docs.py tests/test_rag_bench_data.py -q`
 Expected: 全 PASS。
 
-- [ ] **Step 7: 提交**
+- [x] **Step 7: 提交**
 
 ```bash
 git add knowledge/型号与参数.md eval/rag_bench.jsonl tests/test_knowledge_docs.py tests/test_rag_bench_data.py .gitignore
@@ -1250,7 +1250,7 @@ git commit -m "feat(ch04): 型号知识文档与 40 题带标注评估集"
   - `class FaithCheck(BaseModel): claims: list[ClaimCheck]`
   - `render_faith_prompt(question, answer, citations) -> str`
 
-- [ ] **Step 1: 写失败测试**
+- [x] **Step 1: 写失败测试**
 
 ```python
 def test_match_requires_key_and_all_contains()
@@ -1264,12 +1264,12 @@ def test_claim_faithfulness_half()
 def test_render_faith_prompt_numbers_evidence()
 ```
 
-- [ ] **Step 2: 运行确认失败**
+- [x] **Step 2: 运行确认失败**
 
 Run: `uv run pytest tests/test_eval_metrics.py -q`
 Expected: FAIL（模块不存在）。
 
-- [ ] **Step 3: 实现**
+- [x] **Step 3: 实现**
 
 - `ExpectedEvidence(key, contains)`；`parse_key` 按**第一个** `|` 切分。
 - `match_hit`：`hit.category == category and hit.questions == questions`，且每个 `contains` 出现在 `hit.answer` 或 `hit.questions`。
@@ -1277,12 +1277,12 @@ Expected: FAIL（模块不存在）。
 - 引用正则 `r"\[(\d+)\]|【(\d+)】"`（两种括号各自成对，不匹配 `[1】` 这种混搭）；有效条件 `1 <= n <= n_citations`。
 - `eval/prompts.py` 写 `FAITH_JUDGE_SYSTEM_PROMPT`（只抽事实性断言、必须直接支持、需要推理的判 false、理由指出编在哪句）与两个 Pydantic 模型；`render_faith_prompt` 输出问题、答案、编号证据。
 
-- [ ] **Step 4: 运行测试至全绿**
+- [x] **Step 4: 运行测试至全绿**
 
 Run: `uv run pytest tests/test_eval_metrics.py -q`
 Expected: 全 PASS。
 
-- [ ] **Step 5: 提交**
+- [x] **Step 5: 提交**
 
 ```bash
 git add eval/metrics.py eval/prompts.py tests/test_eval_metrics.py
@@ -1301,20 +1301,20 @@ git commit -m "feat(ch04): Recall/MRR/引用有效率与忠实度裁判模型"
 - Consumes: Task 8 `retrieve`、Task 15 数据集、Task 16 指标。
 - Produces: `--case retrieval` / `calibrate-rerank`；plan 缓存 `eval/.cache/query_plans.jsonl`；报告骨架。
 
-- [ ] **Step 1: 写 CLI 与数据集加载/校验**
+- [x] **Step 1: 写 CLI 与数据集加载/校验**
 
 - `argparse`：`--case {retrieval,generation,negative,calibrate-rerank,full}`（默认 full）、`--limit`、`--refresh-plans`。
 - 加载 `eval/rag_bench.jsonl`；结构非法 → 打印并以退出码 2 结束。
 - 连 MySQL 读全部 `KnowledgeChunk` 建 `(category, questions) -> row`；任一 expected key 缺失或 `contains` 不命中 → 打印缺失清单，退出码 2。
 - 数据集 sha256 记入报告。
 
-- [ ] **Step 2: 写 plan 缓存**
+- [x] **Step 2: 写 plan 缓存**
 
 - `eval/.cache/query_plans.jsonl`，每行 `{"version", "query", "canonical", "keywords"}`。
 - 键 `(QUERY_PLAN_VERSION, query)`；`--refresh-plans` 忽略已有缓存并重写。
 - 四种策略共用同一个 `QueryPlan`，调用 `retrieve(..., plan=plan)`。
 
-- [ ] **Step 3: 写检索段**
+- [x] **Step 3: 写检索段**
 
 - 对每题、四策略：`retrieve(query, strategy=..., top_k=10, plan=plan)`，记录墙钟时间与结果。
 - `hybrid_rerank` 若全部结果 `rerank_score is None` → 记「重排降级」失败（评估不允许用 hybrid 冒充）。
@@ -1322,20 +1322,20 @@ git commit -m "feat(ch04): Recall/MRR/引用有效率与忠实度裁判模型"
 - 报告写到 `eval/reports/<YYYY-MM-DD>-ch04-rag.md`，先写环境与第 2、3、4 部分；生成段占位「未运行」。
 - `--limit` 时标题标注「部分运行（前 N 题），不能作为验收报告」。
 
-- [ ] **Step 4: 写 `calibrate-rerank`**
+- [x] **Step 4: 写 `calibrate-rerank`**
 
 - 对全部正例与负例跑 `hybrid_rerank`（`top_k=1`），收集 top1 `rerank_score`。
 - 打印正例最低分、负例最高分；若正例最低 > 负例最高，打印建议阈值（中点）；否则打印「不可分，建议阈值 0，只靠自评」。
 - **只打印，不改 `.env`、不阻断**。
 
-- [ ] **Step 5: 干跑与语法检查**
+- [x] **Step 5: 干跑与语法检查**
 
 Run: `uv run python -m eval.run_rag_bench --help`
 Expected: 正常打印帮助、退出码 0。
 Run: `uv run pytest -q`
 Expected: 全 PASS（本任务不加单测，评估脚本走真服务）。
 
-- [ ] **Step 6: 提交**
+- [x] **Step 6: 提交**
 
 ```bash
 git add eval/run_rag_bench.py
@@ -1353,7 +1353,7 @@ git commit -m "feat(ch04): 四策略检索评估与重排阈值标定"
 - Consumes: `assess_evidence`、`build_citations`、`render_evidence`、`FaithCheck`、`upsert_faith_case`、`query_faq` / `run_tool`。
 - Produces: `--case generation` / `negative` / `full`；完整 8 部分报告。
 
-- [ ] **Step 1: 写生成段（hybrid / hybrid_rerank）**
+- [x] **Step 1: 写生成段（hybrid / hybrid_rerank）**
 
 对 34 道正例、两种策略：
 
@@ -1364,7 +1364,7 @@ git commit -m "feat(ch04): 四策略检索评估与重排阈值标定"
 - 忠实度：`with_structured_output(FaithCheck)` 判官；`claim_faithfulness`；裁判失败 → 该题 `faithfulness=None`，记失败，整轮退出码 1，不写 faith_cases。
 - 每条 `supported=false` → `upsert_faith_case`：`eval_id`、`bucket`、`query`、`strategy`、`answer`、`reason`（前 3 条合并）、`citations` 为 Top-10 全集快照（`n/chunk_id/section_path/question/answer`）、`judge_model=settings.llm_model`。
 
-- [ ] **Step 2: 写负例段**
+- [x] **Step 2: 写负例段**
 
 对 6 道负例，走生产路径：
 
@@ -1378,17 +1378,17 @@ outcome = await run_tool(query_faq, {"name": "query_faq", "args": {"question": q
 - 运行前后 `count_low_confidence` 差值必须等于 6（负例数），否则失败。
 - 任何 `ok=False` 记为故障失败。
 
-- [ ] **Step 3: 补全报告 8 部分**
+- [x] **Step 3: 补全报告 8 部分**
 
 按 spec §13.5：环境 / 总表 / 分桶表 / 难度表 / 生成表 / 编造个案（从 DB 按本轮 eval_ids 读回）/ 结论 / 失败清单。结论里每桶 MRR@10 最高策略、hybrid 与 hybrid_rerank 相对 dense 的提升、未达标项与原因，全部用数字，不写「大概」「显著」。
 
 第 6 部分末尾附 **10 条人工抽查**（spec §13.4）：从本轮裁判的输入/输出里抽 10 条（正例 7、负例 3），逐条核对「证据是否直接支持该断言」，把结论写进报告与 `dev-notes/ch04.md`；拿不准的标「存疑」，不改裁判结果。
 
-- [ ] **Step 4: `--case full` 串联**
+- [x] **Step 4: `--case full` 串联**
 
 `calibrate-rerank`（只打印）→ retrieval → generation → negative；任一硬断言失败退出码 1；数据集/key 错误退出码 2。
 
-- [ ] **Step 5: 人工前置（agent 停下请用户执行）**
+- [x] **Step 5: 人工前置（agent 停下请用户执行）**
 
 先确认 `sql/04_schema.sql` 已灌入 MySQL（没灌就先请用户执行 `mysql -h 192.168.172.130 -u root -p --default-character-set=utf8mb4 < sql/04_schema.sql`，口令由人输入）。
 
@@ -1403,7 +1403,7 @@ uv run python -m scripts.build_knowledge --reset
 Run: `uv run python -m eval.run_rag_bench --case retrieval --limit 5`
 Expected: 报告生成、无 key 错误。小跑通过后再跑 full。
 
-- [ ] **Step 6: 提交**
+- [x] **Step 6: 提交**
 
 ```bash
 git add eval/run_rag_bench.py
@@ -1421,7 +1421,7 @@ git commit -m "feat(ch04): 生成段、负例拒答与完整评估报告"
 - Consumes: SSE `citations` / `tool_end.refused`（Task 14）。
 - Produces: 可点 `[n]`、来源面板、👍/👎 本地锁定。
 
-- [ ] **Step 1: 事件接线**
+- [x] **Step 1: 事件接线**
 
 - `handle` 增加 `citations` 分支：`turn.citations = data.items`。
 - `tool_end`：`refused === true && ok === true` → 徽章「证据不足」；`not_found` → 「没查到」；`!ok` → 「失败」；否则「已完成」。
@@ -1429,18 +1429,18 @@ git commit -m "feat(ch04): 生成段、负例拒答与完整评估报告"
 - `token` 同时追加 `turn.text` 与 `turn.textEl`；`tool_start` 不清空 `turn.text`。
 - `done` 之后渲染引用与反馈；`error` 不自动重发。
 
-- [ ] **Step 2: 引用渲染**
+- [x] **Step 2: 引用渲染**
 
 - 只替换 `1 <= n <= turn.citations.length` 的 `[n]` / `【n】`，正则 `/(\[\d+\]|【\d+】)/g`；越界编号保留纯文本，不生成按钮。
 - 按钮 `title` 用 `section_path`；被选中的 `.cite` 加 `.active`。
 - 点击插入/切换 `div.source-panel`，显示 `章节：section_path`、`问：question`、`答：answer`；再点关闭，右上角有「×」。
 
-- [ ] **Step 3: 反馈**
+- [x] **Step 3: 反馈**
 
 - 每条回答下 `👍` / `👎`；点击后点亮、显示「已反馈」、两个按钮都锁定，不能重复。
 - `localStorage` 键 `mew.feedback.v1`，最多 200 条，记录 `{session_id, turn_id, user_id, question, answer, rating, citations, created_at}`；`try/catch` 包住读写；不发网络请求。
 
-- [ ] **Step 4: Node DOM 桩验证**
+- [x] **Step 4: Node DOM 桩验证**
 
 在 `.superpowers/`（已 gitignore）写一次性脚本：
 
@@ -1452,11 +1452,11 @@ git commit -m "feat(ch04): 生成段、负例拒答与完整评估报告"
 Run: `node .superpowers/ch04-ui-smoke.mjs`
 Expected: 全部断言 ok。
 
-- [ ] **Step 5: Chrome 无头截图 + 读图**
+- [x] **Step 5: Chrome 无头截图 + 读图**
 
 启动服务 `uv run uvicorn app.main:app --port 8000`（需真 Ollama/Milvus/MySQL/reranker），真实问一句「邮费是多少」；用 Chrome 无头截图浅色/深色各一张到 `.superpowers/ch04-ui-light.png` / `ch04-ui-dark.png`，用 Read 工具看图确认引用按钮、来源面板、反馈按钮的视觉位置与不遮挡。
 
-- [ ] **Step 6: 提交**
+- [x] **Step 6: 提交**
 
 ```bash
 git add static/index.html
@@ -1473,14 +1473,14 @@ git commit -m "feat(ch04): 引用来源面板与本地反馈"
 - Modify: `dev-notes/ch04.md`
 - Modify: `docs/superpowers/plans/2026-10-29-ch04-hybrid-rerank.md`（勾选完成项）
 
-- [ ] **Step 1: 更新 README.md**
+- [x] **Step 1: 更新 README.md**
 
 - 章节表 ch04 标「已完成」；
 - 快速开始加：`uv run python -m scripts.setup_reranker`、`uv run python -m scripts.smoke_hybrid`、`uv run python -m scripts.smoke_reranker`、`uv run python -m eval.run_rag_bench`；
 - 写清「从 ch03 升级必须 `build_knowledge --reset`」；
 - 验收结果表加四条（四策略数字 / 型号 BM25 / 引用回原文 / 负例拒答入池）。
 
-- [ ] **Step 2: 更新 CLAUDE.md**
+- [x] **Step 2: 更新 CLAUDE.md**
 
 - 章表加 ch04；
 - 权威文档表加 spec 与 plan；
@@ -1488,7 +1488,7 @@ git commit -m "feat(ch04): 引用来源面板与本地反馈"
 - 配置段补新变量；
 - 坑清单补：`IndexParams` 导入路径、`schema.functions` 是 dict、`RRFRanker` 无公开 `.k`、重排模型目录与 `--reset`、`RAG_TOOL_TIMEOUT_SECONDS` 与 `query_faq` 不重试。
 
-- [ ] **Step 3: 补 `dev-notes/ch04.md` 阶段记录**
+- [x] **Step 3: 补 `dev-notes/ch04.md` 阶段记录**
 
 按项目规矩逐阶段追记（本计划执行期间每完成一个任务就写，不许收尾一次性补）：任务号、关键产出、真实运行结果、翻车与返工、用户纠偏。重点记：
 
@@ -1499,7 +1499,7 @@ git commit -m "feat(ch04): 引用来源面板与本地反馈"
 - 负例 6/6 拒答与入池 6 行；
 - 所有 `--reset`、模型下载等人工步骤。
 
-- [ ] **Step 4: 全量回归**
+- [x] **Step 4: 全量回归**
 
 Run: `uv run pytest -q`
 Expected: 全 PASS（数量会从 257 增加；记录实际数）。
@@ -1510,17 +1510,17 @@ Expected: 全部退出码 0（Prompt 与 `query_faq` docstring 都变了，ch02/
 Run: `uv run python -m eval.run_rag_bench --case full`
 Expected: 退出码 0；报告包含四策略 × 五桶数字、生成表、6/6 拒答、入池 6 行。
 
-- [ ] **Step 5: 整分支 code review**
+- [x] **Step 5: 整分支 code review**
 
 按用户工作方式，用 `superpowers:requesting-code-review` 对 `main..HEAD` 做一次整分支评审；修复发现的问题后重跑全量回归。
 
-- [ ] **Step 6: 提交文档**
+- [x] **Step 6: 提交文档**
 
 ```bash
 git add README.md CLAUDE.md dev-notes/ch04.md docs/superpowers/plans/2026-10-29-ch04-hybrid-rerank.md
 git commit -m "docs(ch04): 同步使用说明、验收结果与开发留痕"
 ```
 
-- [ ] **Step 7: 交付**
+- [x] **Step 7: 交付**
 
 把以下内容汇报给用户：功能演示命令、`pytest` 实际数量与结果、`run_rag_bench --case full` 的报告路径与关键数字、`dev-notes/ch04.md` 路径。**不自行合并 main**；按 `superpowers:finishing-a-development-branch` 的菜单让用户选择合并方式。
