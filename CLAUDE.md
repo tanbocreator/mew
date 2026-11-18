@@ -18,13 +18,12 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ### 分支现状（仓库**没有配置远程**）
 
 ```
-main                     ← 真身：ch01 + ch02 + ch03 全部实现
-ch04-hybrid-rerank       ← ch04 完成（20 任务 + 评审 + 全量评估），**待合并回 main**
+main                     ← 真身：ch01 + ch02 + ch03 + ch04 全部实现
 ch01-pure-conversation   ← 历史台阶（ch01 实现 + 误带的 ch02 spec），不再用
 ```
 
-`ch02-function-calling`、`ch03-rag` 已合并进 main 后删除。ch04 的验收与
-文档完成后再合并；**不要直接改 main**。后续章节从 `main` 开新分支。
+`ch02-function-calling`、`ch03-rag`、`ch04-hybrid-rerank` 都已合并进 main
+后删除。**不要直接改 main**；后续章节从 `main` 开新分支。
 
 ### 权威文档（改代码前先读）
 
