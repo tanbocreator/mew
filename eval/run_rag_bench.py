@@ -1018,10 +1018,19 @@ async def _faith_lines(generation: GenerationRun | None) -> list[str]:
             + " |"
         )
     lines.append("")
+    sample_note = (
+        f"> 抽样：支持 {len(_sample(supported, 7))}/{min(7, len(supported))} 条，"
+        f"不支持 {len(_sample(unsupported, 3))}/{min(3, len(unsupported))} 条，"
+        f"共 {len(sample)} 条。"
+    )
+    if len(unsupported) < 3:
+        sample_note += (
+            f"本轮裁判只产出 {len(unsupported)} 条不支持断言，"
+            "少于目标 3 条，已全部纳入。"
+        )
     lines.append(
-        f"> 抽样：支持 {len(_sample(supported, 7))}/7 条，"
-        f"不支持 {len(_sample(unsupported, 3))}/3 条；"
-        "人工结论在验收运行后补入本表与 `dev-notes/ch04.md`，不修改裁判结果。"
+        sample_note
+        + "人工结论在验收运行后补入本表与 `dev-notes/ch04.md`，不修改裁判结果。"
     )
     return lines
 
