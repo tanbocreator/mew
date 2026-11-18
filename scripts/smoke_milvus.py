@@ -11,7 +11,7 @@ import sys
 import uuid
 
 from app.config import settings
-from app.rag.vector_store import MilvusVectorStore
+from app.rag.vector_store import MilvusVectorStore, VectorDocument
 
 
 async def main() -> int:
@@ -33,7 +33,22 @@ async def main() -> int:
     try:
         await store.ensure_collection()
         await store.upsert(
-            [(1, [1.0, 0.0, 0.0, 0.0]), (2, [0.0, 1.0, 0.0, 0.0])]
+            [
+                VectorDocument(
+                    id=1,
+                    vector=[1.0, 0.0, 0.0, 0.0],
+                    text="测试文本一",
+                    category="测试",
+                    content_type="qa",
+                ),
+                VectorDocument(
+                    id=2,
+                    vector=[0.0, 1.0, 0.0, 0.0],
+                    text="测试文本二",
+                    category="测试",
+                    content_type="qa",
+                ),
+            ]
         )
         hits = await store.search([1.0, 0.0, 0.0, 0.0], limit=2)
         print(f"[search] {hits}")
@@ -56,21 +71,30 @@ async def main() -> int:
             description = await store._client.describe_collection(
                 settings.milvus_collection
             )
-            vector_field = next(
-                (
-                    field
-                    for field in description.get("fields", [])
-                    if field.get("name") == "vector"
-                ),
-                None,
-            )
-            actual_dim = int((vector_field.get("params") or {}).get("dim"))
-            print(
-                f"[info] 正式集合 {settings.milvus_collection} 存在，"
-                f"向量维度 = {actual_dim}，EMBED_DIM = {settings.embed_dim}"
-            )
-            if actual_dim != settings.embed_dim:
-                print("[warn] 维度不一致：需要确认后运行 scripts.build_knowledge --reset")
+            fields = {
+                field.get("name"): field for field in description.get("fields", [])
+            }
+            missing = {
+                "id", "dense", "text", "category", "content_type", "sparse"
+            } - fields.keys()
+            if missing:
+                print(
+                    f"[warn] 正式集合缺少字段 {sorted(missing)}："
+                    "这是 ch03 旧集合，需要运行 scripts.build_knowledge --reset"
+                )
+            else:
+                actual_dim = int(
+                    (fields["dense"].get("params") or {}).get("dim")
+                )
+                print(
+                    f"[info] 正式集合 {settings.milvus_collection} 存在，"
+                    f"向量维度 = {actual_dim}，EMBED_DIM = {settings.embed_dim}"
+                )
+                if actual_dim != settings.embed_dim:
+                    print(
+                        "[warn] 维度不一致：需要确认后运行 "
+                        "scripts.build_knowledge --reset"
+                    )
 
         ok = True
     except Exception as exc:  # noqa: BLE001 - 冒烟脚本要给出可操作信息

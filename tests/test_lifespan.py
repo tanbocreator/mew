@@ -141,7 +141,49 @@ async def test_warmup_failure_only_warns(monkeypatch, caplog):
 
 
 @pytest.mark.asyncio
-async def test_close_order_is_milvus_then_embedder(monkeypatch):
+async def test_warmup_loads_reranker_when_enabled(monkeypatch):
+    from app.rag import lifecycle
+
+    calls = []
+
+    class FakeEmbedder:
+        async def warmup(self):
+            calls.append("embedder")
+
+    monkeypatch.setattr(lifecycle, "get_embedder", lambda: FakeEmbedder())
+    monkeypatch.setattr(lifecycle.settings, "embed_warmup", True)
+    monkeypatch.setattr(lifecycle, "get_reranker", lambda: calls.append("reranker"))
+    monkeypatch.setattr(lifecycle.settings, "rerank_warmup", True)
+
+    await lifecycle.warmup_rag()
+
+    assert calls == ["embedder", "reranker"]
+
+
+@pytest.mark.asyncio
+async def test_warmup_reranker_failure_only_warns(monkeypatch, caplog):
+    from app.rag import lifecycle
+
+    class FakeEmbedder:
+        async def warmup(self):
+            pass
+
+    def broken_reranker():
+        raise RuntimeError("模型没下载")
+
+    monkeypatch.setattr(lifecycle, "get_embedder", lambda: FakeEmbedder())
+    monkeypatch.setattr(lifecycle.settings, "embed_warmup", True)
+    monkeypatch.setattr(lifecycle, "get_reranker", broken_reranker)
+    monkeypatch.setattr(lifecycle.settings, "rerank_warmup", True)
+
+    with caplog.at_level("WARNING"):
+        await lifecycle.warmup_rag()
+
+    assert "重排预热失败" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_close_order_is_milvus_then_embedder_then_reranker(monkeypatch):
     from app.rag import lifecycle
 
     calls = []
@@ -152,10 +194,14 @@ async def test_close_order_is_milvus_then_embedder(monkeypatch):
     async def close_embedder():
         calls.append("embedder")
 
+    def close_reranker():
+        calls.append("reranker")
+
     monkeypatch.setattr(lifecycle, "close_vector_store", close_store)
     monkeypatch.setattr(lifecycle, "close_embedder", close_embedder)
+    monkeypatch.setattr(lifecycle, "close_reranker", close_reranker)
     await lifecycle.close_rag_clients()
-    assert calls == ["milvus", "embedder"]
+    assert calls == ["milvus", "embedder", "reranker"]
 
 
 @pytest.mark.asyncio
@@ -171,7 +217,11 @@ async def test_close_continues_after_milvus_failure(monkeypatch):
     async def close_embedder():
         calls.append("embedder")
 
+    def close_reranker():
+        calls.append("reranker")
+
     monkeypatch.setattr(lifecycle, "close_vector_store", fail_store)
     monkeypatch.setattr(lifecycle, "close_embedder", close_embedder)
+    monkeypatch.setattr(lifecycle, "close_reranker", close_reranker)
     await lifecycle.close_rag_clients()
-    assert calls == ["milvus", "embedder"]
+    assert calls == ["milvus", "embedder", "reranker"]

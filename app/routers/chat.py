@@ -45,6 +45,7 @@ from app.memory import (
 from app.prompts.customer_service import (
     DEFAULT_BRAND_NAME,
     DEFAULT_BUSINESS_SCOPE,
+    REFUSAL_REPLY,
     render_system_message,
 )
 from app.repositories.conversations import create_conversation
@@ -53,7 +54,9 @@ from app.schemas import ChatRequest
 from app.tools import ALL_TOOLS, TOOLS_BY_NAME
 from app.tools.runner import (
     ToolOutcome,
+    TurnArtifacts,
     current_conversation_id,
+    current_turn_artifacts,
     ensure_tool_call_id,
     run_tool,
     set_current_conversation,
@@ -167,17 +170,23 @@ def _fallback_reply(tool_ok: bool) -> str:
     return "抱歉，这项信息这次没有查到，建议稍后再试或联系人工客服。"
 
 
-async def _execute_tool(tool_call: dict, conversation_id: int) -> ToolOutcome:
+async def _execute_tool(
+    tool_call: dict, conversation_id: int, artifacts: TurnArtifacts
+) -> ToolOutcome:
     """执行一个工具调用，顺手把会话上下文摆好。
 
-    两个例外都收在这里，编排主干不必知道它们存在：
+    三个例外都收在这里，编排主干不必知道它们存在：
 
     - **不存在的工具名。** 绑了工具不代表模型只会从里面挑，真上游偶尔会
       吐出没见过的名字。回灌一句人话，而不是让它变成 500。
-    - **contextvar 的 set / reset。** `create_ticket` 要读当前会话
-      （spec §6.5），而会话 id 不许进工具签名——进了它就会出现在 JSON Schema
-      里，模型会开始给它编值。reset 必须在 `finally` 里：漏了它，同一个 task
-      复用时会话 id 会串到下一轮。
+    - **两个 contextvar 的 set / reset。** `create_ticket` 要读当前会话
+      （spec §6.5），`query_faq` 要把引用快照写进本轮 artifacts；两者都
+      不许进工具签名——进了它们就会出现在 JSON Schema 里，模型会开始给它
+      编值。reset 必须在 `finally` 里：漏了它，同一个 task 复用时会话 id
+      与引用会串到下一轮。
+    - **`query_faq` 的超时与重试。** 它的链路（改写→检索→重排→自评）
+      比普通工具长得多，超时单独给；拒答与没查到都是确定结果，重试只会
+      把拒答拖成超时，所以 `max_retries=0`。
     """
     tool = TOOLS_BY_NAME.get(tool_call["name"])
     if tool is None:
@@ -191,11 +200,20 @@ async def _execute_tool(tool_call: dict, conversation_id: int) -> ToolOutcome:
             ),
             elapsed_ms=0,  # 没跑过工具，耗时就是 0，不编一个数字
         )
-    token = set_current_conversation(conversation_id)
+    conversation_token = set_current_conversation(conversation_id)
+    artifacts_token = current_turn_artifacts.set(artifacts)
     try:
+        if tool_call["name"] == "query_faq":
+            return await run_tool(
+                tool,
+                tool_call,
+                timeout_seconds=settings.rag_tool_timeout_seconds,
+                max_retries=0,
+            )
         return await run_tool(tool, tool_call)
     finally:
-        current_conversation_id.reset(token)
+        current_turn_artifacts.reset(artifacts_token)
+        current_conversation_id.reset(conversation_token)
 
 
 async def _stream_reply(
@@ -276,13 +294,16 @@ async def _stream_reply(
             # 上游偶尔省略 id：缺了它 LangChain 会抛 KeyError 或返回裸 dict，
             # 编排在取 .content 时炸成一个内部错误（见 ensure_tool_call_id）。
             first = ensure_tool_call_id(first)
+            # 本轮工具副产物（目前只有引用快照）。每轮新建一个，不跨轮复用：
+            # 上一轮的引用出现在这一轮的答案里，`[n]` 就会指到别处的证据。
+            artifacts = TurnArtifacts()
 
             yield ServerSentEvent(
                 event="tool_start",
                 data={"name": first["name"], "args": first["args"]},
             )
             if tool_calls:
-                outcome = await _execute_tool(first, conversation_id)
+                outcome = await _execute_tool(first, conversation_id, artifacts)
             else:
                 outcome = ToolOutcome(
                     tool_call_id=first["id"],
@@ -302,6 +323,9 @@ async def _stream_reply(
                     # 页面据此把徽章标成「没查到」而不是「已完成」——
                     # 对用户这两件事的意味不一样，别让 UI 替我们合并。
                     "not_found": outcome.not_found,
+                    # 第三种"不回答"：有候选但证据不足。页面文案要与
+                    # "没查到"区分开，但同样不是故障。
+                    "refused": outcome.refused,
                     "elapsed_ms": outcome.elapsed_ms,
                 },
             )
@@ -312,22 +336,36 @@ async def _stream_reply(
             preamble = "".join(parts)
             parts.clear()
 
+            # `query_faq` 的两种"不回答"都短路成固定话术：没查到（not_found）
+            # 与证据不足（refused）。其他工具的 not_found 保持 ch02 行为——
+            # 回灌给模型组织回答，不走知识库闸门。
+            refuses = outcome.refused or (
+                outcome.not_found and first["name"] == "query_faq"
+            )
+
             # **两条一起投，绝不拆开。** 只写 `assistant(tool_calls)` 不写 `tool`
             # 的话，历史里就留下一个永远等不到结果的 tool_call，下一轮喂回上游
             # 是协议违规（OpenAI 要求每个 tool_call 都有对应的 tool 消息），而
             # 报错要到下一轮才出现、现场早没了。断连时这一整个 enqueue 要么都
             # 没执行、要么都执行了——批量投递天然就是原子的。
             #
-            # **例外：查不到就不落（用户 2026-10-19 的规矩）。** 跳过的是
+            # **例外：没找到/拒答就不落（用户 2026-10-19 的规矩）。** 跳过的是
             # **整对**，不是只跳过 tool 那一条——只跳一半会留下悬空 tool_call，
             # 正好撞上上面说的协议违规。所以"没找到"这一轮的库里只剩
             # user + 最终回答两条，读回来是合法的对话；已经推给用户看过的
             # 前言只存在于页面上，不进历史。
             # **故障照写**（`ok=False`）：故障是有诊断价值的记录，
             # "没找到"只是这一轮没问到。
-            if outcome.not_found:
+            #
+            # **必须在推 citations 之前投队列**：客户端可能在读到引用后立刻
+            # 断开，那时 `finally` 来不及再写，而这一对是真实发生过的查询。
+            if outcome.not_found or outcome.refused:
                 logger.info(
-                    "工具 %s 没有查到结果，这一对轨迹不落库", outcome.name
+                    "工具 %s 没有给出可用结果（not_found=%s, refused=%s），"
+                    "这一对轨迹不落库",
+                    outcome.name,
+                    outcome.not_found,
+                    outcome.refused,
                 )
             else:
                 queue.enqueue(
@@ -345,26 +383,53 @@ async def _stream_reply(
                     ]
                 )
 
-            # 第二轮：**不 bind_tools**（spec §7.3）。摘掉而不是"绑着但忽略"，
-            # 是对"只做单轮"最硬的保证——模型压根无从再调。`first` 已经是
-            # LangChain 的 tool_call 形状，`AIMessage` 直接吃得下。
-            second_round = [
-                *context,
-                AIMessage(preamble, tool_calls=[first]),
-                ToolMessage(outcome.content, tool_call_id=first["id"]),
-            ]
-            async for chunk in model.astream(second_round):
-                if chunk.text:
-                    parts.append(chunk.text)
-                    yield ServerSentEvent(event="token", data={"text": chunk.text})
+            # 引用事件紧跟 tool_end（spec §11.5），前端据此把 `[n]` 变成可点。
+            # 拒答轮没有引用可给；`query_faq` 只在 ok 分支填 artifacts。
+            if not refuses and artifacts.citations:
+                yield ServerSentEvent(
+                    event="citations",
+                    data={
+                        "items": [
+                            {
+                                "n": citation.n,
+                                "chunk_id": citation.chunk_id,
+                                "category": citation.category,
+                                "section_path": citation.section_path,
+                                "question": citation.question,
+                                "answer": citation.answer,
+                            }
+                            for citation in artifacts.citations
+                        ]
+                    },
+                )
 
-            if not parts:
-                # spec §10：摘掉工具之后模型要是没话可说，用一句兜底话术而不是
-                # 推空 token。它会被 append 进 parts，所以也会照常落库——用户
-                # 看见的就是它。
-                fallback = _fallback_reply(outcome.ok)
-                parts.append(fallback)
-                yield ServerSentEvent(event="token", data={"text": fallback})
+            if refuses:
+                # 拒答不交给模型：固定文案每次一模一样，模型自由发挥很容易
+                # 又滑回"我帮您查一下"或拿常识补（spec §11.1）。
+                # 前言已经推给用户看过，跟着一起落库。
+                parts.append(preamble + REFUSAL_REPLY)
+                yield ServerSentEvent(event="token", data={"text": REFUSAL_REPLY})
+            else:
+                # 第二轮：**不 bind_tools**（spec §7.3）。摘掉而不是"绑着但忽略"，
+                # 是对"只做单轮"最硬的保证——模型压根无从再调。`first` 已经是
+                # LangChain 的 tool_call 形状，`AIMessage` 直接吃得下。
+                second_round = [
+                    *context,
+                    AIMessage(preamble, tool_calls=[first]),
+                    ToolMessage(outcome.content, tool_call_id=first["id"]),
+                ]
+                async for chunk in model.astream(second_round):
+                    if chunk.text:
+                        parts.append(chunk.text)
+                        yield ServerSentEvent(event="token", data={"text": chunk.text})
+
+                if not parts:
+                    # spec §10：摘掉工具之后模型要是没话可说，用一句兜底话术而不是
+                    # 推空 token。它会被 append 进 parts，所以也会照常落库——用户
+                    # 看见的就是它。
+                    fallback = _fallback_reply(outcome.ok)
+                    parts.append(fallback)
+                    yield ServerSentEvent(event="token", data={"text": fallback})
 
         finished = True
     except Exception as exc:

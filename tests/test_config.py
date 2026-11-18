@@ -1,4 +1,19 @@
+import pytest
+
 from app.config import Settings
+
+
+@pytest.fixture(autouse=True)
+def _isolate_dotenv(monkeypatch):
+    """配置默认值测试不能受本机 `.env` 影响。
+
+    `_env_file=None` 只关掉 dotenv 文件源，**关不掉环境变量**；而
+    `langsmith` 的 pytest 插件会在启动时把 `.env` 灌进 `os.environ`。
+    本机一旦在 `.env` 里配了 `RERANK_MODEL_PATH`，默认值断言就会红。
+    这里把所有配置字段对应的环境变量清掉，再让 `_env_file=None` 生效。
+    """
+    for name in Settings.model_fields:
+        monkeypatch.delenv(name.upper(), raising=False)
 
 
 def test_settings_reads_from_env(monkeypatch):
@@ -46,9 +61,22 @@ def test_rag_settings_defaults():
         "milvus_consistency_level": "Strong",
         "rag_top_k": 3,
         "rag_score_threshold": 0.4,
-        "rag_judge_accept_score": 0.8,
-        "rag_judge_reject_score": 0.5,
-        "rag_judge_timeout_seconds": 3,
+        "rag_dense_top_k": 50,
+        "rag_sparse_top_k": 50,
+        "rag_fusion_top_k": 50,
+        "rag_rerank_top_n": 10,
+        "rag_rrf_k": 60,
+        "rag_rerank_min_score": 0.0,
+        "rag_rewrite_timeout_seconds": 3,
+        "rag_self_check_timeout_seconds": 3,
+        "rag_pool_timeout_seconds": 2,
+        "rag_tool_timeout_seconds": 15,
+        "rerank_model_path": "",
+        "rerank_device": "cuda",
+        "rerank_max_length": 512,
+        "rerank_batch_size": 16,
+        "rerank_warmup": True,
+        "rerank_warmup_timeout_seconds": 60,
         "knowledge_dir": "knowledge",
         "chunk_max_chars": 500,
         "chunk_overlap_chars": 80,
@@ -59,3 +87,14 @@ def test_rag_settings_defaults():
     }
     for name, value in expected.items():
         assert getattr(s, name) == value, name
+
+
+def test_judge_settings_are_gone():
+    """灰色区间判定已退役，配置项必须一起消失，不能留半截。"""
+    s = Settings(_env_file=None, llm_base_url="x", llm_api_key="y", llm_model="z")
+    for name in (
+        "rag_judge_accept_score",
+        "rag_judge_reject_score",
+        "rag_judge_timeout_seconds",
+    ):
+        assert not hasattr(s, name)

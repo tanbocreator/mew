@@ -10,7 +10,7 @@ import json
 import time
 import uuid
 from contextvars import ContextVar, Token
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from langchain_core.tools import BaseTool
@@ -36,6 +36,22 @@ def set_current_conversation(conversation_id: int) -> Token:
     return current_conversation_id.set(conversation_id)
 
 
+@dataclass
+class TurnArtifacts:
+    """一轮对话里工具留下的、不属于文本结果的副产物。
+
+    引用快照必须在工具返回前就抓稳：回答开始后再去查库，断连或写队列
+    丢弃时就会丢引用。ContextVar 让它不进工具签名，也不污染 `rag/`。
+    """
+
+    citations: list = field(default_factory=list)
+
+
+current_turn_artifacts: ContextVar[TurnArtifacts | None] = ContextVar(
+    "current_turn_artifacts", default=None
+)
+
+
 class ToolNotFound(Exception):
     """工具**查了、但没有结果**（比如 `query_faq` 一条都没命中）。
 
@@ -52,6 +68,16 @@ class ToolNotFound(Exception):
     """
 
 
+class ToolRefusal(Exception):
+    """工具查到了候选，但证据不足，明确拒答（spec §11.1）。
+
+    与 `ToolNotFound` 的区别：不是「没有」，而是「有但不够可靠」。
+    与普通故障的区别：这是**确定的结果**，不重试、不渲染成故障，
+    `run_tool` 把它翻成 `ok=True, refused=True`，编排层据此短路成
+    固定拒答话术，不再给模型第二轮胡说八道的机会。
+    """
+
+
 @dataclass(frozen=True)
 class ToolOutcome:
     """一次工具执行的结果，成功失败都长这样（失败也是要回灌的内容）。"""
@@ -64,6 +90,8 @@ class ToolOutcome:
     # 「查了但没有结果」，区别于 `ok=False` 的「没跑成」。编排层据此决定
     # 这一对工具轨迹落不落库：没找到不落，故障照写（用户 2026-10-19 的规矩）。
     not_found: bool = False
+    # 「有候选但证据不足」：ok=True 且 refused=True，编排层短路成固定拒答。
+    refused: bool = False
 
 
 def ensure_tool_call_id(tool_call: dict) -> dict:
@@ -107,7 +135,13 @@ def _render_validation_error(exc: ValidationError) -> str:
     return "参数不合法：" + "、".join(problems)
 
 
-async def run_tool(tool: BaseTool, tool_call: dict) -> ToolOutcome:
+async def run_tool(
+    tool: BaseTool,
+    tool_call: dict,
+    *,
+    timeout_seconds: float | None = None,
+    max_retries: int | None = None,
+) -> ToolOutcome:
     """执行一次工具调用，失败也返回 `ToolOutcome`（`ok=False`）。
 
     **不抛异常的例外只有一个：`asyncio.CancelledError`。** 它继承自
@@ -116,9 +150,13 @@ async def run_tool(tool: BaseTool, tool_call: dict) -> ToolOutcome:
     `wait_for` 会把取消传播进来，必须继续往上抛：把它吞成一条"工具失败"
     回灌给模型，用户重连后就会看到一句从没发生过的"查询失败"。
 
-    另有一类**不是失败**的结果：工具抛 `ToolNotFound`（查了但没有）。
-    它既不重试、也不渲染成故障，只把 `not_found` 标出来——编排层拿它决定
-    这对轨迹落不落库（见 `ToolNotFound` 的 docstring）。
+    另有两类**不是失败**的结果：工具抛 `ToolNotFound`（查了但没有）与
+    `ToolRefusal`（有候选但证据不足）。它们既不重试、也不渲染成故障，
+    只把 `not_found` / `refused` 标出来——编排层据此决定轨迹落不落库、
+    要不要短路成固定拒答（见两个异常的 docstring）。
+
+    `timeout_seconds` / `max_retries` 默认读 settings；`query_faq` 用它们
+    覆盖成更长的 RAG 超时与零重试（改写+嵌入+检索+重排+自评，重试没有意义）。
 
     两类失败的处理刻意不同（spec §6.2 / §6.3）：
     - **参数校验失败不重试**：同样的参数重试一百次还是同样的结果，
@@ -138,13 +176,19 @@ async def run_tool(tool: BaseTool, tool_call: dict) -> ToolOutcome:
     tool_call = ensure_tool_call_id(tool_call)
     tool_call_id = tool_call["id"]
     started = time.perf_counter()
-    attempts = 1 + max(0, settings.tool_max_retries)
+    timeout = (
+        settings.tool_timeout_seconds
+        if timeout_seconds is None
+        else timeout_seconds
+    )
+    retries = settings.tool_max_retries if max_retries is None else max_retries
+    attempts = 1 + max(0, retries)
     last_exc: Exception | None = None
 
     for _ in range(attempts):
         try:
             message = await asyncio.wait_for(
-                tool.ainvoke(tool_call), timeout=settings.tool_timeout_seconds
+                tool.ainvoke(tool_call), timeout=timeout
             )
         except ToolNotFound as exc:
             # 必须在 `except Exception` 之前。查不到是**确定的结果**，不是
@@ -156,6 +200,17 @@ async def run_tool(tool: BaseTool, tool_call: dict) -> ToolOutcome:
                 content=str(exc),
                 elapsed_ms=_elapsed_ms(started),
                 not_found=True,
+            )
+        except ToolRefusal as exc:
+            # 同样必须在 `except Exception` 之前：证据不足是确定结果，
+            # 重试不会让证据变多，只会把拒答拖成超时。
+            return ToolOutcome(
+                tool_call_id=tool_call_id,
+                name=tool.name,
+                ok=True,
+                content=str(exc),
+                elapsed_ms=_elapsed_ms(started),
+                refused=True,
             )
         except ValidationError as exc:
             return ToolOutcome(
@@ -183,7 +238,7 @@ async def run_tool(tool: BaseTool, tool_call: dict) -> ToolOutcome:
         tool_call_id=tool_call_id,
         name=tool.name,
         ok=False,
-        content=_render_failure(tool.name, last_exc, attempts),
+        content=_render_failure(tool.name, last_exc, attempts, timeout),
         elapsed_ms=_elapsed_ms(started),
     )
 
@@ -197,7 +252,9 @@ def _elapsed_ms(started: float) -> int:
     return int((time.perf_counter() - started) * 1000)
 
 
-def _render_failure(tool_name: str, exc: Exception, attempts: int) -> str:
+def _render_failure(
+    tool_name: str, exc: Exception, attempts: int, timeout: float
+) -> str:
     """失败文案也是给模型读的（spec §6.4）。
 
     三类信息缺一不可：**哪个工具**失败了、**为什么**（超时还是报错）、
@@ -205,7 +262,7 @@ def _render_failure(tool_name: str, exc: Exception, attempts: int) -> str:
     然后用自己的常识把订单状态补上——那是 ch01 花了整章按住的幻觉。
     """
     if isinstance(exc, TimeoutError):
-        reason = f"查询超时（超过 {settings.tool_timeout_seconds} 秒）"
+        reason = f"查询超时（超过 {timeout:g} 秒）"
     else:
         reason = f"执行出错（{type(exc).__name__}）"
     retried = f"，已重试 {attempts - 1} 次" if attempts > 1 else ""

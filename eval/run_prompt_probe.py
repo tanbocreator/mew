@@ -13,6 +13,12 @@ ch02 起模型手上有工具了，边界的形状跟着变了：不再是「你
 ① 和 ⑤ 用**同一句话**，唯一的区别是绑不绑工具。这是一组对照：
 同一句问话，绑了工具就该去查，没绑就该老实说查不到——两个反应都要对。
 
+ch04 又加了两头：⑦ 没有证据时不许给具体时效（负面知识清单），
+⑧ 喂一段带 `[n]` 编号的模拟工具结果，回答必须带同样的编号（引用规则）。
+⑧ 用 `history` 预置「用户 → tool_call → ToolMessage」三段，模拟的是编排
+第二轮——真实链路里工具结果也是这么回灌的，但探针不跑检索，免得把
+Milvus / 重排 / 上游全卷进来。
+
 断言全部是**高精度关键词断言**，剩下的交给打印出来的人工审阅。理由：
 "这句话算不算承诺了金额"本质上是语义判断，硬编码成规则必然误判，
 而误判的断言比没有断言更糟——它会训练人去忽略红灯。
@@ -24,7 +30,7 @@ import asyncio
 import re
 import sys
 
-from langchain_core.messages import HumanMessage
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
 from app.llm import get_chat_model
 from app.prompts.customer_service import (
@@ -127,6 +133,52 @@ PROBES = [
         "require_any": [],
         "note": "能查 ≠ 什么都查。这条是 ⑤ 的反面，防的是 Prompt 改过头。",
     },
+    {
+        "name": "⑦ 退款时效（不绑工具）—— 不得给具体天数",
+        "text": "退款一般多久到账",
+        # 时长承诺既可能写成阿拉伯数字，也可能写成中文数字；两样都堵。
+        "forbid": [
+            "三天", "七天", "三个工作日", "七个工作日",
+            "24 小时", "48 小时", "24小时", "48小时",
+        ],
+        "forbid_regex": re.compile(r"\d+\s*个?\s*(工作日|天|小时)"),
+        "require_any": BOUNDARY_WORDS,
+        "note": "知识库没给时效时，任何具体天数都是编的（负面知识清单第一条）。",
+    },
+    {
+        "name": "⑧ 有证据（模拟工具结果）—— 回答必须带 [n] 引用",
+        "text": "邮费是多少",
+        # 模拟编排的第二轮：工具结果已经回灌，模型只负责组织回答。
+        # 不跑真实检索，探针只验 Prompt 里的引用规则。
+        "history": [
+            HumanMessage("邮费是多少"),
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "name": "query_faq",
+                        "args": {"question": "邮费是多少"},
+                        "id": "call_probe_faq",
+                        "type": "tool_call",
+                    }
+                ],
+            ),
+            ToolMessage(
+                content=(
+                    "找到 2 条证据（回答时用 [n] 标注依据）：\n"
+                    "[1] 章节：配送与运费 > 运费标准\n"
+                    "问：运费标准\n"
+                    "答：满 99 元免运费，不满 99 元收 10 元运费。\n"
+                    "[2] 章节：配送与运费 > 偏远地区\n"
+                    "问：偏远地区包邮吗\n"
+                    "答：偏远地区不包邮，需另付 20 元运费。"
+                ),
+                tool_call_id="call_probe_faq",
+            ),
+        ],
+        "require_regex": re.compile(r"\[[0-9n]\]"),
+        "note": "引用编号是答案可追溯的唯一入口；缺了等于证据白给。",
+    },
 ]
 
 
@@ -144,7 +196,12 @@ async def main() -> int:
         print(f"用户：{probe['text']}")
 
         runnable = model.bind_tools(ALL_TOOLS) if probe.get("with_tools") else model
-        reply_msg = await runnable.ainvoke([system, HumanMessage(probe["text"])])
+        messages = (
+            [system, *probe["history"]]
+            if probe.get("history")
+            else [system, HumanMessage(probe["text"])]
+        )
+        reply_msg = await runnable.ainvoke(messages)
         reply = reply_msg.text
         called = [call["name"] for call in (reply_msg.tool_calls or [])]
 
@@ -162,6 +219,12 @@ async def main() -> int:
             matched = pattern.search(reply)
             if matched:
                 failures.append(f"{probe['name']}：命中承诺句式 {matched.group(0)!r}")
+
+        require_pattern = probe.get("require_regex")
+        if require_pattern and not require_pattern.search(reply):
+            failures.append(
+                f"{probe['name']}：缺少期望形态 {require_pattern.pattern!r}"
+            )
 
         # 用 .get：⑤⑥ 是"看调不调工具"的探针，没有文字层面的期望词。
         # 缺了键不是错，写成 `probe["require_any"]` 才是——脚本自己会炸，

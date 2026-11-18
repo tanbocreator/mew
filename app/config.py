@@ -60,21 +60,42 @@ class Settings(BaseSettings):
     # Strong：写完立刻可搜。验收流程是「构建完马上检索」，最终一致会读出空结果。
     milvus_consistency_level: str = "Strong"
 
-    # ── 在线检索 ──
-    # Top-K 与相似度下限（COSINE，越大越像）。阈值是标定出来的，不是拍的：
-    # 改动必须重跑 eval.run_rag_eval --case calibrate。
+    # ── 在线检索（ch04 混合检索）──
+    # dense / BM25 各召回 50 条，RRF 融合后再重排到 10 条。四个数字一起
+    # 决定证据池的宽度：只收窄 `rag_rerank_top_n` 不会让检索更准，只会让
+    # 重排模型少看几条。
+    rag_dense_top_k: int = 50
+    rag_sparse_top_k: int = 50
+    rag_fusion_top_k: int = 50
+    rag_rerank_top_n: int = 10
+    rag_rrf_k: int = 60
+    # top-1 重排分下限；低于它按「证据不足」拒答。分数是 sigmoid 后的
+    # 0–1。2026-11-18 最终标定（`eval.run_rag_bench --case calibrate-rerank`）：
+    # 正例最低 0.0378 < 负例最高 0.1385，分布不可分，阈值设 0 关闭短路，
+    # 全部交给 LLM 自评判定。
+    rag_rerank_min_score: float = 0.0
+    # 查询改写、证据自评、低置信度入池各自的 deadline。工具整体另有
+    # `rag_tool_timeout_seconds`，这三个必须显著更小，否则慢上游会把
+    # 「检索成功 + 增强步骤慢」拖成工具超时。
+    rag_rewrite_timeout_seconds: float = 3
+    rag_self_check_timeout_seconds: float = 3
+    rag_pool_timeout_seconds: float = 2
+    # query_faq 一次包含改写 + 嵌入 + 混合检索 + 重排 + 自评，
+    # 15s 覆盖 Ollama 冷启动；仍超时就按故障回灌，不重试。
+    rag_tool_timeout_seconds: float = 15
+
+    # legacy：只给 `search_faq` 兼容包装用，不再是 `query_faq` 的门槛。
     rag_top_k: int = 3
     rag_score_threshold: float = 0.4
 
-    # 灰色区间相关性判定（spec §9.4）。dense-only 对「库里没有的主题」
-    # 没有缺席概念，总会返回最近的段落；top-1 高到 0.8 直接采信、低于
-    # 0.5 直接判无，中间才花一次 LLM 调用批量判定。判定失败 fail-open。
-    rag_judge_accept_score: float = 0.8
-    rag_judge_reject_score: float = 0.5
-    # 判定必须有自己的 deadline：工具整体只有 TOOL_TIMEOUT_SECONDS（5s），
-    # 一次慢上游会把「检索成功 + 判定慢」拖成工具超时，fail-open 就失效了。
-    # 超时按判定失败处理，退回 dense 命中。
-    rag_judge_timeout_seconds: float = 3
+    # ── 重排（本地 CrossEncoder，bge-reranker-v2-m3）──
+    # 路径为空表示没装模型；调用重排时抛 RagConfigError，不静默退化。
+    rerank_model_path: str = ""
+    rerank_device: str = "cuda"
+    rerank_max_length: int = 512
+    rerank_batch_size: int = 16
+    rerank_warmup: bool = True
+    rerank_warmup_timeout_seconds: float = 60
 
     # ── 知识库构建 ──
     knowledge_dir: str = "knowledge"

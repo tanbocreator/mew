@@ -12,12 +12,25 @@ dependencies = [
     "openai>=3.28.0",
     "pydantic-settings>=2.15.0",
     "pymilvus>=3.0.2",
+    "sentence-transformers>=6.2.0",
     "sqlalchemy[asyncio]>=2.1.4",
+    "torch>=2.14.1",
     "uvicorn[standard]>=0.54.0",
 ]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+# torch 只从 PyTorch 官方 CUDA 索引取（PyPI 的 Windows 轮子不带 cu126）；
+# explicit = true 让这个索引只服务下面 sources 里点名的包，避免它里面
+# 过期的 certifi 之类把正常依赖解析带偏。
+[[tool.uv.index]]
+name = "pytorch-cu126"
+url = "https://download.pytorch.org/whl/cu126"
+explicit = true
+
+[tool.uv.sources]
+torch = { index = "pytorch-cu126" }
 
 [dependency-groups]
 dev = [

@@ -2,10 +2,11 @@
 
 按章推进的智能客服系统。每一章是一个能独立验收的闭环。
 
-**当前：ch03 RAG 知识库** —— ch01 的纯对话链路、ch02 的四张表 / 五个工具 /
-单轮工具链编排已完成；ch03 把 `query_faq` 的 SQL 关键词检索换成了
-**BGE-M3 + Milvus 的稠密语义检索**，并补上文档切块、对话挖掘与双写。
-还没有 Agent 循环。
+**当前：ch04 混合检索与重排** —— ch01 的纯对话链路、ch02 的四张表 / 五个工具 /
+单轮工具链编排、ch03 的 RAG 知识库都已完成。ch04 把 `query_faq` 的稠密单路
+检索升级成 **BM25 + dense 双路召回 + RRF 融合 + bge-reranker-v2-m3 精排**，
+回答带可点击的引用编号，证据不足时明确拒答并进低置信度池；同时补上
+40 题带标注的评估集与四策略对比报告。还没有 Agent 循环。
 
 ## 快速开始
 
@@ -16,12 +17,19 @@ cp .env.example .env                       # 填 LLM_API_KEY 与数据库口令
 mysql -h <host> -u root -p --default-character-set=utf8mb4 < sql/01_schema.sql
 mysql -h <host> -u root -p --default-character-set=utf8mb4 < sql/02_seed.sql  # 7 条 FAQ
 mysql -h <host> -u root -p --default-character-set=utf8mb4 < sql/03_schema.sql # ch03 两张表
+mysql -h <host> -u root -p --default-character-set=utf8mb4 < sql/04_schema.sql # ch04 两张表
 
-# ch03 前置：本地 Ollama 有 bge-m3（1024 维），Milvus 可达
+# ch03/ch04 前置：本地 Ollama 有 bge-m3（1024 维），Milvus 可达
 ollama pull bge-m3
 uv run python -m scripts.smoke_embedding   # 嵌入连通性
 uv run python -m scripts.smoke_milvus      # Milvus 连通性
+uv run python -m scripts.smoke_hybrid      # 原生 BM25 + 中文 analyzer + hybrid_search
+uv run python -m scripts.setup_reranker    # 下载 bge-reranker-v2-m3（装到 RERANK_MODEL_PATH）
+uv run python -m scripts.smoke_reranker    # 重排加载、打分、CUDA 延迟
 uv run python -m scripts.build_knowledge   # 文档 + FAQ + 挖掘保留项 → 知识库
+
+# ⚠️ 从 ch03 升级到 ch04 必须重建集合（Milvus schema v2：新增 text 字段与 BM25 Function）
+# uv run python -m scripts.build_knowledge --reset
 
 uv run uvicorn app.main:app --reload
 ```
@@ -147,7 +155,8 @@ MySQL 是正文与元数据的权威，Milvus 只存 `id + vector`。中断只�
 （`QA_DEDUP_THRESHOLD`）→ `kept` 项由下一次 `build_knowledge` 带进知识库，
 `category` 固定为 `历史对话`。挖掘**不会**自动触发构建——人看过暂存表再决定。
 
-**在线检索**：
+**在线检索**（ch03 的旧实现，**已被 ch04 取代**，`search.py` / `relevance.py`
+已删除，这里只留作历史对照）：
 
 ```
 用户问题 → BGE-M3 嵌入 → Milvus top-3（COSINE，低于 RAG_SCORE_THRESHOLD 丢弃）
@@ -159,10 +168,10 @@ MySQL 是正文与元数据的权威，Milvus 只存 `id + vector`。中断只�
 
 ### ch03 的三个刻意的选择
 
-- **只做 dense 单路，不做关键词/混合/rerank。** 选型定死；灰色区间判定是
-  dense 召回后的精确率补丁，不是第二条召回路径。实测正例最低 0.6646、
-  负例最高 0.6798，**单一绝对阈值根本分不开**，所以只对中间区间花一次
-  LLM 调用，两头都不调。
+- **只做 dense 单路，不做关键词/混合/rerank。** 这是 ch03 的选型；ch04 已改成
+  BM25 + dense 双路。灰色区间判定是 dense 召回后的精确率补丁，不是第二条
+  召回路径。实测正例最低 0.6646、负例最高 0.6798，**单一绝对阈值根本分不开**，
+  所以只对中间区间花一次 LLM 调用，两头都不调。
 - **判定失败一律 fail-open。** 上游抖动、输出无法解析、条数对不上，全部退回
   dense 命中 + warning。判定是增强，不是检索可用性的前提。
 - **切块文本 = `category + questions + answer`。** 这三段是嵌入输入；其余
@@ -170,20 +179,65 @@ MySQL 是正文与元数据的权威，Milvus 只存 `id + vector`。中断只�
   只入库不向量化。政策文档的 `questions` 用章节标题，商品 FAQ / 挖掘 QA
   用真实用户问法。
 
+## ch04 干了什么
+
+`query_faq` 的**入参契约仍然一行没改**，内部从 dense 单路升级成
+「双路召回 → RRF 融合 → 精排 → 证据闸门」：
+
+| # | 功能 | 实现 | 验收 |
+|---|---|---|---|
+| 1 | Milvus 原生 BM25 + 中文 analyzer | `app/rag/vector_store.py`、`scripts/smoke_hybrid.py` | 型号问题 BM25 能命中 |
+| 2 | 四策略可切换检索 | `app/rag/retrieval.py` | dense / bm25 / hybrid / hybrid_rerank |
+| 3 | bge-reranker-v2-m3 本地精排 | `app/rag/reranker.py`、`scripts/setup_reranker.py` | CUDA 打分，精排到 Top-10 |
+| 4 | 引用编号 + 证据不足拒答 | `app/rag/evidence.py`、`app/rag/gate.py` | 引用回原文；负例 6/6 拒答并入池 |
+| 5 | 40 题评估集与四策略报告 | `eval/run_rag_bench.py`、`eval/rag_bench.jsonl` | Recall/MRR/忠实度/分桶 |
+
+**检索链路**：
+
+```
+用户问题
+  → 查询理解（canonical + keywords，只用于检索侧，失败退回原话）
+  → dense Top-50  ┐
+  → BM25  Top-50  ┴→ RRF 融合 Top-50 → bge-reranker 精排 Top-10
+  → 证据闸门：not_found / refused / ok
+      ├ not_found → ToolNotFound → 「没查到」
+      ├ refused   → ToolRefusal  → 「证据不足」+ 低置信度池
+      └ ok        → 编号证据 [n] → 生成 → 引用映射回 chunk
+```
+
+**引用与反馈**：回答里的 `[n]` 在聊天页是可点按钮，点开显示来源 chunk 的
+章节 / 问 / 答；每条回答下 👍/👎，点击即锁定并显示「已反馈」。反馈只写
+浏览器 `localStorage`，本章明确不做后端采集。
+
+### ch04 的三个刻意的选择
+
+- **索引只做一份，改写只作用于检索侧。** 同义词扩展与口语改写都进
+  `QueryPlan`，不改 `knowledge_chunks` 的正文或向量；否则一次词表变更就要
+  重建全库，而且四种策略不再可比。
+- **重排阈值 0，不拿分数当拒答闸门。** 2026-11-18 最终标定：正例 top-1
+  最低 0.0378、负例最高 0.1385，分布不可分。任何正阈值都会误杀正例
+  （0.3 时 hybrid_rerank 误拒率 20.6%），所以分数只用于排序，够不够交给
+  一次 LLM 自评；自评失败 fail-open。
+- **「没查到」和「证据不足」是两件事。** `ToolNotFound` 与 `ToolRefusal`
+  都不重试、不落工具轨迹，但前者是库里没有，后者是有候选不敢答；两者都会
+  进低置信度池，供后续补知识库。
+
 ## 实测结果
 
 单测不打真实上游，评估打真实上游，两者分开。
 
 | 验证 | 命令 | 结果 |
 |---|---|---|
-| 单测 | `uv run pytest -q` | **257 passed**（不打上游、不打真库） |
+| 单测 | `uv run pytest -q` | **347 passed**（不打上游、不打真库） |
 | 提取准确率 | `uv run python -m eval.run_extraction_eval` | `order_id` 10/10、`issue_type` 10/10（通过线 90%） |
 | System Prompt 硬边界 | `uv run python -m eval.run_prompt_probe` | 6 条探针；关键词断言要人复核，模型偶尔会在「不绑工具」那条编造物流 |
 | 验收 1 + 2 | `uv run python -m eval.run_chat_eval` | 20 chunk 流式到达（首 token 0.84s）；第二轮承接第一轮话题 |
 | ch02 工具链验收 | `uv run python -m eval.run_tool_eval` | 三条用例全过：命中落 4 条、没找到落 2 条 |
-| ch03 标定 | `uv run python -m eval.run_rag_eval --case calibrate` | 4 正例全保留、3 负例全拒（含灰色区间判定） |
 | ch03 端到端 | `uv run python -m eval.run_rag_eval --case e2e` | 真 HTTP：`query_faq` → 回答含 99/10 |
 | ch03 中断续做 | `uv run python -m eval.run_rag_eval --case resume` | 1 done + 2 pending → 重跑 3 done |
+| ch04 四策略检索 | `uv run python -m eval.run_rag_bench --case retrieval` | MRR@10：dense 0.805 / bm25 0.757 / **hybrid 0.822** / hybrid_rerank 0.786；hybrid 综合最优 |
+| ch04 生成与拒答 | `uv run python -m eval.run_rag_bench --case full` | hybrid_rerank 误拒率 5.9%、Faithfulness 0.990、引用有效率 100%；负例 6/6 拒答、低置信度池 +6 |
+| ch04 完整报告 | `eval/reports/2026-11-18-ch04-rag.md` | 四策略 × 五桶、生成表、裁判 8 条抽查、四条验收全过 |
 
 > ⚠️ 评估脚本必须用 `-m` 形式，且必须在仓库根目录跑。非打包布局下按路径运行
 > 会把 `sys.path[0]` 设成脚本目录，`import app` 直接失败。
@@ -198,11 +252,11 @@ curl -N -X POST localhost:8000/api/chat -H 'Content-Type: application/json' \
 curl -N -X POST localhost:8000/api/chat -H 'Content-Type: application/json' \
   -d '{"session_id":"demo2","user_id":"visitor-1","message":"订单 1001 的物流到哪了"}'
 
-# ch03：query_faq 走向量检索；这条应回答「满 99 免运费、不满收 10 元」
+# ch04：query_faq 走「双路召回 → 重排 → 自评」，回答带 [n] 引用
 curl -N -X POST localhost:8000/api/chat -H 'Content-Type: application/json' \
   -d '{"session_id":"demo3","user_id":"visitor-1","message":"邮费是多少"}'
 
-# 知识库里没有的主题：not_found=true，回答应明说查不到，而不是拿配送范围凑
+# 知识库里没有的主题：拒答（refused 或 not_found），并进低置信度池
 curl -N -X POST localhost:8000/api/chat -H 'Content-Type: application/json' \
   -d '{"session_id":"demo4","user_id":"visitor-1","message":"支持货到付款吗"}'
 
@@ -217,11 +271,14 @@ curl -X POST localhost:8000/api/extract -H 'Content-Type: application/json' \
 app/
   config.py        配置唯一来源（pydantic-settings）
   db.py            全仓库唯一的建引擎处 + Base + get_session
-  models.py        六张表的 ORM 映射（含 knowledge_chunks / qa_extraction_staging）
-  repositories/    conversations / messages / faq / tickets / knowledge
-  tools/           五个工具 + 执行器（重试、超时、not_found）
-  rag/             chunker / embedding / vector_store / build / search / mining /
-                   relevance / lifecycle
+  models.py        八张表的 ORM 映射（含 knowledge_chunks / qa_extraction_staging /
+                   low_confidence_questions / faith_cases）
+  repositories/    conversations / messages / faq / tickets / knowledge /
+                   low_confidence / faith_cases
+  tools/           五个工具 + 执行器（重试、超时、not_found、refused）
+  rag/             chunker / embedding / vector_store / build / mining /
+                   query_understanding / retrieval / reranker / evidence / gate /
+                   low_confidence / lifecycle
   write_queue.py   响应开始后的写入队列
   llm.py           模型工厂：配置 → 一个 OpenAI 协议客户端
   memory.py        会话存储 + token 预算裁剪
@@ -229,13 +286,13 @@ app/
   prompts/         客服 System Prompt / 提取 Prompt / 挖掘 Prompt
   routers/         chat.py（SSE + 单轮工具链）、extract.py
   main.py          只做装配
-knowledge/          4 篇 Markdown 知识文档（切块前原文）
-scripts/            build_knowledge / mine_qa / 连通性 smoke
+knowledge/          9 篇 Markdown 知识文档（切块前原文，73 个 chunk）
+scripts/            build_knowledge / mine_qa / setup_reranker / 连通性 smoke
 sql/                建表与种子数据（教程版本 DDL）
-eval/               评估集与五个真实服务验收脚本
-tests/              257 个单测，不打上游、不打真库
-static/index.html   单文件聊天页
-dev-notes/          ch01.md · ch02.md · ch03.md，逐阶段开发留痕（含翻车与返工）
+eval/               40 题评估集与六个真实服务验收脚本（含四策略 bench）
+tests/              347 个单测，不打上游、不打真库
+static/index.html   单文件聊天页（引用来源面板 + 本地反馈）
+dev-notes/          ch01.md · ch02.md · ch03.md · ch04.md，逐阶段开发留痕（含翻车与返工）
 docs/superpowers/   各章的 spec 与实施计划
 ```
 
@@ -256,12 +313,21 @@ docs/superpowers/   各章的 spec 与实施计划
 - **MySQL 是知识库的唯一权威，Milvus 只存 id + vector**：正文、元数据、状态都在
   `knowledge_chunks`；删库重建向量不影响正文。写入按 `pending → Milvus → done`
   推进，中断后重跑即可补齐。
-- **dense 检索 + 灰色区间判定，不做关键词/混合/rerank**：选型定死。判定只在
-  top-1 落在 `[0.5, 0.8)` 时触发一次，失败 fail-open。
+- **ch04 用 dense + BM25 双路 RRF，不押单路**：型号/参数靠 BM25 词面命中，
+  口语问题靠 dense 语义；RRF 不需要给两路分数做归一化。查询改写与同义词
+  扩展只作用于检索侧，索引文本一份不动。
+- **重排分数只排序，不当拒答闸门**：2026-11-18 标定正例最低 0.0378、
+  负例最高 0.1385，分布不可分；`RAG_RERANK_MIN_SCORE=0`，证据够不够交给
+  一次 LLM 自评，失败 fail-open。
+- **「没查到」与「证据不足」分开**：`ToolNotFound` 是库里没有，
+  `ToolRefusal` 是有候选但不敢答；两者都不重试、不落工具轨迹，都会进
+  低置信度池。
+- **反馈只存浏览器 localStorage**：本章明确不做后端采集，`mew.feedback.v1`
+  最多 200 条，不上传。
 - **挖掘不自动入库**：`mine_qa` 只写暂存表，`kept` 项要人看过、再跑
   `build_knowledge` 才进知识库。
 
-## 后续章节明确不做（ch04+）
+## 后续章节明确不做（ch05+）
 
 Agent 循环、Langfuse 观测、鉴权与限流。
 
@@ -274,8 +340,11 @@ Agent 循环、Langfuse 观测、鉴权与限流。
 | `docs/superpowers/specs/2026-10-10-…-design.md` | ch01 的 spec，**冲突时以它为准** |
 | `docs/superpowers/specs/2026-10-13-…-function-calling-design.md` | ch02 的 spec，**ch02 冲突时以它为准** |
 | `docs/superpowers/specs/2026-10-22-…-rag-design.md` | ch03 的 spec，**ch03 冲突时以它为准** |
+| `docs/superpowers/specs/2026-10-29-…-hybrid-rerank-design.md` | ch04 的 spec，**ch04 冲突时以它为准** |
 | `docs/superpowers/plans/2026-10-10-…-pure-conversation.md` | ch01：9 个任务的实施计划 |
 | `docs/superpowers/plans/2026-10-14-…-function-calling.md` | ch02：12 个任务的实施计划 |
 | `docs/superpowers/plans/2026-10-23-…-rag.md` | ch03：15 个任务的实施计划 |
-| `dev-notes/ch01.md` · `ch02.md` · `ch03.md` | 开发过程留痕：关键原话、裁定、翻车与返工 |
+| `docs/superpowers/plans/2026-10-29-…-hybrid-rerank.md` | ch04：20 个任务的实施计划 |
+| `dev-notes/ch01.md` · `ch02.md` · `ch03.md` · `ch04.md` | 开发过程留痕：关键原话、裁定、翻车与返工 |
+| `eval/reports/2026-11-18-ch04-rag.md` | 四策略检索、生成质量与负例拒答的验收报告（11-11 / 11-17 为历史中间报告） |
 | `CLAUDE.md` | 给 Claude Code 的工作约定 |

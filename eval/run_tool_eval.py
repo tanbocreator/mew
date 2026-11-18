@@ -16,7 +16,7 @@
 |---|---|---|
 | ① | 订单 1001 的物流到哪了 | 调用订单/物流工具，回答基于工具数据 |
 | ② | 退货政策是什么 | `query_faq` 命中种子数据并作答 |
-| ③ | 支持货到付款吗 | **查不到**（种子库刻意没有这一条，留给 ch03 向量检索） |
+| ③ | 支持货到付款吗 | **明确拒答**（`refused` 或 `not_found`；种子库刻意没有这一条） |
 
 ⚠️ **别假设 `tool_start` 之前必有 `token`**：2026-10-15 真机 4 次采样，3 次模型
 先说了半句前言、1 次一个 token 都不吐。前言是非确定的，脚本不能依赖它。
@@ -28,7 +28,8 @@
 
 ⚠️ **落库的条数按"没找到不落库"分两种**（用户 2026-10-19 的规矩）：
 ①② 是四条（user / assistant(tool_calls) / tool / assistant），
-③ 是两条（user / assistant）——那一对工具轨迹不写进库。
+③ 是两条（user / assistant）——ch04 起 `refused` 与 `not_found` 同样不写
+那一对工具轨迹。
 
 运行方式：`uv run python -m eval.run_tool_eval`（**打真上游 + 真库，会花钱**）
 """
@@ -178,10 +179,19 @@ async def main() -> int:
                         f"调用的工具在预期集合内（实际 {[s['name'] for s in starts]}）",
                         {s["name"] for s in starts} <= case["expect_tools"],
                     )
-                    check(
-                        f"tool_end 的 not_found == {case['expect_not_found']}",
-                        ends[0]["not_found"] is case["expect_not_found"],
-                    )
+                    if case["expect_not_found"]:
+                        # ch04 起「有候选但证据不足」走 refused，与 not_found
+                        # 同样是明确拒答；两者都不落工具轨迹。
+                        check(
+                            "tool_end 标记未回答（not_found 或 refused）",
+                            bool(ends[0]["not_found"] or ends[0].get("refused")),
+                        )
+                    else:
+                        check(
+                            "tool_end 没有标记 not_found / refused",
+                            ends[0]["not_found"] is False
+                            and not ends[0].get("refused", False),
+                        )
                 check("回答非空", bool(answer.strip()))
 
                 results.append((case, starts, answer, session_id))

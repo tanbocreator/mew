@@ -6,6 +6,7 @@ MySQL 取；两边对不上时既要能继续（部分缺失），也要能报�
 
 import pytest
 
+from app.config import settings
 from app.models import KnowledgeChunk
 from app.rag.embedding import EmbeddingError
 from app.rag.search import RagInconsistentError, search_faq
@@ -45,7 +46,7 @@ class FakeStore:
     async def upsert(self, items):
         pass
 
-    async def search(self, vector, *, limit):
+    async def search(self, vector, *, limit, expr=None):
         self.searched.append((vector, limit))
         if self.error:
             raise self.error
@@ -119,7 +120,8 @@ async def test_passes_limit_and_threshold_filters(
         session_factory=sqlite_session_factory,
     )
 
-    assert store.searched[0][1] == 2
+    # 召回宽度由 RAG_DENSE_TOP_K 决定；`limit` 只截断最终返回条数。
+    assert store.searched[0][1] == settings.rag_dense_top_k
     assert [hit.chunk_id for hit in hits] == [1]
 
 

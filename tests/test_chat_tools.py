@@ -23,13 +23,23 @@ import pytest
 from langchain_core.messages import ToolMessage
 from sqlalchemy import select
 
+from app.config import settings
 from app.models import Message
-from app.rag.search import KnowledgeHit
+from app.prompts.customer_service import REFUSAL_REPLY
+from app.rag.gate import EvidenceDecision
+from app.rag.query_understanding import QueryPlan
+from app.rag.retrieval import RetrievedChunk
 from app.repositories.conversations import create_conversation
 from app.repositories.messages import MessageRow, append_many
 from app.routers.chat import _execute_tool, _stream_reply
 from app.tools import ALL_TOOLS
-from app.tools.runner import current_conversation_id, set_current_conversation
+from app.tools.runner import (
+    ToolOutcome,
+    TurnArtifacts,
+    current_conversation_id,
+    current_turn_artifacts,
+    set_current_conversation,
+)
 from tests.conftest import FakeToolModel, flush, sse_events
 
 
@@ -55,6 +65,48 @@ async def _full_rows(factory) -> list[Message]:
     """整库的消息行，带 `tool_calls`——`message_rows` 只给 (role, content)。"""
     async with factory() as session:
         return list(await session.scalars(select(Message).order_by(Message.id)))
+
+
+def _patch_faq(monkeypatch, *, hits, decision):
+    """把 query_faq 的改写/检索/闸门/写池全部换成内存里的确定结果。
+
+    路由这一层只关心"工具给了什么"，检索质量由 `test_rag_*.py` 负责；
+    真调用会打 Ollama / Milvus / 上游，测试既慢又不稳定。
+    """
+
+    async def fake_plan(question):
+        return QueryPlan(question, [])
+
+    async def fake_retrieve(question, **kwargs):
+        return hits
+
+    async def fake_assess(question, hits):
+        return decision
+
+    async def fake_record(**kwargs):
+        return True
+
+    monkeypatch.setattr("app.tools.faq.build_query_plan", fake_plan)
+    monkeypatch.setattr("app.tools.faq.retrieve", fake_retrieve)
+    monkeypatch.setattr("app.tools.faq.assess_evidence", fake_assess)
+    monkeypatch.setattr("app.tools.faq.record_low_confidence", fake_record)
+
+
+def _faq_hits(n: int = 2) -> list[RetrievedChunk]:
+    return [
+        RetrievedChunk(
+            chunk_id=i,
+            score=0.9,
+            rerank_score=0.8,
+            category="配送与运费",
+            questions=f"问{i}",
+            answer=f"答{i}",
+            section_path="配送与运费 > 运费标准",
+            content_type="policy",
+            is_key_clause=False,
+        )
+        for i in range(1, n + 1)
+    ]
 
 
 # ── 事件序列 ──
@@ -209,6 +261,7 @@ async def test_execute_tool_restores_the_previous_conversation_context():
                 "type": "tool_call",
             },
             42,
+            TurnArtifacts(),
         )
         # 断言必须赶在下面那个 reset 之前：放到 finally 之后，测试自己的
         # 这次 reset 会把证据抹掉，漏 reset 的实现又变成绿的。
@@ -220,23 +273,19 @@ async def test_execute_tool_restores_the_previous_conversation_context():
 
 
 @pytest.mark.asyncio
-async def test_faq_miss_is_not_persisted(
+async def test_hit_emits_citations_after_tool_end(
     _wired_client, write_queue, sqlite_session_factory, monkeypatch
 ):
-    """查不到就不落库（用户 2026-10-19 的规矩）。
+    """命中证据：`tool_start → tool_end → citations → token → done`。
 
-    跳过的是**整对**：assistant(tool_calls) 和 tool 一条都不写，因为只跳一半
-    会留下悬空 tool_call，下一轮喂回上游就是协议违规。库里这一轮只剩
-    user + 最终回答，读回来是合法的对话。
-
-    **但第二轮照常拿到工具结果**——不落库只影响历史，不影响这一轮模型
-    知不知道"没查到"。这两件事很容易一起改错。
+    引用快照必须在工具返回时抓稳（spec §11.5），回答开始后再查库，断连或
+    写队列丢弃时就丢引用。落库仍是原来那四条：user、assistant(tool_calls)、
+    tool、assistant。
     """
-    # query_faq 走语义检索，直接让检索返回空——"查了没有"是这一条要的输入
-    async def fake_search(question):
-        return []
-
-    monkeypatch.setattr("app.tools.faq.search_faq", fake_search)
+    hits = _faq_hits(2)
+    _patch_faq(
+        monkeypatch, hits=hits, decision=EvidenceDecision("ok", None, hits)
+    )
     model = FakeToolModel(
         tool_calls=(("query_faq", '{"question": "邮费是多少"}', "call_faq"),)
     )
@@ -244,20 +293,261 @@ async def test_faq_miss_is_not_persisted(
         resp = await client.post("/api/chat", json=_body(message="邮费是多少"))
     await flush(write_queue)
 
-    # 用户该看到的徽章照发，落不落库是另一回事
     evs = sse_events(resp.text)
-    assert "tool_start" in [e for e, _ in evs]
-    assert [d for e, d in evs if e == "tool_end"][0]["not_found"] is True
+    assert [e for e, _ in evs] == [
+        "tool_start",
+        "tool_end",
+        "citations",
+        "token",
+        "token",
+        "done",
+    ]
+    citations = [d for e, d in evs if e == "citations"][0]
+    assert len(citations["items"]) == 2
+    first = citations["items"][0]
+    assert first == {
+        "n": 1,
+        "chunk_id": 1,
+        "category": "配送与运费",
+        "section_path": "配送与运费 > 运费标准",
+        "question": "问1",
+        "answer": "答1",
+    }
+    assert citations["items"][1]["n"] == 2
+
+    rows = await _full_rows(sqlite_session_factory)
+    assert [r.role for r in rows] == ["user", "assistant", "tool", "assistant"]
+
+
+@pytest.mark.asyncio
+async def test_faq_not_found_short_circuits_with_fixed_reply(
+    _wired_client, write_queue, sqlite_session_factory, monkeypatch
+):
+    """`query_faq` 没查到：不进入第二轮，直接用固定拒答话术。
+
+    与 ch02 的处理不同：ch02 会把"没查到"回灌给模型让它组织回答；ch04 起
+    拒答是**确定性**的，模型自由发挥很容易滑回"我帮您查一下"或拿常识补。
+    落库只剩 user + assistant(REFUSAL_REPLY)，工具轨迹整对不落。
+    """
+    _patch_faq(
+        monkeypatch, hits=[], decision=EvidenceDecision("not_found", None, [])
+    )
+    model = FakeToolModel(
+        tool_calls=(("query_faq", '{"question": "邮费是多少"}', "call_faq"),)
+    )
+    async with _wired_client(model) as client:
+        resp = await client.post("/api/chat", json=_body(message="邮费是多少"))
+    await flush(write_queue)
+
+    evs = sse_events(resp.text)
+    assert [e for e, _ in evs] == ["tool_start", "tool_end", "token", "done"]
+    end = evs[1][1]
+    assert end["not_found"] is True
+    assert end["refused"] is False
+    assert [d["text"] for e, d in evs if e == "token"] == [REFUSAL_REPLY]
+    assert "citations" not in [e for e, _ in evs]
+    assert len(model.received) == 1  # 没有第二轮
 
     rows = await _full_rows(sqlite_session_factory)
     assert [r.role for r in rows] == ["user", "assistant"]
-    assert rows[1].tool_calls is None  # 那一行是最终回答，不是工具调用
-    assert "您的订单已发货" in rows[1].content
+    assert rows[1].content == REFUSAL_REPLY
+    assert rows[1].tool_calls is None
 
-    # 第二轮确实带上了"没查到"的结果
-    second_round = model.received[1]
-    assert any(isinstance(m, ToolMessage) for m in second_round)
-    assert "没有找到" in second_round[-1].content
+
+@pytest.mark.asyncio
+async def test_faq_refused_short_circuits_with_fixed_reply(
+    _wired_client, write_queue, sqlite_session_factory, monkeypatch
+):
+    """证据不足（有候选但过不了闸门）：与没查到走同一条确定性拒答。"""
+    hits = _faq_hits(1)
+    _patch_faq(
+        monkeypatch,
+        hits=hits,
+        decision=EvidenceDecision(
+            "refused", "证据只提到配送范围", hits, source="self_check"
+        ),
+    )
+    model = FakeToolModel(
+        tool_calls=(("query_faq", '{"question": "邮费是多少"}', "call_faq"),)
+    )
+    async with _wired_client(model) as client:
+        resp = await client.post("/api/chat", json=_body(message="邮费是多少"))
+    await flush(write_queue)
+
+    evs = sse_events(resp.text)
+    assert [e for e, _ in evs] == ["tool_start", "tool_end", "token", "done"]
+    end = evs[1][1]
+    assert end["refused"] is True
+    assert end["not_found"] is False
+    assert [d["text"] for e, d in evs if e == "token"] == [REFUSAL_REPLY]
+    assert len(model.received) == 1
+
+    rows = await _full_rows(sqlite_session_factory)
+    assert [r.role for r in rows] == ["user", "assistant"]
+    assert rows[1].content == REFUSAL_REPLY
+
+
+@pytest.mark.asyncio
+async def test_preamble_is_kept_in_refusal_persistence(
+    _wired_client, write_queue, sqlite_session_factory, monkeypatch
+):
+    """拒答轮的前言已经推给用户看过，必须跟着落库。
+
+    用户看到的是"我查一下" → "抱歉，知识库里没有足够可靠的依据…"。
+    只落后半句的话，下一轮回看历史会发现客服凭空说了句拒答，前半句消失。
+    """
+    _patch_faq(
+        monkeypatch, hits=[], decision=EvidenceDecision("not_found", None, [])
+    )
+    model = FakeToolModel(
+        preamble=("我查一下",),
+        tool_calls=(("query_faq", '{"question": "邮费是多少"}', "call_faq"),),
+    )
+    async with _wired_client(model) as client:
+        resp = await client.post("/api/chat", json=_body(message="邮费是多少"))
+    await flush(write_queue)
+
+    tokens = [d["text"] for e, d in sse_events(resp.text) if e == "token"]
+    assert tokens == ["我查一下", REFUSAL_REPLY]
+
+    rows = await _full_rows(sqlite_session_factory)
+    assert [r.role for r in rows] == ["user", "assistant"]
+    assert rows[1].content == "我查一下" + REFUSAL_REPLY
+
+
+@pytest.mark.asyncio
+async def test_other_tool_not_found_still_goes_to_second_round(
+    _wired_client, monkeypatch
+):
+    """只有 `query_faq` 的没查到会短路；其他工具保持 ch02 行为。
+
+    `query_order` 查无此单时仍要把"没查到"回灌给模型组织回答——它不是
+    知识库检索，没有"证据不足"的闸门，也不该被固定话术顶掉。
+    """
+    calls = []
+
+    async def fake_run_tool(tool, tool_call, **kwargs):
+        calls.append(tool.name)
+        return ToolOutcome(
+            tool_call_id=tool_call["id"],
+            name=tool.name,
+            ok=True,
+            content="没有找到订单 1001",
+            elapsed_ms=1,
+            not_found=True,
+        )
+
+    monkeypatch.setattr("app.routers.chat.run_tool", fake_run_tool)
+    model = FakeToolModel()
+    async with _wired_client(model) as client:
+        resp = await client.post("/api/chat", json=_body())
+
+    evs = sse_events(resp.text)
+    assert [e for e, _ in evs] == [
+        "tool_start",
+        "tool_end",
+        "token",
+        "token",
+        "done",
+    ]
+    assert evs[1][1]["not_found"] is True
+    assert calls == ["query_order"]
+    assert len(model.received) == 2  # 第二轮照常发生
+
+
+@pytest.mark.asyncio
+async def test_query_faq_uses_rag_timeout_and_zero_retries(monkeypatch):
+    """`query_faq` 的链路比普通工具长，超时单独给、且不重试。
+
+    改写 + 嵌入 + 检索 + 重排 + 自评，任何一步抖动重试一次就是双倍等待；
+    证据不足/没查到都是确定结果，重试不会让证据变多。
+    """
+    seen = []
+
+    async def fake_run_tool(tool, tool_call, **kwargs):
+        seen.append((tool.name, kwargs))
+        return ToolOutcome(
+            tool_call_id=tool_call["id"],
+            name=tool.name,
+            ok=True,
+            content="ok",
+            elapsed_ms=1,
+        )
+
+    monkeypatch.setattr("app.routers.chat.run_tool", fake_run_tool)
+
+    await _execute_tool(
+        {"name": "query_faq", "args": {"question": "邮费"}, "id": "c1", "type": "tool_call"},
+        1,
+        TurnArtifacts(),
+    )
+    await _execute_tool(
+        {"name": "query_order", "args": {"order_id": "1"}, "id": "c2", "type": "tool_call"},
+        1,
+        TurnArtifacts(),
+    )
+
+    assert seen[0] == (
+        "query_faq",
+        {"timeout_seconds": settings.rag_tool_timeout_seconds, "max_retries": 0},
+    )
+    assert seen[1] == ("query_order", {})
+
+
+@pytest.mark.asyncio
+async def test_execute_tool_restores_artifacts_context():
+    """工具跑完要把 `current_turn_artifacts` 还原回调用前的值。
+
+    不还原的话，同一个 context 上后面的轮次会拿到上一轮的引用——症状是
+    答案里的 `[n]` 指向上一轮的证据。
+    """
+    sentinel = TurnArtifacts()
+    token = current_turn_artifacts.set(sentinel)
+    try:
+        await _execute_tool(
+            {
+                "name": "query_order",
+                "args": {"order_id": "1001"},
+                "id": "call_1",
+                "type": "tool_call",
+            },
+            42,
+            TurnArtifacts(),
+        )
+        assert current_turn_artifacts.get() is sentinel
+    finally:
+        current_turn_artifacts.reset(token)
+
+
+@pytest.mark.asyncio
+async def test_disconnect_after_citations_still_persists_tool_trace(
+    write_queue, sqlite_session_factory, monkeypatch
+):
+    """读到 citations 后客户端断开：工具对必须已经成对在队列里。
+
+    引用事件在工具返回后立刻推；如果落库放在推引用之后，断连就会把这一对
+    丢掉——用户重连后历史里只剩 user，看不见那次真实发生过的查询。
+    """
+    hits = _faq_hits(1)
+    _patch_faq(
+        monkeypatch, hits=hits, decision=EvidenceDecision("ok", None, hits)
+    )
+    conversation_id = await _seed_turn(sqlite_session_factory, "邮费是多少")
+    model = FakeToolModel(
+        tool_calls=(("query_faq", '{"question": "邮费是多少"}', "call_faq"),)
+    )
+
+    agen = _stream_reply(model, [], conversation_id, write_queue, "s1")
+    async for event in agen:
+        if event.event == "citations":
+            break
+    await agen.aclose()
+
+    await flush(write_queue)
+    rows = await _full_rows(sqlite_session_factory)
+    assert [r.role for r in rows] == ["user", "assistant", "tool"]
+    assert rows[1].tool_calls[0]["id"] == "call_faq"
+    assert rows[2].tool_call_id == "call_faq"
 
 
 @pytest.mark.asyncio
@@ -516,11 +806,15 @@ async def test_unicode_tool_result_round_trips(
     """
     nasty = "退货要 🐱 完好\n第二行有换行\t还有制表符"
 
-    async def fake_search(question):
+    async def fake_plan(question):
+        return QueryPlan(question, [])
+
+    async def fake_retrieve(question, **kwargs):
         return [
-            KnowledgeHit(
+            RetrievedChunk(
                 chunk_id=1,
                 score=0.9,
+                rerank_score=0.9,
                 category="售后",
                 questions="退货政策",
                 answer=nasty,
@@ -530,7 +824,12 @@ async def test_unicode_tool_result_round_trips(
             )
         ]
 
-    monkeypatch.setattr("app.tools.faq.search_faq", fake_search)
+    async def fake_assess(question, hits):
+        return EvidenceDecision("ok", None, hits)
+
+    monkeypatch.setattr("app.tools.faq.build_query_plan", fake_plan)
+    monkeypatch.setattr("app.tools.faq.retrieve", fake_retrieve)
+    monkeypatch.setattr("app.tools.faq.assess_evidence", fake_assess)
 
     model = FakeToolModel(tool_calls=[("query_faq", '{"question": "退货"}', "call_faq")])
     async with _wired_client(model) as client:

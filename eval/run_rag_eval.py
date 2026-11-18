@@ -1,19 +1,20 @@
-"""ch03 的三条真实验收：阈值标定、端到端、中断续做。
+"""ch03/ch04 的真实验收：端到端、中断续做。
 
-运行方式（**calibrate / e2e 打真 Ollama + Milvus + MySQL，e2e 还打聊天上游**）：
+运行方式（**e2e 打真 Ollama + Milvus + MySQL + 聊天上游**）：
 
-    uv run python -m eval.run_rag_eval --case calibrate
     uv run python -m eval.run_rag_eval --case e2e
     uv run python -m eval.run_rag_eval --case resume
     uv run python -m eval.run_rag_eval              # 全跑
 
-三条各自验什么：
+两条各自验什么：
 
 | case | 验什么 | 依赖 |
 |---|---|---|
-| calibrate | 正例经相关性判定后仍有保留、负例全拒（含灰色区间 LLM 判定）；「邮费是多少」直查命中 99/10 | Ollama + Milvus + MySQL + 聊天上游 |
-| e2e | 真 HTTP：「邮费是多少」→ query_faq → 回答含 99/10 | 上面 + 聊天上游 |
+| e2e | 真 HTTP：「邮费是多少」→ query_faq → 回答含 99/10 | Ollama + Milvus + MySQL + 聊天上游 |
 | resume | 向量化中断后重跑补齐；临时集合，不碰正式 knowledge | MySQL + Milvus（假嵌入） |
+
+ch03 的 `calibrate` 已随灰色区间判定一起退役：ch04 用混合检索 + 重排
+替代它，标定在 `eval.run_rag_bench` 的 calibrate-rerank 段里做。
 
 `eval/` 与 `tests/` 不共用代码路径是刻意的：评估打真服务，单测不打。
 """
@@ -32,29 +33,18 @@ from sqlalchemy import select
 
 from app.config import settings
 from app.db import async_session_factory
-from app.llm import get_chat_model
 from app.main import app
 from app.models import KnowledgeChunk
 from app.rag.build import vectorize_pending
 from app.rag.chunker import ChunkDraft, vector_text
-from app.rag.embedding import EmbeddingError, get_embedder
 from app.rag.lifecycle import close_rag_clients
-from app.rag.relevance import filter_relevant
-from app.rag.search import RagInconsistentError, search_faq
-from app.rag.vector_store import (
-    MilvusVectorStore,
-    VectorStoreError,
-    get_vector_store,
-)
+from app.rag.vector_store import MilvusVectorStore
 from app.repositories.knowledge import (
     count_pending,
     delete_chunks_by_ids,
     get_chunks_by_ids,
     insert_single_chunks,
 )
-
-POSITIVES = ["邮费是多少", "退货政策是什么", "支持七天无理由吗", "退款多久到账"]
-NEGATIVES = ["今天天气怎么样", "支持货到付款吗", "你们老板是谁"]
 
 failures: list[str] = []
 
@@ -75,75 +65,6 @@ def parse_sse(text: str) -> list[tuple[str, dict]]:
         elif line.startswith("data: "):
             events.append((name, json.loads(line[len("data: ") :])))
     return events
-
-
-async def calibrate() -> bool:
-    print("\n" + "=" * 60)
-    print("calibrate：相关性判定标定与「邮费」直查")
-    print("=" * 60)
-    print(
-        f"\n阈值：召回下限 {settings.rag_score_threshold:.2f}，"
-        f"灰色区间 [{settings.rag_judge_reject_score:.2f}, "
-        f"{settings.rag_judge_accept_score:.2f})"
-    )
-
-    before = len(failures)
-    embedder = get_embedder()
-    store = get_vector_store()
-    judge = get_chat_model()
-
-    for question in POSITIVES + NEGATIVES:
-        print(f"\n问题：{question}")
-        try:
-            hits = await search_faq(question, embedder=embedder, store=store)
-        except (VectorStoreError, EmbeddingError, RagInconsistentError) as exc:
-            print(
-                f"  检索不可用：{exc}\n"
-                "  先运行 `uv run python -m scripts.build_knowledge`，"
-                "并检查 Ollama 与 Milvus 是否可达。"
-            )
-            return False
-
-        if not hits:
-            print("  （无命中）")
-        for hit in hits:
-            print(f"  {hit.score:.4f}  {hit.questions}  [{hit.category}]")
-
-        kept = await filter_relevant(question, hits, model=judge)
-        print(f"  判定：保留 {len(kept)}/{len(hits)} 条")
-
-        # 只验「判定后的结论」：dense 原始分数在 2026-10-27 实测不可分，
-        # 不再用绝对阈值给正负例划线（spec §9.4、§13.3）。
-        if question in POSITIVES:
-            check("正例判定后至少保留一条", bool(kept))
-        else:
-            check("负例判定后全部拒绝", not kept)
-
-    # 直接验验收 1：不是看分数，是看拿到的那条内容对不对。
-    try:
-        direct = await search_faq(
-            "邮费是多少",
-            embedder=embedder,
-            store=store,
-            session_factory=async_session_factory,
-        )
-    except (VectorStoreError, EmbeddingError) as exc:
-        print(f"\n直查失败：{exc}")
-        return False
-
-    print("\n直查「邮费是多少」：")
-    if not direct:
-        print("  FAIL 没有召回任何内容")
-        failures.append("直查「邮费是多少」为空")
-    else:
-        top = direct[0]
-        print(f"  {top.score:.4f}  {top.questions}")
-        print(f"  答案：{top.answer[:120]}")
-        has_fee = "99" in top.answer and "10" in top.answer
-        has_word = "运费" in top.answer or "配送费" in top.answer
-        check("直查 top-1 同时含 99、10 与运费/配送费", has_fee and has_word)
-
-    return len(failures) == before
 
 
 async def e2e() -> bool:
@@ -242,8 +163,16 @@ class FailingStore:
             raise RuntimeError("模拟构建中断")
         await self.inner.upsert(items)
 
-    async def search(self, vector, *, limit):
-        return await self.inner.search(vector, limit=limit)
+    async def search(self, vector, *, limit, expr=None):
+        return await self.inner.search(vector, limit=limit, expr=expr)
+
+    async def bm25_search(self, query_text, *, limit, expr=None):
+        return await self.inner.bm25_search(query_text, limit=limit, expr=expr)
+
+    async def hybrid_search(self, vector, query_text, *, limit, rrf_k, expr=None):
+        return await self.inner.hybrid_search(
+            vector, query_text, limit=limit, rrf_k=rrf_k, expr=expr
+        )
 
     async def delete(self, ids):
         await self.inner.delete(ids)
@@ -379,10 +308,10 @@ async def resume() -> bool:
 async def main() -> int:
     sys.stdout.reconfigure(encoding="utf-8")
 
-    parser = argparse.ArgumentParser(description="ch03 RAG 真实验收")
+    parser = argparse.ArgumentParser(description="ch03/ch04 RAG 真实验收")
     parser.add_argument(
         "--case",
-        choices=["calibrate", "e2e", "resume", "all"],
+        choices=["e2e", "resume", "all"],
         default="all",
         help="跑哪条验收（默认全跑）",
     )
@@ -390,8 +319,6 @@ async def main() -> int:
 
     results: dict[str, bool] = {}
     try:
-        if args.case in ("calibrate", "all"):
-            results["calibrate"] = await calibrate()
         if args.case in ("e2e", "all"):
             results["e2e"] = await e2e()
         if args.case in ("resume", "all"):

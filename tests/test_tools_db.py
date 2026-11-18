@@ -1,8 +1,9 @@
 """工具层：`query_faq` 的检索语义与 `create_ticket` 的真查库。
 
-检索语义（阈值、去重、索引失配）已经在 `test_rag_search.py` 里钉过了，
-这里**不重复测检索**——`query_faq` 只是个薄壳，测它把结果读成模型能用的
-样子、把"没查到"和"跑失败"分开。剩下的重点是工单：
+检索管线（改写、四策略、重排、闸门）已经在 `test_rag_*.py` 里钉过了，
+这里**不重复测检索**——`query_faq` 只是编排：把结果读成模型能用的编号
+证据、把"没查到"「证据不足」「跑失败」三种语义分开、把拒答问题写进
+低置信度池。剩下的重点是工单：
 
 1. **查不到 ≠ 失败**。`ok=False` 的意思是"工具没跑成"，不是"没查到"。
    查不到是 `ok=True, not_found=True` + 一句明说没有的话，这个区别决定了
@@ -17,10 +18,18 @@ from sqlalchemy import select
 
 from app.models import Conversation, Ticket
 from app.rag.embedding import EmbeddingError
-from app.rag.search import KnowledgeHit
+from app.rag.gate import EvidenceDecision
+from app.rag.query_understanding import QueryPlan
+from app.rag.retrieval import RetrievedChunk
 from app.repositories.conversations import create_conversation
 from app.tools import ALL_TOOLS, TOOLS_BY_NAME
-from app.tools.runner import current_conversation_id, run_tool, set_current_conversation
+from app.tools.runner import (
+    TurnArtifacts,
+    current_conversation_id,
+    current_turn_artifacts,
+    run_tool,
+    set_current_conversation,
+)
 from app.tools.ticket import create_ticket
 
 
@@ -32,8 +41,8 @@ def _call(name: str, args: dict, call_id: str = "call_1") -> dict:
 def db_tools(sqlite_session_factory, monkeypatch):
     """把 `create_ticket` 自己开的事务指到 SQLite 上。
 
-    `query_faq` 不再直接查库（检索走 `app.rag.search`，由
-    `test_rag_search.py` 用假 embedder/store 覆盖），所以这里只剩工单。
+    `query_faq` 不再直接查库（检索走 `app.rag.retrieval`，由
+    `test_rag_retrieval.py` 用假 embedder/store 覆盖），所以这里只剩工单。
     打在**工具模块**上而不是 `app.db` 上：工具用的是
     `from app.db import async_session_factory`，名字在建模块时就绑好了，
     改 `app.db` 里那个改名不影响已导入的引用。同一个坑 ch01 的
@@ -71,105 +80,247 @@ def test_registry_has_five_tools() -> None:
     assert set(TOOLS_BY_NAME) == {t.name for t in ALL_TOOLS}
 
 
-class TestQueryFaq:
-    @pytest.mark.asyncio
-    async def test_hit_is_formatted_numbered_list(self, monkeypatch) -> None:
-        """命中后要排成模型好读的编号列表，而不是把 dataclass 直接扔回去。"""
-        hit = KnowledgeHit(
-            chunk_id=1,
-            score=0.9,
+def _faq_chunks(n: int = 3) -> list[RetrievedChunk]:
+    return [
+        RetrievedChunk(
+            chunk_id=i,
+            score=0.9 - i / 100,
+            rerank_score=0.8 - i / 100,
             category="配送与运费",
-            questions="运费标准",
-            answer="满 99 元免运费，不满收 10 元。",
+            questions=f"问{i}",
+            answer=f"答{i}",
             section_path="配送与运费 > 运费标准",
             content_type="policy",
             is_key_clause=False,
         )
+        for i in range(1, n + 1)
+    ]
 
-        async def fake_search(question):
-            return [hit]
 
-        monkeypatch.setattr("app.tools.faq.search_faq", fake_search)
+def _faq_patches(monkeypatch, *, hits, decision):
+    calls: dict[str, list] = {"retrieve": [], "record": []}
 
-        out = await run_tool(
-            TOOLS_BY_NAME["query_faq"], _call("query_faq", {"question": "邮费是多少"})
+    async def fake_plan(question):
+        return QueryPlan(question, [])
+
+    async def fake_retrieve(question, **kwargs):
+        calls["retrieve"].append({"question": question, **kwargs})
+        return hits
+
+    async def fake_assess(question, hits):
+        return decision
+
+    async def fake_record(**kwargs):
+        calls["record"].append(kwargs)
+        return True
+
+    monkeypatch.setattr("app.tools.faq.build_query_plan", fake_plan)
+    monkeypatch.setattr("app.tools.faq.retrieve", fake_retrieve)
+    monkeypatch.setattr("app.tools.faq.assess_evidence", fake_assess)
+    monkeypatch.setattr("app.tools.faq.record_low_confidence", fake_record)
+    return calls
+
+
+class TestQueryFaq:
+    @pytest.mark.asyncio
+    async def test_hit_returns_numbered_evidence_and_fills_artifacts(
+        self, monkeypatch
+    ) -> None:
+        """命中后返回编号证据，并把引用快照写进本轮 artifacts。"""
+        chunks = _faq_chunks(3)
+        _faq_patches(
+            monkeypatch,
+            hits=chunks,
+            decision=EvidenceDecision("ok", None, chunks),
         )
+        artifacts = TurnArtifacts()
+        token = current_turn_artifacts.set(artifacts)
+        try:
+            out = await run_tool(
+                TOOLS_BY_NAME["query_faq"],
+                _call("query_faq", {"question": "邮费是多少"}),
+            )
+        finally:
+            current_turn_artifacts.reset(token)
+
         assert out.ok is True
         assert out.not_found is False
-        assert "找到 1 条相关内容" in out.content
-        assert "问：运费标准" in out.content
-        assert "答：满 99 元免运费" in out.content
+        assert out.refused is False
+        assert out.content.startswith("找到 3 条证据（回答时用 [n] 标注依据）：")
+        assert [c.chunk_id for c in artifacts.citations] == [1, 3, 2]
 
     @pytest.mark.asyncio
-    async def test_empty_result_is_not_found_not_failure(self, monkeypatch) -> None:
-        """没召回命中不是失败：`ok=True, not_found=True`，语气是"查了没有"。"""
-
-        async def fake_search(question):
-            return []
-
-        monkeypatch.setattr("app.tools.faq.search_faq", fake_search)
-
-        out = await run_tool(
-            TOOLS_BY_NAME["query_faq"], _call("query_faq", {"question": "邮费是多少"})
+    async def test_no_hits_records_pool_and_raises_not_found(
+        self, monkeypatch
+    ) -> None:
+        """没命中：写池（retrieval_low_conf）后抛 ToolNotFound，不是故障。"""
+        calls = _faq_patches(
+            monkeypatch,
+            hits=[],
+            decision=EvidenceDecision("not_found", None, []),
         )
-        assert out.ok is True
-        assert out.not_found is True
-        assert "知识库里没有找到" in out.content
-
-    @pytest.mark.asyncio
-    async def test_grey_zone_rejection_becomes_not_found(self, monkeypatch) -> None:
-        """dense 返回了灰色区间命中，但相关性判定全拒 → 仍是「查了没有」。
-
-        判定放在工具内部，所以 `not_found` 的语义不变；这里只钉住接线，
-        判定逻辑本身由 `test_rag_relevance.py` 覆盖。
-        """
-        hit = KnowledgeHit(
-            chunk_id=1,
-            score=0.67,
-            category="配送与运费",
-            questions="配送范围",
-            answer="全国大部分地区可送达。",
-            section_path=None,
-            content_type="policy",
-            is_key_clause=False,
-        )
-        seen = []
-
-        async def fake_search(question):
-            return [hit]
-
-        async def fake_filter(question, hits):
-            seen.append((question, hits))
-            return []
-
-        monkeypatch.setattr("app.tools.faq.search_faq", fake_search)
-        monkeypatch.setattr("app.tools.faq.filter_relevant", fake_filter)
 
         out = await run_tool(
             TOOLS_BY_NAME["query_faq"],
-            _call("query_faq", {"question": "  支持货到付款吗  "}),
+            _call(
+                "query_faq",
+                {"question": "邮费是多少", "category": "配送与运费"},
+            ),
         )
+
         assert out.ok is True
         assert out.not_found is True
+        assert out.refused is False
         assert "知识库里没有找到" in out.content
-        assert seen == [("支持货到付款吗", [hit])]
+        assert calls["record"][0]["source"] == "retrieval_low_conf"
+        assert "category=配送与运费" in calls["record"][0]["reason"]
+
+    @pytest.mark.asyncio
+    async def test_low_rerank_records_retrieval_low_conf_and_refuses(
+        self, monkeypatch
+    ) -> None:
+        chunks = _faq_chunks(2)
+        calls = _faq_patches(
+            monkeypatch,
+            hits=chunks,
+            decision=EvidenceDecision(
+                "refused",
+                "top1 rerank=0.12 < 阈值 0.30",
+                chunks,
+                source="retrieval_low_conf",
+            ),
+        )
+
+        out = await run_tool(
+            TOOLS_BY_NAME["query_faq"],
+            _call("query_faq", {"question": "邮费是多少"}),
+        )
+
+        assert out.ok is True
+        assert out.refused is True
+        assert out.not_found is False
+        assert calls["record"][0]["source"] == "retrieval_low_conf"
+
+    @pytest.mark.asyncio
+    async def test_self_check_refusal_records_self_check(self, monkeypatch) -> None:
+        chunks = _faq_chunks(2)
+        calls = _faq_patches(
+            monkeypatch,
+            hits=chunks,
+            decision=EvidenceDecision(
+                "refused", "缺退货地址", chunks, source="self_check"
+            ),
+        )
+
+        out = await run_tool(
+            TOOLS_BY_NAME["query_faq"],
+            _call("query_faq", {"question": "怎么退货"}),
+        )
+
+        assert out.refused is True
+        assert calls["record"][0]["source"] == "self_check"
+        assert calls["record"][0]["reason"] == "缺退货地址"
+
+    @pytest.mark.asyncio
+    async def test_empty_question_short_circuits(self, monkeypatch) -> None:
+        async def boom(*args, **kwargs):
+            raise AssertionError("空问题不应进入检索")
+
+        monkeypatch.setattr("app.tools.faq.build_query_plan", boom)
+        monkeypatch.setattr("app.tools.faq.retrieve", boom)
+        monkeypatch.setattr("app.tools.faq.record_low_confidence", boom)
+
+        out = await run_tool(
+            TOOLS_BY_NAME["query_faq"],
+            _call("query_faq", {"question": "   "}),
+        )
+
+        assert out.ok is True
+        assert out.not_found is True
+        assert "问题是空的" in out.content
+
+    @pytest.mark.asyncio
+    async def test_without_turn_artifacts_still_returns_text(self, monkeypatch):
+        chunks = _faq_chunks(2)
+        _faq_patches(
+            monkeypatch,
+            hits=chunks,
+            decision=EvidenceDecision("ok", None, chunks),
+        )
+
+        out = await run_tool(
+            TOOLS_BY_NAME["query_faq"],
+            _call("query_faq", {"question": "邮费是多少"}),
+        )
+
+        assert out.ok is True
+        assert out.content.startswith("找到 2 条证据")
+
+    @pytest.mark.asyncio
+    async def test_pool_write_failure_does_not_change_refusal(
+        self, monkeypatch
+    ) -> None:
+        chunks = _faq_chunks(2)
+        _faq_patches(
+            monkeypatch,
+            hits=chunks,
+            decision=EvidenceDecision(
+                "refused", "证据不足", chunks, source="self_check"
+            ),
+        )
+
+        async def failing_record(**kwargs):
+            return False
+
+        monkeypatch.setattr("app.tools.faq.record_low_confidence", failing_record)
+
+        out = await run_tool(
+            TOOLS_BY_NAME["query_faq"],
+            _call("query_faq", {"question": "怎么退货"}),
+        )
+
+        assert out.refused is True
+
+    @pytest.mark.asyncio
+    async def test_category_is_passed_to_retrieve(self, monkeypatch) -> None:
+        chunks = _faq_chunks(1)
+        calls = _faq_patches(
+            monkeypatch,
+            hits=chunks,
+            decision=EvidenceDecision("ok", None, chunks),
+        )
+
+        await run_tool(
+            TOOLS_BY_NAME["query_faq"],
+            _call(
+                "query_faq",
+                {"question": "邮费是多少", "category": "  配送与运费  "},
+            ),
+        )
+        await run_tool(
+            TOOLS_BY_NAME["query_faq"],
+            _call("query_faq", {"question": "邮费是多少", "category": "   "}),
+        )
+
+        assert calls["retrieve"][0]["category"] == "配送与运费"
+        assert calls["retrieve"][1]["category"] is None
 
     @pytest.mark.asyncio
     async def test_question_is_passed_verbatim(self, monkeypatch) -> None:
         """语义检索吃整句：工具只 strip 首尾空白，不截词、不改写。"""
-        seen = []
-
-        async def fake_search(question):
-            seen.append(question)
-            return []
-
-        monkeypatch.setattr("app.tools.faq.search_faq", fake_search)
+        chunks = _faq_chunks(1)
+        calls = _faq_patches(
+            monkeypatch,
+            hits=chunks,
+            decision=EvidenceDecision("ok", None, chunks),
+        )
 
         await run_tool(
             TOOLS_BY_NAME["query_faq"],
             _call("query_faq", {"question": "  邮费是多少  "}),
         )
-        assert seen == ["邮费是多少"]  # tool 负责 strip，语义检索收整句
+
+        assert calls["retrieve"][0]["question"] == "邮费是多少"
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("exc", [EmbeddingError("x"), RuntimeError("x")])
@@ -177,11 +328,16 @@ class TestQueryFaq:
         self, monkeypatch, exc
     ) -> None:
         """嵌入挂了、Milvus 挂了都是**跑不成**，要按故障回灌给模型。"""
+        _faq_patches(
+            monkeypatch,
+            hits=[],
+            decision=EvidenceDecision("not_found", None, []),
+        )
 
-        async def fake_search(question):
+        async def failing_retrieve(question, **kwargs):
             raise exc
 
-        monkeypatch.setattr("app.tools.faq.search_faq", fake_search)
+        monkeypatch.setattr("app.tools.faq.retrieve", failing_retrieve)
 
         out = await run_tool(
             TOOLS_BY_NAME["query_faq"], _call("query_faq", {"question": "邮费是多少"})
@@ -192,11 +348,12 @@ class TestQueryFaq:
         assert "不要凭常识推测" in out.content
 
 
-def test_query_faq_signature_still_only_question() -> None:
-    assert (
-        set(TOOLS_BY_NAME["query_faq"].args_schema.model_json_schema()["properties"])
-        == {"question"}
-    )
+def test_query_faq_signature_has_question_and_category() -> None:
+    properties = TOOLS_BY_NAME["query_faq"].args_schema.model_json_schema()[
+        "properties"
+    ]
+    assert set(properties) == {"question", "category"}
+    assert properties["category"]["anyOf"][0]["maxLength"] == 255
 
 
 class TestCreateTicket:

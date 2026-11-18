@@ -9,7 +9,7 @@ import asyncio
 import pytest
 from langchain_core.tools import tool
 
-from app.tools.runner import ToolNotFound, run_tool
+from app.tools.runner import ToolNotFound, ToolRefusal, run_tool
 
 
 def _call(name: str, args: dict, call_id: str = "call_1") -> dict:
@@ -208,6 +208,94 @@ async def test_runner_reports_elapsed_ms() -> None:
     outcome = await run_tool(ok_tool, _call("ok_tool", {"order_id": "A1"}))
     assert outcome.elapsed_ms >= 0
     assert outcome.elapsed_ms < 5000  # 一个 mock 工具不该花掉几秒
+
+
+@pytest.mark.asyncio
+async def test_refusal_is_not_retried(monkeypatch) -> None:
+    """证据不足是确定结果：重试不会让证据变多（spec §11.1）。"""
+    monkeypatch.setattr("app.tools.runner.settings.tool_max_retries", 3)
+    counter: list[int] = []
+    tool = _counting_tool(
+        failures=99, counter=counter, exc=ToolRefusal("证据不足，先不猜")
+    )
+
+    outcome = await run_tool(tool, _call("flaky", {"order_id": "A1"}))
+
+    assert counter == [1]
+    assert outcome.ok is True
+    assert outcome.refused is True
+    assert outcome.not_found is False
+
+
+@pytest.mark.asyncio
+async def test_refusal_is_checked_before_generic_exception(monkeypatch) -> None:
+    """ToolRefusal 继承 Exception；接的顺序错了就会被当故障重试。"""
+    monkeypatch.setattr("app.tools.runner.settings.tool_max_retries", 3)
+    counter: list[int] = []
+    tool = _counting_tool(
+        failures=99, counter=counter, exc=ToolRefusal("证据不足")
+    )
+
+    outcome = await run_tool(tool, _call("flaky", {"order_id": "A1"}))
+
+    assert outcome.content == "证据不足"
+    assert "执行出错" not in outcome.content
+    assert counter == [1]
+
+
+@pytest.mark.asyncio
+async def test_timeout_override_is_used(monkeypatch) -> None:
+    """query_faq 需要比普通工具更长的超时；文案要报本次的值。"""
+    monkeypatch.setattr("app.tools.runner.settings.tool_timeout_seconds", 5)
+    counter: list[int] = []
+
+    @tool
+    async def slow(order_id: str) -> dict:
+        """慢。"""
+        counter.append(1)
+        await asyncio.sleep(0.1)
+        return {"order_id": order_id}
+
+    outcome = await run_tool(
+        slow, _call("slow", {"order_id": "A1"}), timeout_seconds=0.01, max_retries=0
+    )
+
+    assert outcome.ok is False
+    assert "0.01" in outcome.content
+    assert counter == [1]
+
+
+@pytest.mark.asyncio
+async def test_max_retries_override(monkeypatch) -> None:
+    monkeypatch.setattr("app.tools.runner.settings.tool_max_retries", 3)
+    counter: list[int] = []
+    tool = _counting_tool(
+        failures=99, counter=counter, exc=RuntimeError("接口抖了")
+    )
+
+    outcome = await run_tool(
+        tool, _call("flaky", {"order_id": "A1"}), max_retries=0
+    )
+
+    assert counter == [1]
+    assert outcome.ok is False
+
+
+@pytest.mark.asyncio
+async def test_default_timeout_still_from_settings(monkeypatch) -> None:
+    monkeypatch.setattr("app.tools.runner.settings.tool_timeout_seconds", 0.01)
+    monkeypatch.setattr("app.tools.runner.settings.tool_max_retries", 0)
+
+    @tool
+    async def slow(order_id: str) -> dict:
+        """慢。"""
+        await asyncio.sleep(0.1)
+        return {"order_id": order_id}
+
+    outcome = await run_tool(slow, _call("slow", {"order_id": "A1"}))
+
+    assert outcome.ok is False
+    assert "0.01" in outcome.content
 
 
 @pytest.mark.asyncio

@@ -12,18 +12,19 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 | **ch01** | **纯对话链路**：SSE 流式对话 + Prompt 模板 + 结构化提取 + 最简多轮上下文 | ✅ 已完成 |
 | **ch02** | **Function Calling 工具链**：四张表落库 + 五个工具 + 单轮工具链编排 | ✅ **已完成**（12 个任务 + 评审修复） |
 | **ch03** | **RAG 知识库**：Markdown 切块 + 对话挖掘 + MySQL/Milvus 双写 + 稠密检索 + 灰色区间判定 | ✅ **已完成**（15 个任务 + 评审修复） |
-| ch04+ | Agent 循环 / Langfuse | 未开始 |
+| **ch04** | **混合检索与重排**：BM25 + dense + RRF + bge-reranker-v2-m3 + 引用/拒答 + 四策略评估 | ✅ **已完成**（20 个任务 + 整分支评审） |
+| ch05+ | Agent 循环 / Langfuse | 未开始 |
 
 ### 分支现状（仓库**没有配置远程**）
 
 ```
-main                     ← 真身：ch01 + ch02 全部实现
-ch03-rag                 ← 当前工作分支：ch03 RAG 知识库，验收通过后合并回 main
+main                     ← 真身：ch01 + ch02 + ch03 全部实现
+ch04-hybrid-rerank       ← ch04 完成（20 任务 + 评审 + 全量评估），**待合并回 main**
 ch01-pure-conversation   ← 历史台阶（ch01 实现 + 误带的 ch02 spec），不再用
 ```
 
-`ch02-function-calling` 已合并进 main 后删除。ch03 的验收与文档完成后
-再合并；**不要直接改 main**。后续章节从 `main` 开新分支。
+`ch02-function-calling`、`ch03-rag` 已合并进 main 后删除。ch04 的验收与
+文档完成后再合并；**不要直接改 main**。后续章节从 `main` 开新分支。
 
 ### 权威文档（改代码前先读）
 
@@ -35,7 +36,9 @@ ch01-pure-conversation   ← 历史台阶（ch01 实现 + 误带的 ch02 spec）
 | `docs/superpowers/plans/2026-10-14-ch02-function-calling.md` | 12 个任务的实施计划，是 spec 的论证 |
 | `docs/superpowers/specs/2026-10-22-ch03-rag-design.md` | ch03 RAG spec（含 §9.4 灰色区间判定变更），**ch03 冲突时以它为准** |
 | `docs/superpowers/plans/2026-10-23-ch03-rag.md` | 15 个任务的实施计划 |
-| `dev-notes/ch01.md` · `dev-notes/ch02.md` · `dev-notes/ch03.md` | 逐阶段开发留痕，翻车与返工都在里面，**排查问题先看它** |
+| `docs/superpowers/specs/2026-10-29-ch04-hybrid-rerank-design.md` | ch04 混合检索 / 重排 / 引用拒答 / 评估 spec，**ch04 冲突时以它为准** |
+| `docs/superpowers/plans/2026-10-29-ch04-hybrid-rerank.md` | 20 个任务的实施计划 |
+| `dev-notes/ch01.md` · `dev-notes/ch02.md` · `dev-notes/ch03.md` · `dev-notes/ch04.md` | 逐阶段开发留痕，翻车与返工都在里面，**排查问题先看它** |
 
 ## 常用命令
 
@@ -43,7 +46,7 @@ ch01-pure-conversation   ← 历史台阶（ch01 实现 + 误带的 ch02 spec）
 uv sync                                  # 装依赖（Python 3.12，uv 非打包布局）
 uv run uvicorn app.main:app --reload     # 起服务；聊天页在 http://localhost:8000/
 
-uv run pytest -q                         # 全部单测，257 个，不碰真实上游、不碰真库
+uv run pytest -q                         # 全部单测，347 个，不碰真实上游、不碰真库
 uv run pytest tests/test_db.py -q        # 单个文件
 uv run pytest 'tests/test_db.py::test_name' -q   # 单条用例
 
@@ -54,6 +57,12 @@ uv run python -m scripts.smoke_llm       # 上游模型
 uv run python -m scripts.smoke_db        # MySQL：版本 + 中文 ENUM 往返 + 回滚，连不上就是配置错
 uv run python -m scripts.smoke_embedding # Ollama BGE-M3，验维度 1024
 uv run python -m scripts.smoke_milvus    # Milvus：建临时集合、写入、检索、删除
+uv run python -m scripts.smoke_hybrid    # Milvus 原生 BM25 + 中文 analyzer + hybrid_search
+uv run python -m scripts.smoke_reranker  # bge-reranker-v2-m3：加载、打分、CUDA 延迟
+
+# ch04 重排模型（一次性安装，默认装到 .env 的 RERANK_MODEL_PATH）
+uv run python -m scripts.setup_reranker
+uv run python -m scripts.setup_reranker --hf-endpoint https://hf-mirror.com
 
 # 知识库（Ollama + Milvus + MySQL 都要在）
 uv run python -m scripts.build_knowledge             # 文档 + FAQ + 挖掘保留项 → 知识库
@@ -66,10 +75,13 @@ uv run python -m eval.run_extraction_eval   # 提取准确率，≥90% 才退出
 uv run python -m eval.run_prompt_probe      # System Prompt 硬边界（关键词断言，需人复核）
 uv run python -m eval.run_chat_eval         # 验收 1（流式）+ 验收 2（多轮续接）
 uv run python -m eval.run_tool_eval         # ch02 三条工具链验收（真上游 + 真库）
-uv run python -m eval.run_rag_eval          # ch03 全部：calibrate + e2e + resume
-uv run python -m eval.run_rag_eval --case calibrate   # 只跑标定（真 Ollama/Milvus/MySQL）
+uv run python -m eval.run_rag_eval          # ch03 兼容回归：e2e + resume
+uv run python -m eval.run_rag_eval --case e2e
+uv run python -m eval.run_rag_bench         # ch04 全部：标定 + 四策略检索 + 生成 + 负例
+uv run python -m eval.run_rag_bench --case calibrate-rerank   # 只打印重排分分布
+uv run python -m eval.run_rag_bench --case retrieval          # 只跑四策略检索
 
-uv run python -m <任何脚本>                 # ⚠️ 一律用 -m，见下「六个坑」
+uv run python -m <任何脚本>                 # ⚠️ 一律用 -m，见下「十三个坑」
 ```
 
 **建库灌数据**（库在 Docker @192.168.172.130，口令只在本机 `.env`）：
@@ -78,6 +90,7 @@ uv run python -m <任何脚本>                 # ⚠️ 一律用 -m，见下�
 mysql -h 192.168.172.130 -u root -p --default-character-set=utf8mb4 < sql/01_schema.sql
 mysql -h 192.168.172.130 -u root -p --default-character-set=utf8mb4 < sql/02_seed.sql   # 7 条 FAQ
 mysql -h 192.168.172.130 -u root -p --default-character-set=utf8mb4 < sql/03_schema.sql # ch03 两张表
+mysql -h 192.168.172.130 -u root -p --default-character-set=utf8mb4 < sql/04_schema.sql # ch04 低置信度池 / 忠实度个案
 ```
 
 ## 硬约束
@@ -102,16 +115,19 @@ app/config.py        ← 配置唯一来源（pydantic-settings）
    ↓
 app/db.py            ← 全仓库唯一的建引擎处 + Base + get_session 依赖
    ↓
-app/models.py        ← 六张表的 ORM 映射（含 knowledge_chunks / qa_extraction_staging）
+app/models.py        ← 八张表的 ORM 映射（含 knowledge_chunks / qa_extraction_staging /
+                        low_confidence_questions / faith_cases）
    ↓
-app/repositories/    ← 仓储层（conversations / messages / faq / tickets / knowledge）
+app/repositories/    ← 仓储层（conversations / messages / faq / tickets / knowledge /
+                        low_confidence / faith_cases / transcripts）
    ↓
-app/rag/             ← 切块 / 嵌入 / Milvus / 构建 / 检索 / 挖掘 / 相关性判定 / 生命周期
+app/rag/             ← 切块 / 嵌入 / Milvus / 构建 / 挖掘 / 查询理解 / 混合检索 /
+                        重排 / 证据闸门 / 引用 / 低置信度池 / 生命周期
    ↓
-app/tools/           ← 工具层：注册表 + runner（重试/超时/not_found）+ 五个工具
+app/tools/           ← 工具层：注册表 + runner（重试/超时/not_found/refused）+ 五个工具
 app/write_queue.py   ← 响应开始后的写入队列（后台 worker 落库）
 app/llm.py           ← 模型工厂，把配置翻译成一个 ChatOpenAI
-app/prompts/         ← Prompt 模板（customer_service.py / extraction.py / mining.py）
+app/prompts/         ← Prompt 模板（customer_service / extraction / qa_mining / rag）
 app/memory.py        ← 会话存储 + token 预算裁剪
 app/schemas.py       ← 请求体与提取结果模型
    ↓
@@ -243,18 +259,80 @@ QA → 先精确归一化去重，再与「已有知识问题 + 本批保留项�
 （`QA_DEDUP_THRESHOLD`）→ `kept/discarded`。挖掘**不自动构建**，人看过
 暂存表再跑 `build_knowledge`。
 
-**13. 在线检索与灰色区间判定** —— `app/rag/search.py`、`app/rag/relevance.py`
+**13. 在线检索（ch03 的旧实现已被 ch04 取代）**
 
-`search_faq`：问题嵌入 → Milvus top-K（`consistency_level="Strong"` 显式传）→
-按 `RAG_SCORE_THRESHOLD` 丢低分 → 用 MySQL 回填正文，**保持 Milvus 顺序**。
-`filter_relevant`：top-1 ≥ 0.8 全采信、< 0.5 全拒、中间一次批量 LLM 判定；
-失败/解析不了/编号对不上一律 fail-open 退回 dense 命中。`query_faq` 契约不变，
-全拒时仍抛 `ToolNotFound`。
+ch03 的 `search_faq`（dense top-K + `RAG_SCORE_THRESHOLD` + MySQL 回填）与
+`filter_relevant`（灰色区间 LLM 判定）在 ch04 被 `retrieval.retrieve` +
+`gate.assess_evidence` 取代，`app/rag/search.py` / `relevance.py` 已删除。
+`search_faq` 只留兼容包装（legacy `RAG_TOP_K` / `RAG_SCORE_THRESHOLD`），
+`query_faq` 走下面的新链路。
 
 **14. 生命周期** —— `app/rag/lifecycle.py`、`app/main.py`
 
 lifespan 启动时预热嵌入（失败只 warning，不阻断起服务）；关闭时按
-「关 Milvus → 关嵌入 → dispose 引擎」顺序收尾。
+「关 Milvus → 关嵌入 / 重排 → dispose 引擎」顺序收尾。
+
+### ch04 · 混合检索与重排
+
+**15. 查询理解** —— `app/rag/query_understanding.py`
+
+`build_query_plan(question)` 一次 LLM 调用产出 `QueryPlan(canonical, keywords)`：
+`canonical` 是补全后的检索句，`keywords` 是同义词/型号扩展词。**只用于检索侧**，
+索引文本一份不动。失败、超时、解析不了都 fail-open 退回原话，四种策略共用
+同一份 plan（评估缓存 `eval/.cache/query_plans.jsonl`）。
+
+**16. 四策略检索** —— `app/rag/retrieval.py`、`app/rag/vector_store.py`
+
+`retrieve(question, *, strategy, top_k, category, plan, ...)`：
+
+| 策略 | 做什么 |
+|---|---|
+| `dense` | BGE-M3 问题向量 → Milvus `search` |
+| `bm25` | Milvus 原生 BM25（`text` 字段挂 Function，中文 `chinese` analyzer） |
+| `hybrid` | dense + BM25 各 Top-50 → `hybrid_search` + `RRFRanker(k=60)` |
+| `hybrid_rerank` | hybrid Top-50 → bge-reranker-v2-m3 精排到 Top-10 |
+
+Milvus 只存 id + vector，正文与元数据由 MySQL 回填；回填后**保持 Milvus 顺序**。
+`category` 用 `expr` 预过滤（只对 dense/hybrid 生效，BM25 子请求也带同一 expr）。
+行数不一致抛 `RagInconsistentError`，不静默丢证据。
+
+**17. 重排** —— `app/rag/reranker.py`
+
+`bge-reranker-v2-m3` 本地 `CrossEncoder`，懒加载 + `threading.Lock` +
+`asyncio.to_thread`（GPU 推理不能阻塞事件循环）。目录为空 / 不存在 / 加载失败
+抛 `RagConfigError`，**不静默退化成 hybrid**。分数 sigmoid 到 0–1；
+`RAG_RERANK_MIN_SCORE` 只是短路优化，2026-11-18 标定不可分后设 0，
+证据是否足够交给自评。
+
+**18. 证据闸门、引用与拒答** —— `app/rag/gate.py`、`app/rag/evidence.py`、`app/tools/faq.py`
+
+`assess_evidence` 三种结局：`ok` / `not_found`（没有候选）/ `refused`
+（有候选但自评说证据不足）。自评失败 **fail-open 退回检索命中**，不因裁判挂掉
+而拒答。`ok` 时 `build_citations` 把证据按「头尾最相关」排序并编号，
+`render_evidence` 以 `[n]` 拼接给模型；回答里的 `[n]` 通过 SSE `citations`
+事件映射回 `chunk_id / section_path / question / answer`。
+
+`query_faq` 契约不变：`not_found` 仍抛 `ToolNotFound`；新增 `ToolRefusal`
+表示「有候选但证据不足」。两者都**不重试、不落工具轨迹**；真正的故障照写。
+被拒的问题写 `low_confidence_questions`（`rag_pool_timeout_seconds` 内完成，
+超时只 warning，不阻断拒答）。
+
+**19. 聊天页引用与反馈** —— `static/index.html`
+
+等 `done` 后用完整 `turn.text` 重绘，正则只把 `1 <= n <= citations.length`
+的 `[n]` / `【n】` 换成按钮；点开显示来源 chunk 的章节 / 问 / 答。
+每条回答下 👍/👎，点击即锁定、显示「已反馈」，记录只进
+`localStorage["mew.feedback.v1"]`（最多 200 条），**不上传后端**。
+
+**20. 评估体系** —— `eval/run_rag_bench.py`、`eval/metrics.py`、`eval/rag_bench.jsonl`
+
+40 题带难度梯度（A 政策 / B 型号 / C 口语 / D 负例 / E 多证据），每题标
+`expected_evidence`（`section_path|questions` + 必含串）与 `answer_points`。
+四策略各跑 Recall@1/3/5/10 与 MRR@10（题内先平均）；生成段只跑
+`hybrid` / `hybrid_rerank`，用裁判模型算 Faithfulness，引用编号必须落在
+本轮 `citations` 范围内。负例走生产 `query_faq` 路径，拒答且入池才算通过。
+报告写到 `eval/reports/<date>-ch04-rag.md`，含四策略总表 / 分桶 / 难度 /
+生成 / 编造个案 / 验收结论 / 失败清单。
 
 ### 验收脚本各自验什么
 
@@ -262,16 +340,20 @@ lifespan 启动时预热嵌入（失败只 warning，不阻断起服务）；关
 |---|---|
 | `scripts.smoke_llm` / `scripts.smoke_db` | 上游、MySQL 连通性 |
 | `scripts.smoke_embedding` / `scripts.smoke_milvus` | Ollama BGE-M3（维度 1024）、Milvus 建集合/写入/检索/删除 |
+| `scripts.smoke_hybrid` | Milvus 原生 BM25 + 中文 analyzer + `hybrid_search` + RRF |
+| `scripts.smoke_reranker` | bge-reranker-v2-m3 加载、打分、CUDA 延迟 |
 | `eval.run_extraction_eval` | 提取准确率 ≥90%（字段级） |
 | `eval.run_prompt_probe` | Prompt 边界两头：没工具不许编、有工具必须真查（关键词断言，需人复核） |
 | `eval.run_chat_eval` | 流式多 chunk + 多轮续接 |
 | `eval.run_tool_eval` | 真上游 + 真库 + 真 HTTP：工具事件序列、命中落 4 条、没找到落 2 条 |
-| `eval.run_rag_eval --case calibrate` | 7 个问题：正例判定后保留、负例全拒 |
 | `eval.run_rag_eval --case e2e` | 真 HTTP：「邮费是多少」→ `query_faq` → 回答含 99/10 |
 | `eval.run_rag_eval --case resume` | 临时集合：1 done + 2 pending → 重跑全 done |
-| `uv run pytest -q` | 257 个单测，不打上游、不打真库 |
+| `eval.run_rag_bench --case calibrate-rerank` | 打印正/负例 top-1 重排分与建议阈值 |
+| `eval.run_rag_bench --case retrieval` | 四策略 × 40 题的 Recall/MRR 与分桶报告 |
+| `eval.run_rag_bench --case full` | 标定 + 检索 + 生成 + 负例 + 四条验收，退出码即结论 |
+| `uv run pytest -q` | 347 个单测，不打上游、不打真库 |
 
-## 八个坑（都已踩过一次，别再踩）
+## 十三个坑（都已踩过一次，别再踩）
 
 1. **`fastapi.sse` 的两种用法只有一种对。**
    必须用装饰器形式 `@router.post(..., response_class=EventSourceResponse)` + async generator
@@ -309,6 +391,27 @@ lifespan 启动时预热嵌入（失败只 warning，不阻断起服务）；关
    必须先 `--reset` 重建集合，否则 upsert 报维度不匹配。Ollama 空闲会卸模型，
    首条实测 4.1s，所以 `EMBED_TIMEOUT_SECONDS=30` + 启动预热，别把冷启动当故障。
 
+9. **pymilvus 3.x 的 BM25 / hybrid API 有三个反直觉点**（ch04 实测）：
+   - `IndexParams` 在 `pymilvus` 顶层导出，别去 `pymilvus.orm` 里找；
+   - `schema.functions` 是 **dict**（key 是函数名），不是 list；
+   - `RRFRanker` 没有公开的 `.k` 属性，想断言常数只能看构造参数或行为。
+
+10. **重排模型是本进程内的 CrossEncoder，不是 Ollama。** 模型目录由
+    `RERANK_MODEL_PATH` 指定（本项目在 `D:\MewHelp-Reranker\models\...`），
+    目录为空/不存在就抛 `RagConfigError`，**不会退化**。GPU 推理必须
+    `asyncio.to_thread` + 锁，否则一次重排卡死整个事件循环。
+
+11. **`query_faq` 的工具超时是 15s，且 `max_retries=0`。** 一次调用里含改写 +
+    嵌入冷启动 + 混合检索 + 重排 + 自评；重试会把 15s 翻倍，还可能重复写
+    低置信度池。超时按故障回灌，不重试。
+
+12. **`get_collection_stats` 的 `row_count` 会滞后。** `upsert` 后不 flush 时
+    仍报旧值（实测 MySQL 73 条、stats 报 30）；核对条数用
+    `query(filter="id >= 0", output_fields=["id"])` 或直接查 MySQL。
+
+13. **`knowledge_chunks` 的状态列叫 `vectorize_status`，不叫 `status`。**
+    写 SQL 核对构建结果时别想当然。
+
 ## 测试约定
 
 - `pytest`，配置在 `pyproject.toml` 的 `[tool.pytest.ini_options]`，`testpaths = ["tests"]`。
@@ -344,7 +447,15 @@ lifespan 启动时预热嵌入（失败只 warning，不阻断起服务）；关
 | `create_ticket` 用 `contextvars.ContextVar` 拿 `conversation_id` | 见上「工具形参」——它是隐式上下文，不是模型该填的参数 |
 | **ch03 不改 `query_faq` 的契约** | 模型看到的签名、返回格式、`ToolNotFound` 语义都不变，只换内部检索实现 |
 | **MySQL 是知识库唯一权威，Milvus 只存 id + vector** | 删集合重建不碰正文；`pending → done` 状态机让中断续做天然幂等 |
-| **dense 单路 + 灰色区间 LLM 判定** | 实测绝对阈值不可分（正例最低 0.6646 < 负例最高 0.6798）；判定只在 `[0.5, 0.8)` 花一次调用，失败 fail-open，不是第二条召回路径 |
+| **ch03 的 dense 单路 + 灰色区间判定已被 ch04 取代** | ch03 实测绝对阈值不可分（正例最低 0.6646 < 负例最高 0.6798）；ch04 改为 hybrid + rerank + 自评，`filter_relevant` 与两个 judge 阈值一并退役 |
+| **ch04 用 dense + BM25 双路 RRF，不押单路** | 型号/参数类问题靠 BM25 词面命中，口语问题靠 dense 语义；RRF 不需要给两路分数做归一化 |
+| **重排是本进程 CrossEncoder，不走 Ollama/API** | Ollama 实测不支持 rerank；本地 `bge-reranker-v2-m3` + CUDA 延迟最低，目录缺失时显式报错而不是静默退化 |
+| **`RAG_RERANK_MIN_SCORE=0`，证据是否够交给自评** | 2026-11-18 最终标定正例最低 0.0378 < 负例最高 0.1385，分数不可分；任何正阈值都会误杀正例 |
+| **引用编号只对本轮检索到的 chunk 有效** | `build_citations` 按头尾最相关排序并编号，页面上 `[n]` 映射回 `section_path/question/answer`；越界编号不渲染成按钮 |
+| **`ToolNotFound` 与 `ToolRefusal` 分开** | 前者是「查了没有」，后者是「有候选但证据不足」；两者都不重试、不落工具轨迹，但拒答文案与低置信度池来源不同 |
+| **低置信度入池是尽力而为** | 写池有 2s 超时，失败只 warning；不能因为池子写不进去就把「明确拒答」变成「工具故障」 |
+| **反馈只存浏览器 localStorage** | 本章明确不做后端反馈采集；`mew.feedback.v1` 最多 200 条，不上传 |
+| **知识库扩容后要校正评估负例** | 2026-11-11 新增 product-faq 覆盖了「优惠券」，原 D04 因此换成「以旧换新」；负例题面词必须继续全库缺席 |
 | **嵌入文本 = `category + questions + answer`** | 只有这三段进向量；改它等于重建全部向量，其余元数据只入库 |
 | **挖掘不自动入库** | 暂存表先给人看，`kept` 项由下一次 `build_knowledge` 带进知识库 |
 

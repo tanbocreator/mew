@@ -139,6 +139,58 @@
   .chip.ok { border-style: solid; border-color: var(--line); color: var(--muted); }
   .chip.bad { border-style: solid; border-color: var(--danger); color: var(--danger); }
 
+  /* 引用编号：长在正文里的可点按钮。全局 button 是 46px 高的胶囊，
+     这里必须整体覆盖，否则一个 [1] 会把整行撑开。 */
+  .cite {
+    display: inline; height: auto; padding: 0 3px; margin: 0 1px;
+    font: inherit; font-weight: 700; line-height: 1.2; cursor: pointer;
+    color: var(--accent-deep); background: var(--bg-deep);
+    border: 1px solid var(--line); border-radius: 5px; box-shadow: none;
+    vertical-align: baseline;
+  }
+  .cite:hover:not(:disabled) { transform: none; box-shadow: none; border-color: var(--accent); }
+  .cite:active:not(:disabled) { transform: none; box-shadow: none; }
+  .cite.active { background: var(--accent); border-color: var(--accent-deep); color: #3E3018; }
+
+  /* 来源面板：正文之后、反馈之前。文字用 normal，别继承气泡的 pre-wrap。 */
+  .source-panel {
+    position: relative; margin-top: 10px; padding: 10px 12px;
+    border: 1.5px solid var(--line); border-radius: 12px;
+    background: var(--bg-deep); color: var(--text);
+    font-size: 13px; line-height: 1.6; white-space: normal;
+  }
+  .source-row { display: flex; gap: 7px; }
+  .source-label { flex: none; color: var(--muted); }
+  .source-value { min-width: 0; word-break: break-word; }
+  .source-close {
+    position: absolute; top: 5px; right: 7px;
+    width: 24px; height: 24px; padding: 0; border: none; border-radius: 50%;
+    background: transparent; color: var(--muted); box-shadow: none;
+    font-size: 17px; line-height: 1; font-weight: 400;
+  }
+  .source-close:hover:not(:disabled) { color: var(--danger); background: var(--panel); transform: none; box-shadow: none; }
+  .source-close:active:not(:disabled) { transform: none; box-shadow: none; }
+
+  /* 反馈条：只在回答结束后出现；点过就锁死，避免同一条答案被反复计数。 */
+  .feedback {
+    display: flex; align-items: center; gap: 8px;
+    margin-top: 10px; padding-top: 8px;
+    border-top: 1px dashed var(--line);
+    white-space: normal; font-size: 12px; color: var(--muted);
+  }
+  .feedback button {
+    height: 28px; padding: 0 10px; font-size: 12px; font-weight: 600;
+    background: var(--bg); color: var(--muted);
+    border: 1.5px solid var(--line); border-radius: 999px; box-shadow: none;
+  }
+  .feedback button:hover:not(:disabled) { transform: none; box-shadow: none; color: var(--accent-deep); border-color: var(--accent); }
+  .feedback button:active:not(:disabled) { transform: none; box-shadow: none; }
+  .feedback button.active {
+    background: var(--accent); border-color: var(--accent-deep); color: #3E3018;
+  }
+  .feedback button:disabled { transform: none; box-shadow: none; opacity: .55; }
+  .feedback-done { color: var(--accent-deep); font-weight: 700; }
+
   footer {
     padding: 12px 20px 18px; background: var(--panel);
     border-top: 2px solid var(--line);
@@ -311,8 +363,9 @@ function toolChip(name) {
 /**
  * 收到 tool_end：把徽章定下来。
  *
- * 三种结局分开说，因为对用户的意味不同：跑成了是"查到了"；没查到是
- * "库里确实没有"（不是故障，不标红）；失败才是"这次没查成"。
+ * 四种结局分开说，因为对用户的意味不同：跑成了是"查到了"；没查到是
+ * "库里确实没有"；证据不足是"有候选但不敢拿它回答"；失败才是"这次没查成"。
+ * 后两者都不是故障，不标红。
  */
 function settleChip(chip, payload) {
   if (!chip) return;                       // 没等到 start 的 end：不该发生，但别让页面炸
@@ -320,6 +373,9 @@ function settleChip(chip, payload) {
   if (!payload.ok) {
     chip.className = "chip bad";
     chip.textContent = label + " · 失败";
+  } else if (payload.refused) {
+    chip.className = "chip";
+    chip.textContent = label + " · 证据不足";
   } else if (payload.not_found) {
     chip.className = "chip";
     chip.textContent = label + " · 没查到";
@@ -328,6 +384,203 @@ function settleChip(chip, payload) {
     chip.textContent = label + " · 已完成";
   }
   log.scrollTop = log.scrollHeight;
+}
+
+// ── 引用、来源面板与本地反馈 ───────────────────────────────────────────
+
+const FEEDBACK_KEY = "mew.feedback.v1";
+
+/** 读反馈台账。坏数据 / 隐私模式下一律当空，绝不让页面因为本地存储炸掉。 */
+function readFeedback() {
+  try {
+    const raw = localStorage.getItem(FEEDBACK_KEY);
+    const list = raw ? JSON.parse(raw) : [];
+    return Array.isArray(list) ? list : [];
+  } catch {
+    return [];
+  }
+}
+
+function findFeedback(turnId) {
+  return readFeedback().find((item) => item && item.turn_id === turnId) || null;
+}
+
+/** 追加一条反馈，只保留最近 200 条；不发网络请求，纯前端。 */
+function saveFeedback(turn, rating) {
+  try {
+    const list = readFeedback();
+    list.push({
+      session_id: sessionId,
+      turn_id: turn.turnId,
+      user_id: userId,
+      question: turn.question,
+      answer: turn.text,
+      rating,
+      citations: (turn.citations || []).map((c) => ({
+        n: c.n,
+        chunk_id: c.chunk_id,
+        section_path: c.section_path || null,
+      })),
+      created_at: new Date().toISOString(),
+    });
+    while (list.length > 200) list.shift();
+    localStorage.setItem(FEEDBACK_KEY, JSON.stringify(list));
+  } catch {
+    // 本地存储不可用（配额 / 隐私模式）就算了，不能因此打断聊天。
+  }
+}
+
+function clearCiteActive(bubble) {
+  for (const btn of bubble.querySelectorAll(".cite")) btn.classList.remove("active");
+}
+
+function markCiteActive(bubble, n) {
+  for (const btn of bubble.querySelectorAll(".cite")) {
+    if (btn.dataset.n === String(n)) btn.classList.add("active");
+  }
+}
+
+function sourceRow(label, value) {
+  const row = document.createElement("div");
+  row.className = "source-row";
+  const name = document.createElement("span");
+  name.className = "source-label";
+  name.textContent = label;
+  const text = document.createElement("span");
+  text.className = "source-value";
+  text.textContent = value;
+  row.appendChild(name);
+  row.appendChild(text);
+  return row;
+}
+
+/** 打开 / 关闭来源面板；同一个编号再点一次就是关闭。 */
+function toggleSource(bubble, n, citation) {
+  const existing = bubble.querySelector(".source-panel");
+  if (existing && existing.dataset.n === String(n)) {
+    existing.remove();
+    clearCiteActive(bubble);
+    return;
+  }
+  if (existing) existing.remove();
+  clearCiteActive(bubble);
+  markCiteActive(bubble, n);
+
+  const panel = document.createElement("div");
+  panel.className = "source-panel";
+  panel.dataset.n = String(n);
+
+  const close = document.createElement("button");
+  close.type = "button";
+  close.className = "source-close";
+  close.textContent = "×";
+  close.title = "关闭来源";
+  close.addEventListener("click", () => {
+    panel.remove();
+    clearCiteActive(bubble);
+  });
+  panel.appendChild(close);
+
+  panel.appendChild(sourceRow("章节", citation.section_path || "—"));
+  panel.appendChild(sourceRow("问", citation.question || "—"));
+  panel.appendChild(sourceRow("答", citation.answer || "—"));
+
+  const feedback = bubble.querySelector(".feedback");
+  if (feedback) bubble.insertBefore(panel, feedback);
+  else bubble.appendChild(panel);
+  follow();
+}
+
+/**
+ * 把完整回答重新铺进气泡：只把 `1 <= n <= citations.length` 的 `[n]` / `【n】`
+ * 换成按钮，越界编号原样留在文字里。流式期间 token 可能把 `[1]` 拆成三段，
+ * 所以这一步必须等 `done` 拿到完整 `turn.text` 再做。
+ */
+function appendWithCitations(el, text, citations, onClick) {
+  const pattern = /(\[\d+\]|【\d+】)/g;
+  let last = 0;
+  let match;
+  while ((match = pattern.exec(text)) !== null) {
+    const n = Number(match[0].replace(/\D/g, ""));
+    if (!Number.isInteger(n) || n < 1 || n > citations.length) continue;
+    if (match.index > last) {
+      el.appendChild(document.createTextNode(text.slice(last, match.index)));
+    }
+    const cite = document.createElement("button");
+    cite.type = "button";
+    cite.className = "cite";
+    cite.dataset.n = String(n);
+    cite.textContent = match[0];
+    const source = citations[n - 1];
+    cite.title = (source && (source.section_path || source.question)) || "来源";
+    cite.addEventListener("click", () => onClick(n));
+    el.appendChild(cite);
+    last = match.index + match[0].length;
+  }
+  if (last < text.length) {
+    el.appendChild(document.createTextNode(text.slice(last)));
+  }
+}
+
+function feedbackButton(label) {
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.textContent = label;
+  return btn;
+}
+
+/** 回答结束后的 👍/👎；点一次就两个都锁死，并显示「已反馈」。 */
+function addFeedback(bubble, turn) {
+  const row = document.createElement("div");
+  row.className = "feedback";
+  const up = feedbackButton("👍 有帮助");
+  const down = feedbackButton("👎 没帮助");
+  const done = document.createElement("span");
+  done.className = "feedback-done";
+  done.textContent = "已反馈";
+  row.appendChild(up);
+  row.appendChild(down);
+  row.appendChild(done);
+  bubble.appendChild(row);
+
+  const saved = findFeedback(turn.turnId);
+  let locked = Boolean(saved);
+  const lock = (rating) => {
+    up.disabled = true;
+    down.disabled = true;
+    up.classList.remove("active");
+    down.classList.remove("active");
+    (rating === "up" ? up : down).classList.add("active");
+    done.style.display = "inline";
+  };
+  if (saved) lock(saved.rating);
+  else done.style.display = "none";
+
+  up.addEventListener("click", () => {
+    if (locked) return;
+    locked = true;
+    saveFeedback(turn, "up");
+    lock("up");
+  });
+  down.addEventListener("click", () => {
+    if (locked) return;
+    locked = true;
+    saveFeedback(turn, "down");
+    lock("down");
+  });
+}
+
+/** `done` 到达后重绘：文字 + 引用按钮 + 反馈条。 */
+function renderAnswer(turn) {
+  turn.caret.remove();
+  const bubble = turn.el;
+  const citations = Array.isArray(turn.citations) ? turn.citations : [];
+  bubble.replaceChildren();
+  appendWithCitations(bubble, turn.text, citations, (n) => {
+    toggleSource(bubble, n, citations[n - 1] || {});
+  });
+  if (turn.text.trim()) addFeedback(bubble, turn);
+  follow();
 }
 
 /**
@@ -363,7 +616,18 @@ function handle(event, data, turn) {
     // 逐 token 追加——这就是流式的可见证据。
     // 必须用 appendChild(文本节点) 而不是 `textContent +=`：后者会整体
     // 替换子节点，把光标连同已渲染的文字一起销毁，长回复看上去就像卡住了。
+    turn.text += payload.text;
     turn.el.appendChild(document.createTextNode(payload.text));
+  } else if (event === "citations") {
+    // 引用快照先收着，等 done 拿到完整回答再统一把 [n] 换成按钮。
+    turn.citations = Array.isArray(payload.items) ? payload.items : [];
+    return;                                // 引用事件不碰光标
+  } else if (event === "done") {
+    // 回答到此完整：重绘文字、挂引用按钮和反馈条。出错轮不重绘，
+    // 免得把已经显示的错误信息擦掉。
+    turn.renderedDone = true;
+    if (!turn.errored) renderAnswer(turn);
+    return;
   } else if (event === "tool_start") {
     // 模型已经决定去查了，"正在打字"到此为止——再转下去是在骗人。
     if (turn.thinking.isConnected) turn.thinking.remove();
@@ -376,6 +640,7 @@ function handle(event, data, turn) {
     follow();
     return;
   } else if (event === "error") {
+    turn.errored = true;
     turn.el.classList.add("error");
     const lead = turn.el.textContent ? "\n" : "";
     turn.el.appendChild(document.createTextNode(lead + "出错了：" + payload.message));
@@ -409,8 +674,20 @@ async function send() {
   log.scrollTop = log.scrollHeight;
 
   // 这一轮的界面状态打包传下去。做成对象而不是继续加形参：feed/handle
-  // 已经要拿气泡、光标、thinking、徽章四样东西，再过一版就没法看了。
-  const turn = { el: replyEl, caret, thinking, chip: null };
+  // 已经要拿气泡、光标、thinking、徽章、完整文本、引用六样东西，
+  // 再过一版就没法看了。
+  const turn = {
+    el: replyEl,
+    caret,
+    thinking,
+    chip: null,
+    text: "",
+    citations: null,
+    renderedDone: false,
+    errored: false,
+    question: text,
+    turnId: crypto.randomUUID(),
+  };
 
   try {
     const resp = await fetch("/api/chat", {
@@ -442,6 +719,7 @@ async function send() {
     }
     feed(buffer + "\n\n", turn);  // 收尾：把残余当完整帧再喂一次
   } catch (err) {
+    turn.errored = true;
     replyEl.classList.add("error");
     replyEl.textContent += (replyEl.textContent ? "\n" : "") + "连接中断：" + err.message;
     restore(text);
