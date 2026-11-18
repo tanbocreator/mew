@@ -66,7 +66,7 @@ def test_rag_settings_defaults():
         "rag_fusion_top_k": 50,
         "rag_rerank_top_n": 10,
         "rag_rrf_k": 60,
-        "rag_rerank_min_score": 0.3,
+        "rag_rerank_min_score": 0.0,
         "rag_rewrite_timeout_seconds": 3,
         "rag_self_check_timeout_seconds": 3,
         "rag_pool_timeout_seconds": 2,
