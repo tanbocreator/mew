@@ -17,5 +17,8 @@ __pycache__/
 eval/results/
 eval/.cache/
 
+# ch05 LangGraph 检查点（本地状态，不进 git）
+data/
+
 # 子代理执行计划的临时工作区（ledger / 任务简报 / 评审包）
 .superpowers/

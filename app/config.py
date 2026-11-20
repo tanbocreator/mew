@@ -144,5 +144,19 @@ class Settings(BaseSettings):
     # 内存版的历史本来就有上限，全量读回等于把这个上限搬到了 DB 侧。
     history_read_limit: int = 40
 
+    # ── ch05 LangGraph 编排 ──
+    # 检查点落本地 SQLite；MySQL 仍是消息审计与业务事实源。目录不可写
+    # 直接报错，不静默退回内存——那会让「重启后状态没了」变成线上偶发。
+    checkpoint_db_path: str = "data/checkpoints.sqlite"
+    # Agent 的三层停止/预算：步数、循环内累计 token（近似值）、单次输出。
+    # 单步工具数上限防止模型一次吐一长串调用把一轮拖成很多次 IO。
+    agent_max_steps: int = 5
+    agent_token_budget: int = 12000
+    agent_max_output_tokens: int = 1024
+    agent_max_tool_calls_per_step: int = 4
+    # 意图识别只做一次轻量结构化调用；超过 5s 就 fail-open 到售后，
+    # 不让分类器把用户卡在入口。
+    intent_timeout_seconds: float = 5
+
 
 settings = Settings()
