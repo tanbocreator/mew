@@ -436,6 +436,7 @@ class IntentClassification(BaseModel):
   ```python
   {
       "reply": COMPLAINT_REPLY,
+      "messages": [AIMessage(COMPLAINT_REPLY)],   # 检查点里也要有这一轮的回答
       "actions": [
           {"id": "transfer_human", "label": "转人工"},
           {"id": "create_ticket", "label": "建工单", "ticket_type": "投诉"},
@@ -453,6 +454,7 @@ class IntentClassification(BaseModel):
 - 返回固定 `CHITCHAT_REPLY`：
   > 您好呀，我是客服小猫～我主要负责订单、物流、退换货和售后咨询，
   > 您遇到什么问题可以告诉我。
+- 返回 `{"reply": CHITCHAT_REPLY, "messages": [AIMessage(CHITCHAT_REPLY)]}`；
 - 单测用「一被调用就抛异常」的假模型断言这条路径零模型调用。
 
 ### 6.8 `fallback_reply`
@@ -462,6 +464,9 @@ class IntentClassification(BaseModel):
 - `gate_status == "error"` → `RETRIEVAL_ERROR_REPLY`：
   > 抱歉，知识库暂时不可用，我没法确认这个问题的准确答案。请稍后再试，
   > 或联系人工客服。
+- 返回 `{"reply": <选中的文案>, "messages": [AIMessage(<选中的文案>)]}`：
+  固定出口也必须把回答追加进检查点，否则下一轮的 `sanitize_messages` 会把
+  这一轮当成「只有 user、没有回答的半轮」丢掉。
 - 两者都不给 `actions`；页面文案里已经建议人工，但按钮只由投诉/Agent 决定。
 
 ### 6.9 `finalize_log`
