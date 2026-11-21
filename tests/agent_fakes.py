@@ -6,6 +6,8 @@
 
 from typing import Any, Awaitable, Callable
 
+from langchain_core.messages import AIMessageChunk, BaseMessage
+
 from app.agent.deps import AgentDeps
 from app.agent.state import Intent
 from app.prompts.intent import IntentClassification
@@ -68,3 +70,94 @@ def make_deps(
         assess=assess or _assess_ok,
         record_low_confidence=record_low_confidence or _record_ok,
     )
+
+
+class ScriptedChatModel:
+    """按脚本逐轮吐 chunk 的假模型；每次 astream 消费一份脚本。
+
+    chunk 必须是真实的 `AIMessageChunk`，工具调用按真上游的分片形状吐：
+    第一片带 name/id，后续片 name=None/id=None、args 为字符串碎片。
+    """
+
+    def __init__(self, scripts: list[list[AIMessageChunk]]):
+        self.scripts = list(scripts)
+        self.received: list[list[BaseMessage]] = []
+        self.bindings: list[list] = []
+
+    def bind_tools(self, tools, **kwargs):
+        self.bindings.append(list(tools))
+        return self
+
+    async def astream(self, messages, **kwargs):
+        self.received.append(list(messages))
+        if not self.scripts:
+            raise AssertionError("ScriptedChatModel 没有更多脚本了")
+        for chunk in self.scripts.pop(0):
+            yield chunk
+
+
+def text_chunks(text: str) -> list[AIMessageChunk]:
+    return [AIMessageChunk(content=text)]
+
+
+def call_chunks(*calls: tuple[str, str, str], preamble: str = ""):
+    """构造一次带工具调用的流式回合。
+
+    calls 是 `(name, args_json, call_id)`；args 按 4 字符切片，保证累加逻辑
+    真的被多片驱动，而不是单 chunk 的巧合。
+    """
+
+    chunks: list[AIMessageChunk] = []
+    if preamble:
+        chunks.append(AIMessageChunk(content=preamble))
+
+    for index, (name, args, call_id) in enumerate(calls):
+        pieces = [args[i : i + 4] for i in range(0, len(args), 4)] or [""]
+        chunks.append(
+            AIMessageChunk(
+                content="",
+                tool_call_chunks=[
+                    {
+                        "name": name,
+                        "args": pieces[0],
+                        "id": call_id,
+                        "index": index,
+                        "type": "tool_call_chunk",
+                    }
+                ],
+            )
+        )
+        for piece in pieces[1:]:
+            chunks.append(
+                AIMessageChunk(
+                    content="",
+                    tool_call_chunks=[
+                        {
+                            "name": None,
+                            "args": piece,
+                            "id": None,
+                            "index": index,
+                            "type": "tool_call_chunk",
+                        }
+                    ],
+                )
+            )
+    return chunks
+
+
+def invalid_call_chunks(name: str = "query_order", call_id: str = "bad"):
+    """参数不是 JSON 对象的非法工具调用（会进 invalid_tool_calls）。"""
+    return [
+        AIMessageChunk(
+            content="",
+            tool_call_chunks=[
+                {
+                    "name": name,
+                    "args": "null",
+                    "id": call_id,
+                    "index": 0,
+                    "type": "tool_call_chunk",
+                }
+            ],
+        )
+    ]

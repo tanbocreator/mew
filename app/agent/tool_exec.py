@@ -1,0 +1,120 @@
+"""Agent 一侧的工具执行外壳。
+
+与 ch02 的 `routers/chat.py::_execute_tool` 同语义：未知工具回一句人话、
+`query_faq` 用更长的 RAG 超时且不重试、两个 contextvar 在 finally 里还原。
+搬到这里是为了让路由不再认识工具，也让 ReAct 循环可以被单测直接驱动。
+
+`build_trace_rows` 决定哪些调用进 MySQL：`suggest_actions` 是纯 UI 通道，
+不落；`not_found/refused` 那对不落（用户 2026-10-19 的规矩）；故障照写。
+assistant 行的 `tool_calls` 只保留真正落地的调用，保证 tool_call_id 闭合。
+"""
+
+import json
+import logging
+from collections.abc import Sequence
+
+from langchain_core.messages import AIMessage
+
+from app.agent.tools import AGENT_TOOLS_BY_NAME
+from app.config import settings
+from app.repositories.messages import MessageRow
+from app.tools.runner import (
+    ToolOutcome,
+    TurnArtifacts,
+    current_conversation_id,
+    current_turn_artifacts,
+    run_tool,
+    set_current_conversation,
+)
+
+logger = logging.getLogger(__name__)
+
+
+def wire_tool_call(call: dict) -> dict:
+    """LangChain tool_call → 落库用的 OpenAI 线格式（arguments 是字符串）。"""
+    return {
+        "id": call["id"],
+        "type": "function",
+        "function": {
+            "name": call["name"],
+            "arguments": json.dumps(call["args"], ensure_ascii=False),
+        },
+    }
+
+
+async def execute_tool(
+    tool_call: dict, conversation_id: int, artifacts: TurnArtifacts
+) -> ToolOutcome:
+    """执行一个调用；未知工具、超时、参数错误都变成 `ToolOutcome`。"""
+    tool = AGENT_TOOLS_BY_NAME.get(tool_call["name"])
+    if tool is None:
+        return ToolOutcome(
+            tool_call_id=tool_call.get("id") or "",
+            name=tool_call["name"],
+            ok=False,
+            content=(
+                f"没有名为 {tool_call['name']} 的工具。"
+                f"可用的工具是：{'、'.join(AGENT_TOOLS_BY_NAME)}。"
+            ),
+            elapsed_ms=0,
+        )
+
+    conversation_token = set_current_conversation(conversation_id)
+    artifacts_token = current_turn_artifacts.set(artifacts)
+    try:
+        if tool_call["name"] == "query_faq":
+            return await run_tool(
+                tool,
+                tool_call,
+                timeout_seconds=settings.rag_tool_timeout_seconds,
+                max_retries=0,
+            )
+        return await run_tool(tool, tool_call)
+    finally:
+        current_turn_artifacts.reset(artifacts_token)
+        current_conversation_id.reset(conversation_token)
+
+
+def build_trace_rows(
+    conversation_id: int,
+    ai_message: AIMessage,
+    outcomes: Sequence[ToolOutcome],
+) -> list[MessageRow]:
+    """把一次工具回合变成可落库的 `assistant(tool_calls)` + `tool` 行。
+
+    过滤规则见模块 docstring。一个可用调用都没有就返回空列表——整对不落，
+    不留悬空 tool_call。
+    """
+    usable = [
+        outcome
+        for outcome in outcomes
+        if outcome.name != "suggest_actions"
+        and not outcome.not_found
+        and not outcome.refused
+    ]
+    if not usable:
+        return []
+
+    usable_ids = {outcome.tool_call_id for outcome in usable}
+    calls = [
+        wire_tool_call(call)
+        for call in ai_message.tool_calls
+        if call["id"] in usable_ids
+    ]
+    if not calls:
+        return []
+
+    rows = [
+        MessageRow(
+            conversation_id,
+            "assistant",
+            ai_message.text or None,
+            calls,
+            None,
+        )
+    ]
+    rows.extend(
+        MessageRow(conversation_id, "tool", outcome.content, None, outcome.tool_call_id)
+        for outcome in usable
+    )
+    return rows

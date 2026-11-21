@@ -29,6 +29,7 @@ from app.prompts.workflow import (
     RETRIEVAL_ERROR_REPLY,
     complaint_actions,
 )
+from app.agent.react import run_react_loop
 from app.rag.evidence import build_citations, render_evidence
 from app.rag.gate import EvidenceDecision
 from app.rag.retrieval import RetrievedChunk
@@ -110,6 +111,11 @@ class Nodes:
 
         self._stage("route_by_intent", turn=turn, intent=intent, exit=route)
         return update
+
+    async def agent(self, state: ChatState) -> dict:
+        """主力 Agent：节点内部手写 ReAct 循环。"""
+        self._stage("agent", turn=state.get("turn_id"))
+        return await run_react_loop(self._deps, state, self._emit)
 
     async def retrieve_knowledge(self, state: ChatState) -> dict:
         """知识类强制检索；故障与「没命中」分开记。"""
