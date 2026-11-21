@@ -99,21 +99,28 @@ async def e2e() -> bool:
     answer = "".join(data["text"] for name, data in events if name == "token")
     starts = [data for name, data in events if name == "tool_start"]
     ends = [data for name, data in events if name == "tool_end"]
+    stages = [data.get("node") for name, data in events if name == "stage"]
 
     print(f"事件序列：{seq}")
     print(f"客服：{answer or '（空）'}")
 
-    if not starts:
+    # ch05 起知识类先强制预检索；query_faq 工具徽章不再是必要条件。
+    if "retrieve_knowledge" not in stages and not starts:
         print(
-            "  模型没有调用检索工具，可能先反问了。"
-            "按 spec §9.3 检查 System Prompt 与工具描述后重跑；"
-            "本脚本不自动改 Prompt。"
+            "  既没有强制检索节点，也没有 query_faq 工具徽章。"
+            "按 spec §6.4 检查意图分流与检索依赖后重跑；本脚本不自动改 Prompt。"
         )
-        failures.append("e2e 没有 tool_start")
+        failures.append("e2e 没有走到检索")
         return False
 
-    check("tool_start 调用的是 query_faq", starts[0]["name"] == "query_faq")
-    check("tool_end 成功且不是 not_found", bool(ends) and ends[0]["ok"] is True and ends[0]["not_found"] is False)
+    if starts:
+        check("tool_start 调用的是 query_faq", starts[0]["name"] == "query_faq")
+        check(
+            "tool_end 成功且不是 not_found",
+            bool(ends) and ends[0]["ok"] is True and ends[0]["not_found"] is False,
+        )
+    else:
+        check("强制检索节点被走到", "retrieve_knowledge" in stages)
     check("回答同时含 99 与 10", "99" in answer and "10" in answer)
     check("正常结束（有 done、没有 error）", "done" in seq and "error" not in seq)
 
