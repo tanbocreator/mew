@@ -69,3 +69,38 @@ def langgraph_emit(event: dict) -> None:
         writer(event)
     except Exception:
         logger.debug("custom stream 写入失败，忽略事件 %r", event, exc_info=True)
+
+
+def default_deps(model: BaseChatModel) -> AgentDeps:
+    """生产装配。
+
+    RAG 相关 import 放在函数内：`app.rag.retrieval` 会带出 Milvus / 重排
+    客户端，单测只想要 `AgentDeps` 时不该被迫加载它们。
+    """
+    from app.config import settings
+    from app.rag.gate import assess_evidence
+    from app.rag.low_confidence import record_low_confidence
+    from app.rag.query_understanding import build_query_plan
+    from app.rag.retrieval import Strategy, retrieve as rag_retrieve
+
+    async def retrieve(question: str) -> list[RetrievedChunk]:
+        plan = await build_query_plan(question)
+        return await rag_retrieve(
+            question,
+            strategy=Strategy.HYBRID_RERANK,
+            top_k=settings.rag_rerank_top_n,
+            plan=plan,
+        )
+
+    async def assess(
+        question: str, hits: Sequence[RetrievedChunk]
+    ) -> EvidenceDecision:
+        return await assess_evidence(question, hits)
+
+    return AgentDeps(
+        model=model,
+        classify_intent=default_classify_intent(model),
+        retrieve=retrieve,
+        assess=assess,
+        record_low_confidence=record_low_confidence,
+    )
