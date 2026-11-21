@@ -116,8 +116,14 @@ async def test_two_turns_share_checkpoint_messages(
 async def test_two_sessions_are_independent(
     client, write_queue, sqlite_session_factory
 ):
-    await client.post("/api/chat", json=_body(session_id="a", message="订单 1 的物流"))
-    await client.post("/api/chat", json=_body(session_id="b", message="订单 2 的物流"))
+    first = await client.post(
+        "/api/chat", json=_body(session_id="a", message="订单 1 的物流")
+    )
+    second = await client.post(
+        "/api/chat", json=_body(session_id="b", message="订单 2 的物流")
+    )
+    assert first.status_code == 200, first.text
+    assert second.status_code == 200, second.text
     await flush(write_queue)
 
     assert await conversation_count(sqlite_session_factory) == 2

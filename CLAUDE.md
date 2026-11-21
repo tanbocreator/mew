@@ -13,12 +13,14 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 | **ch02** | **Function Calling 工具链**：四张表落库 + 五个工具 + 单轮工具链编排 | ✅ **已完成**（12 个任务 + 评审修复） |
 | **ch03** | **RAG 知识库**：Markdown 切块 + 对话挖掘 + MySQL/Milvus 双写 + 稠密检索 + 灰色区间判定 | ✅ **已完成**（15 个任务 + 评审修复） |
 | **ch04** | **混合检索与重排**：BM25 + dense + RRF + bge-reranker-v2-m3 + 引用/拒答 + 四策略评估 | ✅ **已完成**（20 个任务 + 整分支评审） |
-| ch05+ | Agent 循环 / Langfuse | 未开始 |
+| **ch05** | **LangGraph Workflow + 主力 ReAct Agent**：七类意图四出口 + 强制检索/证据闸 + 多步工具循环 + AsyncSqliteSaver + 转人工/建工单 | ✅ **已完成**（12 个任务 + 真实验收） |
+| ch06+ | Langfuse / 可观测 / 指代消解正式版 | 未开始 |
 
 ### 分支现状（仓库**没有配置远程**）
 
 ```
 main                     ← 真身：ch01 + ch02 + ch03 + ch04 全部实现
+ch05-langgraph-workflow  ← ch05 实现分支（合并进 main 后删除）
 ch01-pure-conversation   ← 历史台阶（ch01 实现 + 误带的 ch02 spec），不再用
 ```
 
@@ -37,7 +39,9 @@ ch01-pure-conversation   ← 历史台阶（ch01 实现 + 误带的 ch02 spec）
 | `docs/superpowers/plans/2026-10-23-ch03-rag.md` | 15 个任务的实施计划 |
 | `docs/superpowers/specs/2026-10-29-ch04-hybrid-rerank-design.md` | ch04 混合检索 / 重排 / 引用拒答 / 评估 spec，**ch04 冲突时以它为准** |
 | `docs/superpowers/plans/2026-10-29-ch04-hybrid-rerank.md` | 20 个任务的实施计划 |
-| `dev-notes/ch01.md` · `dev-notes/ch02.md` · `dev-notes/ch03.md` · `dev-notes/ch04.md` | 逐阶段开发留痕，翻车与返工都在里面，**排查问题先看它** |
+| `docs/superpowers/specs/2026-11-20-ch05-langgraph-workflow-design.md` | ch05 Workflow / ReAct Agent / 检查点 / 双动作 spec，**ch05 冲突时以它为准** |
+| `docs/superpowers/plans/2026-11-20-ch05-langgraph-workflow.md` | 12 个任务的实施计划 |
+| `dev-notes/ch01.md` · `dev-notes/ch02.md` · `dev-notes/ch03.md` · `dev-notes/ch04.md` · `dev-notes/ch05.md` | 逐阶段开发留痕，翻车与返工都在里面，**排查问题先看它** |
 
 ## 常用命令
 
@@ -45,7 +49,7 @@ ch01-pure-conversation   ← 历史台阶（ch01 实现 + 误带的 ch02 spec）
 uv sync                                  # 装依赖（Python 3.12，uv 非打包布局）
 uv run uvicorn app.main:app --reload     # 起服务；聊天页在 http://localhost:8000/
 
-uv run pytest -q                         # 全部单测，347 个，不碰真实上游、不碰真库
+uv run pytest -q                         # 全部单测，388 个，不碰真实上游、不碰真库
 uv run pytest tests/test_db.py -q        # 单个文件
 uv run pytest 'tests/test_db.py::test_name' -q   # 单条用例
 
@@ -69,6 +73,10 @@ uv run python -m scripts.build_knowledge --vectorize-only   # 只补 pending
 uv run python -m scripts.build_knowledge --reset     # 破坏性，只能人手动跑
 uv run python -m scripts.mine_qa --limit 5 --batch-size 5   # 挖掘 QA 到暂存表
 
+# ch05 祛魅热身：不引 LangGraph 的裸 ReAct 循环
+uv run python -m scripts.bare_agent_loop --fake             # 零成本：订单→物流→收敛
+uv run python -m scripts.bare_agent_loop --message "订单 1001 的物流到哪了"  # 打真上游
+
 # 真实模型验收（会花钱打上游），都必须在仓库根目录用 -m 形式跑
 uv run python -m eval.run_extraction_eval   # 提取准确率，≥90% 才退出码 0
 uv run python -m eval.run_prompt_probe      # System Prompt 硬边界（关键词断言，需人复核）
@@ -79,8 +87,9 @@ uv run python -m eval.run_rag_eval --case e2e
 uv run python -m eval.run_rag_bench         # ch04 全部：标定 + 四策略检索 + 生成 + 负例
 uv run python -m eval.run_rag_bench --case calibrate-rerank   # 只打印重排分分布
 uv run python -m eval.run_rag_bench --case retrieval          # 只跑四策略检索
+uv run python -m eval.run_ch05_eval         # ch05 五条：强制检索/物流/投诉/闲聊/两步 ReAct
 
-uv run python -m <任何脚本>                 # ⚠️ 一律用 -m，见下「十三个坑」
+uv run python -m <任何脚本>                 # ⚠️ 一律用 -m，见下「十七个坑」
 ```
 
 **建库灌数据**（库在 Docker @192.168.172.130，口令只在本机 `.env`）：
@@ -96,7 +105,9 @@ mysql -h 192.168.172.130 -u root -p --default-character-set=utf8mb4 < sql/04_sch
 
 1. **技术栈定死**：Python 3.12 + FastAPI + LangChain + **SQLAlchemy 2.x 异步 / MySQL**，
    **单进程直连上游**，应用侧统一说 OpenAI 协议，地址 / 模型名 / 密钥全在 `.env`。
-   不用 LiteLLM、**不用 LangGraph、不用 `create_agent`**，不引任何中间网关。
+   不用 LiteLLM、**不用 `create_react_agent` / `create_agent`**，不引任何中间网关。
+   **LangGraph 的适用范围：ch01–ch04 不用；ch05 起用 LangGraph 做确定性骨架，
+   但 Agent 循环仍必须手写**（见 spec §4）。
    换 GPT / Claude / DeepSeek / Ollama **只改 `.env`，代码一行不动**——这是这套设计的前提。
 2. **涉及具体库、框架、API 的用法，先用 Context7 MCP 查最新官方文档再动手**，不要凭记忆写。
    版本对不上的 API 是返工重灾区（本项目已实测踩到 `fastapi.sse` 的用法差异）。
@@ -123,14 +134,17 @@ app/repositories/    ← 仓储层（conversations / messages / faq / tickets / 
 app/rag/             ← 切块 / 嵌入 / Milvus / 构建 / 挖掘 / 查询理解 / 混合检索 /
                         重排 / 证据闸门 / 引用 / 低置信度池 / 生命周期
    ↓
+app/agent/           ← ch05 LangGraph 编排：state / graph / nodes / react / tool_exec /
+                        streaming / runtime / deps / tools（五个工具 + suggest_actions）
 app/tools/           ← 工具层：注册表 + runner（重试/超时/not_found/refused）+ 五个工具
 app/write_queue.py   ← 响应开始后的写入队列（后台 worker 落库）
 app/llm.py           ← 模型工厂，把配置翻译成一个 ChatOpenAI
-app/prompts/         ← Prompt 模板（customer_service / extraction / qa_mining / rag）
+app/prompts/         ← Prompt 模板（customer_service / extraction / qa_mining / rag /
+                        intent / workflow）
 app/memory.py        ← 会话存储 + token 预算裁剪
 app/schemas.py       ← 请求体与提取结果模型
    ↓
-app/routers/         ← chat.py（SSE）/ extract.py
+app/routers/         ← chat.py（SSE 转发）/ extract.py / actions.py（建工单）
    ↓
 app/main.py          ← 只做装配：建 app、挂路由、异常处理器、静态页
 ```
@@ -333,6 +347,61 @@ Milvus 只存 id + vector，正文与元数据由 MySQL 回填；回填后**保�
 报告写到 `eval/reports/<date>-ch04-rag.md`，含四策略总表 / 分桶 / 难度 /
 生成 / 编造个案 / 验收结论 / 失败清单。
 
+### ch05 · LangGraph Workflow 与主力 ReAct Agent
+
+**21. 图骨架与状态** —— `app/agent/graph.py`、`state.py`
+
+一张 `StateGraph`：`resolve_coreference → classify_intent → route_by_intent`，
+按 `knowledge / business / complaint / chitchat` 四出口分流；知识类先
+`retrieve_knowledge → confidence_gate`，证据够才进 `agent`；`agent` 收敛
+后统一 `finalize_log`。`EXIT_BY_INTENT` 是常量，**分流不交给模型**。
+`ChatState.messages` 用 `add_messages`；未知意图/分类失败 fail-open 到售后。
+
+**22. 意图识别与固定出口** —— `app/agent/nodes.py`、`app/prompts/intent.py`
+
+`classify_intent` 一次 `with_structured_output` 判七类，5s 超时；失败
+fail-open。投诉、闲聊、弱证据三条固定出口**不调模型**，且都必须把
+`AIMessage` 追加进 `messages`——否则下一轮 `sanitize_messages` 会把这一轮
+当成没回答的半轮丢掉。
+
+**23. 知识检索与置信度闸** —— `retrieve_knowledge`、`confidence_gate`
+
+强制 `build_query_plan + retrieve(HYBRID_RERANK)`；`RetrievedChunk` 转 dict
+进检查点，闸门节点还原后调 `assess_evidence`。`not_found/refused` 写低置信度
+池；检索故障单独 `gate_status="error"`，不写池、不伪装成「没查到」；自评
+异常 fail-open 放行。
+
+**24. 主力 Agent** —— `app/agent/react.py`、`tool_exec.py`
+
+节点内手写 `bind_tools().astream()` 循环：流式 token、一步多工具、单步
+截断、非法调用按故障回灌、多步收敛。三层预算：`AGENT_MAX_STEPS` /
+`AGENT_TOKEN_BUDGET` / `AGENT_MAX_OUTPUT_TOKENS`，到顶回
+`AGENT_BUDGET_REPLY` + 转人工建议。工具轨迹由 `build_trace_rows` 生成：
+`not_found/refused` 剔除、故障保留、assistant 行的 `tool_calls` 只留落地调用。
+
+**25. `suggest_actions` 元工具** —— `app/agent/tools.py`
+
+不在 `ALL_TOOLS` 里，只对 Agent 可见。不查数据、不写库、不落工具轨迹；
+执行器拦截后推 `actions` 事件，让用户在页面上自己选「转人工 / 建工单」。
+
+**26. 流式路由与检查点** —— `app/agent/streaming.py`、`runtime.py`、
+`app/routers/chat.py`、`app/main.py`
+
+`stream_turn` 把 `custom/updates` 翻成 SSE：`token/tool_start/tool_end/
+citations/actions/stage`；`tool_trace` 是内部事件，收到就 `queue.enqueue` 并
+清空可见缓冲。`thread_id = conversation_id`，`AsyncSqliteSaver` 落
+`data/checkpoints.sqlite`；首轮种子只在检查点为空时灌 MySQL 历史，尾部残轮在
+`resolve_coreference` 用 `RemoveMessage` 修掉，`finalize_log` 按
+`HISTORY_READ_LIMIT` 瘦身。lifespan 关闭顺序：
+`drain → 关 RAG → 关检查点 → dispose`。
+
+**27. 建工单端点与前端双按钮** —— `app/routers/actions.py`、
+`static/index.html`
+
+`POST /api/actions/ticket` 按 `session_id` 重解析会话，写 `tickets` 并置
+`已转人工`；`max_retries=0`（建单非幂等），且**不写 messages**。转人工没有
+后端端点，纯前端模拟；两个按钮互不绑定，都不点就继续普通对话。
+
 ### 验收脚本各自验什么
 
 | 脚本 | 验什么 |
@@ -350,9 +419,9 @@ Milvus 只存 id + vector，正文与元数据由 MySQL 回填；回填后**保�
 | `eval.run_rag_bench --case calibrate-rerank` | 打印正/负例 top-1 重排分与建议阈值 |
 | `eval.run_rag_bench --case retrieval` | 四策略 × 40 题的 Recall/MRR 与分桶报告 |
 | `eval.run_rag_bench --case full` | 标定 + 检索 + 生成 + 负例 + 四条验收，退出码即结论 |
-| `uv run pytest -q` | 347 个单测，不打上游、不打真库 |
+| `uv run pytest -q` | 388 个单测，不打上游、不打真库 |
 
-## 十三个坑（都已踩过一次，别再踩）
+## 十七个坑（都已踩过一次，别再踩）
 
 1. **`fastapi.sse` 的两种用法只有一种对。**
    必须用装饰器形式 `@router.post(..., response_class=EventSourceResponse)` + async generator
@@ -411,6 +480,22 @@ Milvus 只存 id + vector，正文与元数据由 MySQL 回填；回填后**保�
 13. **`knowledge_chunks` 的状态列叫 `vectorize_status`，不叫 `status`。**
     写 SQL 核对构建结果时别想当然。
 
+14. **`AsyncSqliteSaver.from_conn_string(...)` 是 async context manager，
+    且会自动建表。** 不用显式 `setup()`；连接必须由 lifespan 的
+    `AsyncExitStack` 持有，关闭顺序在写队列 drain 与 RAG 关闭之后。
+    单测用 `InMemorySaver`，不落 `data/`。
+15. **`graph.astream(..., stream_mode=["custom","updates"], version="v2")`
+    的 chunk 是 `{"type": "...", "data": ...}`。** `custom` 的 `data` 是节点
+    `get_stream_writer()` 推的事件；`updates` 的 `data` 是 `{node: update}`。
+    非图环境里 `get_stream_writer()` 不能假设可用，必须 no-op 兜底。
+16. **检查点三条铁律：空才灌历史、尾部残轮先修、按条数瘦身。**
+    每轮都灌 MySQL 历史会让消息翻倍；进程死在工具执行后会留下悬空
+    `tool_call`，下一轮喂上游是协议违规；不瘦身则 SQLite 文件随会话无限长。
+    `thread_id` 用 `conversation_id`，不要用 `session_id`（重启即换）。
+17. **`suggest_actions` 不是业务工具，`create_ticket` 端点不能重试。**
+    元工具不进 `ALL_TOOLS`、不落 `tool_trace`、不推工具徽章；建单端点
+    `max_retries=0`，因为 `create_ticket` 非幂等，超时重试会重复建单。
+
 ## 测试约定
 
 - `pytest`，配置在 `pyproject.toml` 的 `[tool.pytest.ini_options]`，`testpaths = ["tests"]`。
@@ -457,6 +542,19 @@ Milvus 只存 id + vector，正文与元数据由 MySQL 回填；回填后**保�
 | **知识库扩容后要校正评估负例** | 2026-11-11 新增 product-faq 覆盖了「优惠券」，原 D04 因此换成「以旧换新」；负例题面词必须继续全库缺席 |
 | **嵌入文本 = `category + questions + answer`** | 只有这三段进向量；改它等于重建全部向量，其余元数据只入库 |
 | **挖掘不自动入库** | 暂存表先给人看，`kept` 项由下一次 `build_knowledge` 带进知识库 |
+| **ch05 用 LangGraph 做骨架，但 Agent 循环手写** | 用户明确要 Workflow 确定性编排；不用 `create_react_agent`，循环必须可见、可测、可加停止条件 |
+| **分流表是常量，不让模型决定出口** | 模型只负责七类意图；出口错配可以直接单测抓出来 |
+| **意图分类失败 fail-open 到售后** | 分类器挂掉不该把用户卡在入口；售后是业务数据类，Agent 能接手追问 |
+| **知识类先强制检索再进 Agent** | Agent 的回答是流式的，答完再判证据就晚了；闸门必须在进 Agent 之前 |
+| **置信度闸复用 ch04 `assess_evidence`** | 重排分已被 ch04 实测证明不可分；不引入第二套阈值 |
+| **检索故障与证据不足分开** | 「库挂了」和「库里没有」对用户和运维是两件事；故障不写低置信度池 |
+| **固定出口也把 AIMessage 写回 state** | 否则下一轮 `sanitize_messages` 会把投诉/闲聊/兜底轮当成没回答的半轮丢掉 |
+| **`suggest_actions` 用元工具而不是正文标记** | 标记会被流式吐给用户；元工具让 Agent 的判断变成确定性事件 |
+| **元工具不落 MySQL、不推工具徽章** | 它不是业务查询；MySQL 审计业务数据，UI 通道只影响页面 |
+| **`AsyncSqliteSaver` 做检查点** | 官方 sqlite 包、零外部服务；生产级 Postgres 留给有 Postgres 的章节 |
+| **检查点空才灌 MySQL 历史** | 否则每轮都会把历史再追加一遍，消息翻倍 |
+| **尾部残轮在入口用 `RemoveMessage` 修** | 进程死在 Agent 循环会留下悬空 tool_call；不修下一轮上游协议违规 |
+| **建工单端点 `max_retries=0`、不写 messages** | 建单非幂等，超时重试会重复建单；点击动作不是一轮对话 |
 
 ## 工作方式
 

@@ -96,6 +96,21 @@ class ScriptedChatModel:
             yield chunk
 
 
+class AlwaysAnswerModel:
+    """永远直接回答的假模型；路由测试只需要一个不会调工具的 Agent。"""
+
+    def __init__(self, text: str = "测试回答"):
+        self.text = text
+        self.received: list[list[BaseMessage]] = []
+
+    def bind_tools(self, tools, **kwargs):
+        return self
+
+    async def astream(self, messages, **kwargs):
+        self.received.append(list(messages))
+        yield AIMessageChunk(content=self.text)
+
+
 def text_chunks(text: str) -> list[AIMessageChunk]:
     return [AIMessageChunk(content=text)]
 
