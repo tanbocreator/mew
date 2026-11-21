@@ -8,23 +8,21 @@
 修复都依赖它）。
 """
 
+import uuid
+from collections.abc import Sequence
 from enum import Enum
 from typing import Annotated, Any, TypedDict
 
-from langchain_core.messages import AnyMessage
+from langchain_core.messages import (
+    AIMessage,
+    AnyMessage,
+    BaseMessage,
+    HumanMessage,
+    ToolMessage,
+)
 from langgraph.graph.message import add_messages
 
-
-class Intent(str, Enum):
-    """七类意图。值就是送给模型/日志的字面量，成员名只服务 Python。"""
-
-    LOGISTICS = "物流"
-    ORDER = "订单"
-    PRODUCT = "商品咨询"
-    REFUND = "退款退货"
-    AFTER_SALES = "售后"
-    COMPLAINT = "投诉"
-    CHITCHAT = "闲聊"
+from app.prompts.intent import Intent
 
 
 class ExitRoute(str, Enum):
@@ -93,3 +91,62 @@ class ChatState(TypedDict, total=False):
     agent_tool_calls: int
     approximate_tokens: int
     error: str | None
+
+
+def ensure_message_id(message: BaseMessage) -> str:
+    """检查点/RemoveMessage 都需要 id；没有就补一个并返回。"""
+    if not message.id:
+        message.id = uuid.uuid4().hex
+    return message.id
+
+
+def sanitize_messages(
+    messages: Sequence[BaseMessage],
+) -> tuple[list[BaseMessage], list[str]]:
+    """清掉尾部不完整的轮次，返回 (保留列表, 被删消息 id 列表)。
+
+    只动尾部，不重排中间。三种残缺：
+
+    - 尾部只有 user、没有回答；
+    - 尾部是 `AIMessage(tool_calls)`，没有对应 `ToolMessage`；
+    - 尾部是工具组但没有最终 assistant 回答（进程死在工具执行后）。
+
+    工具组从拥有它的 `AIMessage(tool_calls)` 整段删除——只删一半会留下
+    悬空 tool_call，下一轮喂上游就是协议违规。
+    """
+    kept = list(messages)
+    removed: list[str] = []
+
+    while kept:
+        last = kept[-1]
+
+        if isinstance(last, HumanMessage):
+            removed.append(ensure_message_id(kept.pop()))
+            continue
+
+        if isinstance(last, AIMessage) and last.tool_calls:
+            removed.append(ensure_message_id(kept.pop()))
+            continue
+
+        if isinstance(last, ToolMessage):
+            owner: int | None = None
+            for index in range(len(kept) - 1, -1, -1):
+                message = kept[index]
+                if isinstance(message, HumanMessage):
+                    break
+                if isinstance(message, AIMessage) and message.tool_calls:
+                    owner = index
+                    break
+
+            if owner is None:
+                removed.append(ensure_message_id(kept.pop()))
+                continue
+
+            for message in kept[owner:]:
+                removed.append(ensure_message_id(message))
+            del kept[owner:]
+            continue
+
+        break
+
+    return kept, removed
