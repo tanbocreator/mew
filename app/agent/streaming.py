@@ -1,0 +1,177 @@
+"""把 LangGraph 的 custom/updates 事件翻译成现有 SSE 契约。
+
+事件映射：
+
+- `custom.token` → `token`；`custom.tool_start/tool_end/citations/actions/stage`
+  原样（去掉内部 `type` 字段）；
+- `custom.tool_trace` → **不推前端**，把工具轨迹立刻投写队列，并清空
+  当前可见缓冲（前言行已随工具轨迹落库）；
+- `updates` → 只处理三个固定出口的 `reply/actions`（Agent 的 token/actions
+  已经在 custom 里，不能重复推）；
+- `finally` → 把当前缓冲的最终 assistant 文本投队列；断连也走这里。
+"""
+
+import logging
+import uuid
+from collections.abc import AsyncIterator
+from dataclasses import dataclass
+
+from fastapi.sse import ServerSentEvent
+from langchain_core.messages import BaseMessage
+from langgraph.graph.state import CompiledStateGraph
+
+from app.prompts.workflow import EMPTY_REPLY_FAIL
+from app.repositories.messages import MessageRow
+from app.write_queue import WriteQueue
+
+logger = logging.getLogger(__name__)
+
+_FIXED_REPLY_NODES = {"complaint_reply", "chitchat_reply", "fallback_reply"}
+_FORWARD_EVENTS = {
+    "token",
+    "tool_start",
+    "tool_end",
+    "citations",
+    "actions",
+    "stage",
+}
+
+
+@dataclass(frozen=True)
+class TurnInput:
+    """依赖阶段算好、流式阶段直接用的那一份事实。"""
+
+    conversation_id: int
+    session_id: str
+    user_id: str
+    user_message: str
+    turn_id: str
+    seed_messages: list[BaseMessage]
+
+
+def _graph_input(turn: TurnInput) -> dict:
+    return {
+        "messages": turn.seed_messages,
+        "session_id": turn.session_id,
+        "user_id": turn.user_id,
+        "conversation_id": turn.conversation_id,
+        "user_message": turn.user_message,
+        "turn_id": turn.turn_id,
+    }
+
+
+async def stream_turn(
+    graph: CompiledStateGraph,
+    turn: TurnInput,
+    queue: WriteQueue,
+) -> AsyncIterator[ServerSentEvent]:
+    """驱动图并逐事件转发；所有收尾路径共用同一个 finally。"""
+    config = {"configurable": {"thread_id": str(turn.conversation_id)}}
+    parts: list[str] = []
+    finished = False
+
+    try:
+        async for chunk in graph.astream(
+            _graph_input(turn),
+            config,
+            stream_mode=["custom", "updates"],
+            version="v2",
+        ):
+            kind = chunk.get("type")
+            data = chunk.get("data")
+
+            if kind == "custom":
+                payload = data or {}
+                event_type = payload.get("type")
+
+                if event_type == "token":
+                    text = payload.get("text") or ""
+                    if text:
+                        parts.append(text)
+                        yield ServerSentEvent(
+                            event="token", data={"text": text}
+                        )
+                    continue
+
+                if event_type == "tool_trace":
+                    rows = payload.get("rows") or []
+                    if rows:
+                        queue.enqueue(rows)
+                        # 这一段的前言行已随轨迹落库；最终 assistant 只留
+                        # 工具之后新生成的部分。
+                        parts.clear()
+                    continue
+
+                if event_type in _FORWARD_EVENTS:
+                    yield ServerSentEvent(
+                        event=event_type,
+                        data={
+                            key: value
+                            for key, value in payload.items()
+                            if key != "type"
+                        },
+                    )
+                else:
+                    logger.debug("忽略未知 custom 事件：%r", event_type)
+                continue
+
+            if kind == "updates":
+                for node_name, update in (data or {}).items():
+                    if node_name not in _FIXED_REPLY_NODES or not isinstance(
+                        update, dict
+                    ):
+                        continue
+                    reply = update.get("reply")
+                    if reply:
+                        parts.append(reply)
+                        yield ServerSentEvent(
+                            event="token", data={"text": reply}
+                        )
+                    actions = update.get("actions")
+                    if actions:
+                        yield ServerSentEvent(
+                            event="actions", data={"items": actions}
+                        )
+
+        finished = True
+        if not parts:
+            # 理论上每个出口都会吐字；万一没有，给用户一句可读的兜底，
+            # 而不是一张空白回复卡。
+            logger.warning(
+                "本轮没有产生任何文本：turn=%s conversation=%s",
+                turn.turn_id,
+                turn.conversation_id,
+            )
+            parts.append(EMPTY_REPLY_FAIL)
+            yield ServerSentEvent(
+                event="token", data={"text": EMPTY_REPLY_FAIL}
+            )
+    except Exception as exc:  # noqa: BLE001 - 流开始后只能推 error 事件
+        logger.exception("对话流失败：turn=%s", turn.turn_id)
+        yield ServerSentEvent(event="error", data={"message": str(exc)})
+    finally:
+        # 断连时这里任何 await 都会被同一个取消作用域再次取消，只能同步
+        # enqueue。空文本不投，避免历史里出现一条配不上 user 的空回复。
+        text = "".join(parts)
+        if text:
+            queue.enqueue(
+                [
+                    MessageRow(
+                        turn.conversation_id,
+                        "assistant",
+                        text,
+                        None,
+                        None,
+                    )
+                ]
+            )
+
+    if finished:
+        yield ServerSentEvent(
+            event="done", data={"session_id": turn.session_id}
+        )
+
+
+def new_turn_id() -> str:
+    """日志串联用；路由依赖阶段调用。"""
+    return uuid.uuid4().hex
