@@ -9,6 +9,7 @@
 
 import asyncio
 import logging
+from dataclasses import asdict
 
 from langchain_core.messages import AIMessage, RemoveMessage
 
@@ -28,6 +29,9 @@ from app.prompts.workflow import (
     RETRIEVAL_ERROR_REPLY,
     complaint_actions,
 )
+from app.rag.evidence import build_citations, render_evidence
+from app.rag.gate import EvidenceDecision
+from app.rag.retrieval import RetrievedChunk
 
 logger = logging.getLogger(__name__)
 
@@ -106,6 +110,110 @@ class Nodes:
 
         self._stage("route_by_intent", turn=turn, intent=intent, exit=route)
         return update
+
+    async def retrieve_knowledge(self, state: ChatState) -> dict:
+        """知识类强制检索；故障与「没命中」分开记。"""
+        turn = state.get("turn_id")
+        question = state.get("resolved_query") or state.get("user_message", "")
+        self._stage("retrieve_knowledge", turn=turn, query_chars=len(question))
+
+        if not question.strip():
+            return {"candidates": [], "retrieval_error": None}
+
+        try:
+            hits = await asyncio.wait_for(
+                self._deps.retrieve(question),
+                timeout=settings.rag_tool_timeout_seconds,
+            )
+        except Exception as exc:  # noqa: BLE001 - 检索故障要变成显式 error 档
+            logger.exception("知识检索失败：turn=%s", turn)
+            return {
+                "candidates": [],
+                "retrieval_error": f"{type(exc).__name__}: {exc}",
+            }
+
+        return {
+            "candidates": [asdict(hit) for hit in hits],
+            "retrieval_error": None,
+        }
+
+    async def confidence_gate(self, state: ChatState) -> dict:
+        """三档：ok / not_found / refused；检索故障单独 error。
+
+        自评异常一律 fail-open 放行——裁判挂掉不能把「检索成功」变成拒答。
+        """
+        turn = state.get("turn_id")
+        question = state.get("resolved_query") or state.get("user_message", "")
+
+        retrieval_error = state.get("retrieval_error")
+        if retrieval_error:
+            self._stage(
+                "confidence_gate", turn=turn, gate="error", candidates=0
+            )
+            return {
+                "gate_status": "error",
+                "gate_reason": retrieval_error,
+                "evidence": None,
+                "citations": [],
+            }
+
+        hits = [
+            RetrievedChunk(**candidate)
+            for candidate in state.get("candidates", [])
+        ]
+
+        try:
+            decision = await self._deps.assess(question, hits)
+        except Exception as exc:  # noqa: BLE001 - 自评失败必须 fail-open
+            logger.warning("证据闸门异常，fail-open 放行：%s", exc)
+            decision = EvidenceDecision(
+                status="ok", reason=f"闸门异常，放行：{exc}", hits=hits
+            )
+
+        if decision.status == "ok":
+            citations = build_citations(decision.hits or hits)
+            evidence = render_evidence(citations)
+            payload = _citation_payload(citations)
+            if payload:
+                self._emit({"type": "citations", "items": payload})
+            self._stage(
+                "confidence_gate",
+                turn=turn,
+                gate="ok",
+                candidates=len(hits),
+                reason=decision.reason,
+            )
+            return {
+                "gate_status": "ok",
+                "gate_reason": decision.reason,
+                "evidence": evidence,
+                "citations": payload,
+            }
+
+        if decision.status == "not_found":
+            source = "retrieval_low_conf"
+        else:
+            source = decision.source or "self_check"
+
+        await self._deps.record_low_confidence(
+            raw_question=question,
+            source=source,
+            reason=decision.reason,
+            conversation_id=state.get("conversation_id"),
+        )
+        self._stage(
+            "confidence_gate",
+            turn=turn,
+            gate=decision.status,
+            candidates=len(hits),
+            reason=decision.reason,
+        )
+        return {
+            "gate_status": decision.status,
+            "gate_reason": decision.reason,
+            "evidence": None,
+            "citations": [],
+        }
 
     async def complaint_reply(self, state: ChatState) -> dict:
         self._stage("complaint_reply", turn=state.get("turn_id"))
@@ -187,9 +295,34 @@ class Nodes:
         return {"messages": removes, "reply": reply}
 
 
+def _citation_payload(citations) -> list[dict]:
+    """Citation → SSE/状态用的纯 dict；检查点不存 dataclass。"""
+    return [
+        {
+            "n": citation.n,
+            "chunk_id": citation.chunk_id,
+            "category": citation.category,
+            "section_path": citation.section_path,
+            "question": citation.question,
+            "answer": citation.answer,
+        }
+        for citation in citations
+    ]
+
+
 def route_key(state: ChatState) -> str:
     """条件边：只允许四个合法出口；脏值按业务数据类兜底。"""
     route = state.get("exit_route")
     if route in {item.value for item in ExitRoute}:
         return route
     return ExitRoute.BUSINESS.value
+
+
+def gate_key(state: ChatState) -> str:
+    """条件边：只有 ok 进 Agent；error 与弱证据都去 fallback，但文案不同。"""
+    status = state.get("gate_status")
+    if status == "ok":
+        return "ok"
+    if status == "error":
+        return "error"
+    return "weak"

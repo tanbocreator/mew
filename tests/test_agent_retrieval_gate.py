@@ -1,0 +1,203 @@
+"""知识检索节点与置信度闸：三档结果、故障分流、低置信度池来源。"""
+
+import asyncio
+from dataclasses import asdict
+
+import pytest
+
+from app.agent.nodes import Nodes, gate_key
+from app.config import settings
+from app.rag.gate import EvidenceDecision
+from app.rag.retrieval import RetrievedChunk
+from tests.agent_fakes import make_deps
+
+
+def _chunk(chunk_id: int = 1, answer: str = "满 99 包邮") -> RetrievedChunk:
+    return RetrievedChunk(
+        chunk_id=chunk_id,
+        score=0.91,
+        rerank_score=0.78,
+        category="配送与运费",
+        questions="邮费是多少",
+        answer=answer,
+        section_path="配送与运费 > 邮费",
+        content_type="faq",
+        is_key_clause=False,
+    )
+
+
+def _nodes(**kwargs):
+    events: list[dict] = []
+    nodes = Nodes(make_deps(**kwargs), emit=events.append)
+    return nodes, events
+
+
+@pytest.mark.asyncio
+async def test_retrieve_knowledge_stores_dict_candidates():
+    chunk = _chunk()
+
+    async def retrieve(question: str) -> list[RetrievedChunk]:
+        assert question == "邮费是多少"
+        return [chunk]
+
+    nodes, events = _nodes(retrieve=retrieve)
+
+    update = await nodes.retrieve_knowledge(
+        {"resolved_query": "邮费是多少", "turn_id": "t"}
+    )
+
+    assert update == {"candidates": [asdict(chunk)], "retrieval_error": None}
+    assert events[0]["node"] == "retrieve_knowledge"
+
+
+@pytest.mark.asyncio
+async def test_retrieve_knowledge_timeout_sets_retrieval_error(monkeypatch):
+    async def slow(question: str) -> list[RetrievedChunk]:
+        await asyncio.sleep(1)
+        return [_chunk()]
+
+    monkeypatch.setattr(settings, "rag_tool_timeout_seconds", 0.01)
+    nodes, _ = _nodes(retrieve=slow)
+
+    update = await nodes.retrieve_knowledge(
+        {"resolved_query": "邮费是多少", "turn_id": "t"}
+    )
+
+    assert update["candidates"] == []
+    assert "TimeoutError" in update["retrieval_error"]
+
+
+@pytest.mark.asyncio
+async def test_gate_ok_builds_evidence_and_citations():
+    chunk = _chunk()
+
+    async def assess(question: str, hits):
+        assert [hit.chunk_id for hit in hits] == [1]
+        return EvidenceDecision(status="ok", reason="够", hits=[chunk])
+
+    nodes, events = _nodes(assess=assess)
+
+    update = await nodes.confidence_gate(
+        {
+            "resolved_query": "邮费是多少",
+            "candidates": [asdict(chunk)],
+            "turn_id": "t",
+        }
+    )
+
+    assert update["gate_status"] == "ok"
+    assert update["gate_reason"] == "够"
+    assert "找到 1 条证据" in update["evidence"]
+    assert "[1]" in update["evidence"]
+    assert update["citations"][0]["n"] == 1
+    assert update["citations"][0]["chunk_id"] == 1
+    citation_events = [e for e in events if e.get("type") == "citations"]
+    assert citation_events and citation_events[0]["items"][0]["n"] == 1
+
+
+@pytest.mark.asyncio
+async def test_gate_not_found_records_retrieval_low_conf():
+    recorded: list[dict] = []
+
+    async def assess(question: str, hits):
+        return EvidenceDecision(status="not_found", reason=None, hits=[])
+
+    async def record(**kwargs) -> bool:
+        recorded.append(kwargs)
+        return True
+
+    nodes, events = _nodes(assess=assess, record_low_confidence=record)
+
+    update = await nodes.confidence_gate(
+        {
+            "resolved_query": "有以旧换新吗",
+            "candidates": [],
+            "conversation_id": 7,
+            "turn_id": "t",
+        }
+    )
+
+    assert update["gate_status"] == "not_found"
+    assert update["citations"] == []
+    assert recorded[0]["source"] == "retrieval_low_conf"
+    assert recorded[0]["conversation_id"] == 7
+    assert not [e for e in events if e.get("type") == "citations"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["self_check", "retrieval_low_conf"])
+async def test_gate_refused_uses_decision_source(source):
+    recorded: list[dict] = []
+
+    async def assess(question: str, hits):
+        return EvidenceDecision(
+            status="refused", reason="证据不够", hits=[_chunk()], source=source
+        )
+
+    async def record(**kwargs) -> bool:
+        recorded.append(kwargs)
+        return True
+
+    nodes, _ = _nodes(assess=assess, record_low_confidence=record)
+
+    update = await nodes.confidence_gate(
+        {
+            "resolved_query": "邮费是多少",
+            "candidates": [asdict(_chunk())],
+            "turn_id": "t",
+        }
+    )
+
+    assert update["gate_status"] == "refused"
+    assert recorded[0]["source"] == source
+
+
+@pytest.mark.asyncio
+async def test_gate_error_skips_assess_and_pool():
+    async def assess(question: str, hits):
+        raise AssertionError("故障分支不应调用 assess")
+
+    async def record(**kwargs) -> bool:
+        raise AssertionError("故障分支不应写低置信度池")
+
+    nodes, events = _nodes(assess=assess, record_low_confidence=record)
+
+    update = await nodes.confidence_gate(
+        {
+            "resolved_query": "邮费是多少",
+            "candidates": [],
+            "retrieval_error": "RagConfigError: 模型没装",
+            "turn_id": "t",
+        }
+    )
+
+    assert update["gate_status"] == "error"
+    assert "RagConfigError" in update["gate_reason"]
+    assert events[-1]["node"] == "confidence_gate"
+
+
+@pytest.mark.asyncio
+async def test_gate_fail_open_on_assess_exception():
+    async def assess(question: str, hits):
+        raise RuntimeError("自评炸了")
+
+    nodes, _ = _nodes(assess=assess)
+
+    update = await nodes.confidence_gate(
+        {
+            "resolved_query": "邮费是多少",
+            "candidates": [asdict(_chunk())],
+            "turn_id": "t",
+        }
+    )
+
+    assert update["gate_status"] == "ok"
+    assert update["citations"]
+
+
+def test_gate_route_mapping():
+    assert gate_key({"gate_status": "ok"}) == "ok"
+    assert gate_key({"gate_status": "error"}) == "error"
+    assert gate_key({"gate_status": "not_found"}) == "weak"
+    assert gate_key({"gate_status": "refused"}) == "weak"
+    assert gate_key({}) == "weak"
