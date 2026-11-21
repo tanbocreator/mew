@@ -1,0 +1,69 @@
+"""ch05 状态与分流表：纯常量，不碰模型、不碰库。"""
+
+from app.agent.state import (
+    EXIT_BY_INTENT,
+    ChatState,
+    ExitRoute,
+    Intent,
+    exit_for_intent,
+)
+
+
+def test_exit_by_intent_covers_all_seven():
+    assert set(EXIT_BY_INTENT) == {intent.value for intent in Intent}
+    assert set(EXIT_BY_INTENT.values()) == {route.value for route in ExitRoute}
+
+
+def test_mapping_matches_user_rules():
+    assert EXIT_BY_INTENT["商品咨询"] == "knowledge"
+    assert EXIT_BY_INTENT["退款退货"] == "knowledge"
+    assert EXIT_BY_INTENT["物流"] == "business"
+    assert EXIT_BY_INTENT["订单"] == "business"
+    assert EXIT_BY_INTENT["售后"] == "business"
+    assert EXIT_BY_INTENT["投诉"] == "complaint"
+    assert EXIT_BY_INTENT["闲聊"] == "chitchat"
+
+
+def test_unknown_intent_falls_back_to_business():
+    assert exit_for_intent("不存在") == "business"
+    assert exit_for_intent(None) == "business"
+
+
+def test_intent_values_are_exact_chinese():
+    assert [intent.value for intent in Intent] == [
+        "物流",
+        "订单",
+        "商品咨询",
+        "退款退货",
+        "售后",
+        "投诉",
+        "闲聊",
+    ]
+
+
+def test_chat_state_declares_the_contract_keys():
+    keys = set(ChatState.__annotations__)
+    for key in (
+        "messages",
+        "turn_id",
+        "session_id",
+        "user_id",
+        "conversation_id",
+        "user_message",
+        "resolved_query",
+        "intent",
+        "exit_route",
+        "candidates",
+        "retrieval_error",
+        "gate_status",
+        "gate_reason",
+        "evidence",
+        "citations",
+        "actions",
+        "reply",
+        "agent_steps",
+        "agent_tool_calls",
+        "approximate_tokens",
+        "error",
+    ):
+        assert key in keys
