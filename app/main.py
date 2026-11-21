@@ -17,7 +17,7 @@ from fastapi.staticfiles import StaticFiles
 from app.agent.runtime import agent_runtime
 from app.db import async_session_factory, engine
 from app.rag.lifecycle import close_rag_clients, warmup_rag
-from app.routers import chat, extract
+from app.routers import actions, chat, extract
 from app.write_queue import WriteQueue
 
 # 用 __file__ 定位而不是相对路径：相对路径依赖启动时的工作目录，
@@ -69,6 +69,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 app = FastAPI(title="Mew help 智能客服", version="0.1.0", lifespan=lifespan)
 app.include_router(chat.router)
 app.include_router(extract.router)
+app.include_router(actions.router)
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
 
