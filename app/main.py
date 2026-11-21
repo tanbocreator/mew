@@ -5,7 +5,7 @@
 """
 
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI, Request
@@ -14,9 +14,10 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
+from app.agent.runtime import agent_runtime
 from app.db import async_session_factory, engine
 from app.rag.lifecycle import close_rag_clients, warmup_rag
-from app.routers import chat, extract
+from app.routers import actions, chat, extract
 from app.write_queue import WriteQueue
 
 # 用 __file__ 定位而不是相对路径：相对路径依赖启动时的工作目录，
@@ -26,11 +27,11 @@ STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-    """进程级资源的起停：写队列 + 数据库引擎。
+    """进程级资源的起停：写队列 → 检查点/图 → RAG → 数据库引擎。
 
-    **关闭顺序是"先 drain 再 dispose"，不能反。** 反过来的话，队列里最后几条
-    会对着一个已经关掉的引擎写，丢得无声无息——spec §4.5 专门为这件事写了
-    "进程退出要 drain"。
+    **关闭顺序是"先 drain、再关图、最后 dispose"，不能反。** 反过来的话，
+    队列里最后几条会对着一个已经关掉的引擎写；检查点先关则可能丢掉正在
+    收尾的图状态。
 
     用 `try/finally` 而不是把清理直接写在 `yield` 后面：lifespan 里抛异常时，
     yield 之后的代码会被跳过，而那种时候恰恰最需要把已入队的东西落下去。
@@ -38,26 +39,37 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     queue = WriteQueue(async_session_factory)
     queue.start()
     app.state.write_queue = queue
-    # 预热失败只 warning（见 app/rag/lifecycle.py）：Ollama 没起时
-    # 聊天、订单、工单照常可用，不能因为 RAG 把进程起不来。
-    await warmup_rag()
+
+    checkpointer_stack = AsyncExitStack()
     try:
+        # 检查点/图先建：建不起来是配置错误，应该当场暴露。测试用 patch
+        # `app.main.agent_runtime` 绕开真模型与 data/ 文件。
+        app.state.agent_graph = await checkpointer_stack.enter_async_context(
+            agent_runtime()
+        )
+        # 预热失败只 warning（见 app/rag/lifecycle.py）：Ollama 没起时
+        # 聊天、订单、工单照常可用，不能因为 RAG 把进程起不来。
+        await warmup_rag()
         yield
     finally:
-        # 关闭顺序：drain → 关 Milvus → 关嵌入 → dispose。
-        # 三层 finally 保证任何一步抛异常，后面几步都照跑。
+        # 关闭顺序：drain → 关 Milvus/嵌入 → 关检查点 → dispose。
+        # 四层 finally 保证任何一步抛异常，后面几步都照跑。
         try:
             await queue.drain()
         finally:
             try:
                 await close_rag_clients()
             finally:
-                await engine.dispose()
+                try:
+                    await checkpointer_stack.aclose()
+                finally:
+                    await engine.dispose()
 
 
 app = FastAPI(title="Mew help 智能客服", version="0.1.0", lifespan=lifespan)
 app.include_router(chat.router)
 app.include_router(extract.router)
+app.include_router(actions.router)
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
 

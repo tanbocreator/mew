@@ -1,0 +1,114 @@
+"""`POST /api/actions/ticket`：用户点「建工单」才落 tickets。"""
+
+import pytest
+from sqlalchemy import func, select
+
+from app.models import Conversation, Message, Ticket
+from app.tools.runner import ToolOutcome
+
+
+def _body(**overrides):
+    body = {
+        "session_id": "action-s1",
+        "user_id": "u1",
+        "description": "用户投诉：收到商品破损",
+        "ticket_type": "投诉",
+    }
+    body.update(overrides)
+    return body
+
+
+@pytest.fixture(autouse=True)
+def _sqlite_ticket_factory(monkeypatch, sqlite_session_factory):
+    """`create_ticket` 工具内部用模块级 async_session_factory，换成 SQLite。"""
+    monkeypatch.setattr(
+        "app.tools.ticket.async_session_factory", sqlite_session_factory
+    )
+
+
+async def _tickets(factory) -> list[Ticket]:
+    async with factory() as session:
+        return list(await session.scalars(select(Ticket).order_by(Ticket.ticket_no)))
+
+
+async def _conversations(factory) -> list[Conversation]:
+    async with factory() as session:
+        return list(
+            await session.scalars(select(Conversation).order_by(Conversation.id))
+        )
+
+
+async def _message_count(factory) -> int:
+    async with factory() as session:
+        return await session.scalar(select(func.count()).select_from(Message))
+
+
+@pytest.mark.asyncio
+async def test_ticket_action_writes_tickets_row(client, sqlite_session_factory):
+    resp = await client.post("/api/actions/ticket", json=_body())
+
+    assert resp.status_code == 200
+    assert "工单已创建" in resp.json()["message"]
+    tickets = await _tickets(sqlite_session_factory)
+    assert len(tickets) == 1
+    assert tickets[0].ticket_type == "投诉"
+    assert tickets[0].description == "用户投诉：收到商品破损"
+
+
+@pytest.mark.asyncio
+async def test_ticket_action_sets_conversation_status_transferred(
+    client, sqlite_session_factory
+):
+    await client.post("/api/actions/ticket", json=_body())
+
+    conversations = await _conversations(sqlite_session_factory)
+    assert len(conversations) == 1
+    assert conversations[0].status == "已转人工"
+
+
+@pytest.mark.asyncio
+async def test_invalid_ticket_type_returns_400(client):
+    resp = await client.post(
+        "/api/actions/ticket", json=_body(ticket_type="物流")
+    )
+
+    assert resp.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_tool_failure_returns_502(client, monkeypatch):
+    async def broken(*args, **kwargs):
+        return ToolOutcome(
+            tool_call_id="c1",
+            name="create_ticket",
+            ok=False,
+            content="工单系统暂时不可用",
+            elapsed_ms=1,
+        )
+
+    monkeypatch.setattr("app.routers.actions.run_tool", broken)
+
+    resp = await client.post("/api/actions/ticket", json=_body())
+
+    assert resp.status_code == 502
+    assert "工单系统暂时不可用" in resp.json()["detail"]
+
+
+@pytest.mark.asyncio
+async def test_missing_session_creates_conversation_and_mapping(
+    client, store, sqlite_session_factory
+):
+    resp = await client.post("/api/actions/ticket", json=_body())
+
+    assert resp.status_code == 200
+    assert store.get("action-s1") is not None
+    assert len(await _conversations(sqlite_session_factory)) == 1
+
+
+@pytest.mark.asyncio
+async def test_no_messages_row_is_written(client, sqlite_session_factory):
+    resp = await client.post("/api/actions/ticket", json=_body())
+
+    assert resp.status_code == 200
+    # 用户点击动作不是一轮对话；写 messages 会让下一轮模型把它当成自己说过的话
+    assert await _message_count(sqlite_session_factory) == 0

@@ -139,6 +139,31 @@
   .chip.ok { border-style: solid; border-color: var(--line); color: var(--muted); }
   .chip.bad { border-style: solid; border-color: var(--danger); color: var(--danger); }
 
+  /* 动作按钮行：和工具徽章一样贴在气泡下方，但每个按钮独立可点。
+     两个动作互不绑定——点一个不能把另一个也禁掉。 */
+  .row.actions {
+    margin-top: -6px; padding-left: 47px;
+    display: flex; gap: 8px; flex-wrap: wrap;
+  }
+  .action-btn {
+    height: 34px; padding: 0 15px; font-size: 13px; font-weight: 600;
+    background: var(--panel); color: var(--accent-deep);
+    border: 1.5px solid var(--accent); border-radius: 999px;
+    box-shadow: var(--press);
+  }
+  .action-btn:hover:not(:disabled) { transform: none; box-shadow: 0 2px 0 var(--line); }
+  .action-btn:active:not(:disabled) { transform: translateY(1px); box-shadow: var(--press); }
+  .action-btn.done { color: var(--muted); border-color: var(--line); background: var(--bg); }
+
+  /* 系统提示（已转接人工客服 / 建单结果）居中显示，不冒充客服说的话。 */
+  .row.system { justify-content: center; }
+  .system-note {
+    padding: 3px 12px; font-size: 12px; color: var(--muted);
+    background: var(--bg-deep); border: 1px dashed var(--line);
+    border-radius: 999px;
+  }
+  .system-note.error { color: var(--danger); border-color: var(--danger); }
+
   /* 引用编号：长在正文里的可点按钮。全局 button 是 46px 高的胶囊，
      这里必须整体覆盖，否则一个 [1] 会把整行撑开。 */
   .cite {
@@ -386,6 +411,99 @@ function settleChip(chip, payload) {
   log.scrollTop = log.scrollHeight;
 }
 
+// ── 用户动作：转人工 / 建工单 ───────────────────────────────────────────
+// 两个动作是两件事：转人工纯前端模拟，建工单才请求后端。它们互不绑定，
+// 用户不点就什么都不发生；继续发消息也不会自动触发。
+
+function systemNote(text, isError = false) {
+  const row = document.createElement("div");
+  row.className = "row system";
+  const note = document.createElement("div");
+  note.className = "system-note" + (isError ? " error" : "");
+  note.textContent = text;
+  row.appendChild(note);
+  log.appendChild(row);
+  log.scrollTop = log.scrollHeight;
+  return note;
+}
+
+function renderActions(turn) {
+  if (!Array.isArray(turn.actions) || turn.actions.length === 0) return;
+  if (!turn.actionButtons) turn.actionButtons = new Map();
+
+  if (!turn.actionRow) {
+    const row = document.createElement("div");
+    row.className = "row actions";
+    turn.actionRow = row;
+    log.appendChild(row);
+  }
+
+  for (const item of turn.actions) {
+    if (!item || !item.id || turn.actionButtons.has(item.id)) continue;
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "action-btn";
+    button.textContent = item.label || item.id;
+    button.addEventListener("click", () => onAction(turn, item, button));
+    turn.actionButtons.set(item.id, button);
+    turn.actionRow.appendChild(button);
+  }
+  follow();
+}
+
+async function onAction(turn, item, button) {
+  if (button.dataset.done === "1" || button.dataset.loading === "1") return;
+
+  if (item.id === "transfer_human") {
+    // 本章就是前端模拟：不接真人系统，也不请求后端。
+    button.dataset.done = "1";
+    button.disabled = true;
+    button.classList.add("done");
+    systemNote("已转接人工客服");
+    bubble("bot", "您好，我是客服小猫，请问有什么可以帮您的");
+    return;
+  }
+
+  if (item.id === "create_ticket") {
+    button.dataset.loading = "1";
+    button.disabled = true;
+    const original = button.textContent;
+    button.textContent = "建工单…";
+    try {
+      const resp = await fetch("/api/actions/ticket", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          session_id: sessionId,
+          user_id: userId,
+          description: turn.question || "",
+          ticket_type: item.ticket_type || "售后",
+        }),
+      });
+      const payload = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        const detail = typeof payload.detail === "string"
+          ? payload.detail
+          : `请求失败（${resp.status}）`;
+        throw new Error(detail);
+      }
+      button.dataset.done = "1";
+      button.className = "action-btn done";
+      button.textContent = "已建工单";
+      systemNote(payload.message || "工单已创建");
+    } catch (err) {
+      systemNote("建工单失败：" + err.message, true);
+      button.textContent = original;
+      button.disabled = false;
+    } finally {
+      delete button.dataset.loading;
+    }
+    return;
+  }
+
+  // 未知动作：不在前端自作主张执行。
+}
+
 // ── 引用、来源面板与本地反馈 ───────────────────────────────────────────
 
 const FEEDBACK_KEY = "mew.feedback.v1";
@@ -622,6 +740,13 @@ function handle(event, data, turn) {
     // 引用快照先收着，等 done 拿到完整回答再统一把 [n] 换成按钮。
     turn.citations = Array.isArray(payload.items) ? payload.items : [];
     return;                                // 引用事件不碰光标
+  } else if (event === "actions") {
+    turn.actions = Array.isArray(payload.items) ? payload.items : [];
+    renderActions(turn);
+    return;                                // 动作事件不碰光标
+  } else if (event === "stage") {
+    // 节点可见性只给日志/评估用，页面不展示。
+    return;
   } else if (event === "done") {
     // 回答到此完整：重绘文字、挂引用按钮和反馈条。出错轮不重绘，
     // 免得把已经显示的错误信息擦掉。
@@ -687,6 +812,9 @@ async function send() {
     errored: false,
     question: text,
     turnId: crypto.randomUUID(),
+    actions: null,
+    actionRow: null,
+    actionButtons: new Map(),
   };
 
   try {

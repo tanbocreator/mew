@@ -18,6 +18,7 @@ import httpx
 import pytest
 import pytest_asyncio
 from langchain_core.messages import AIMessageChunk, ToolMessage
+from langgraph.checkpoint.memory import InMemorySaver
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
@@ -27,6 +28,7 @@ from sqlalchemy.ext.asyncio import (
 )
 from sqlalchemy.pool import StaticPool
 
+from app.agent.graph import build_graph
 from app.db import Base, get_session
 from app.llm import get_chat_model
 from app.main import app
@@ -34,6 +36,7 @@ from app.memory import SessionStore, get_session_store
 from app.models import Conversation, Message
 from app.routers.chat import get_write_queue
 from app.write_queue import WriteQueue
+from tests.agent_fakes import AlwaysAnswerModel, make_deps
 
 
 @pytest.fixture(autouse=True)
@@ -52,6 +55,27 @@ def _no_rag_lifecycle(monkeypatch):
 
     monkeypatch.setattr("app.main.warmup_rag", noop)
     monkeypatch.setattr("app.main.close_rag_clients", noop)
+
+
+@pytest.fixture(autouse=True)
+def _no_agent_lifecycle(monkeypatch):
+    """`TestClient` 用例不落 `data/checkpoints.sqlite`、不碰真模型。
+
+    `app.main` 的 lifespan 会建真实检查点与图；这里替换成 InMemorySaver +
+    假模型。`raising=False` 是为了在 `app.main` 尚未导入 `agent_runtime`
+    的中间状态也能安装 patch（实现该模块后即命中）。
+    """
+    from contextlib import asynccontextmanager
+
+    @asynccontextmanager
+    async def fake_runtime():
+        yield build_graph(
+            make_deps(model=AlwaysAnswerModel("测试回答")), InMemorySaver()
+        )
+
+    monkeypatch.setattr(
+        "app.main.agent_runtime", fake_runtime, raising=False
+    )
 
 
 class FakeChatModel:
@@ -250,12 +274,11 @@ async def conversation_count(factory) -> int:
 
 @pytest_asyncio.fixture
 async def _wired_client(store, sqlite_session_factory, write_queue):
-    """给 `client` / `client_with_tools` 共用的接线。
+    """给 `client` 夹具的接线：真应用 + 真 SQLite + 假模型 + InMemorySaver。
 
-    做成异步上下文管理器而不是 fixture 里的重复代码：两个 client 夹具
-    唯一的区别是注入哪个假模型，接线本身（尤其是那个
-    `dependency_overrides.clear()`）必须只有一份——漏了清理，后面所有
-    测试都会拿到上一只 client 的模型，而症状是"莫名其妙全绿"。
+    `get_agent_graph` 必须 override：`ASGITransport` 不跑 lifespan，
+    `app.state.agent_graph` 根本不存在。lifespan 的起停另用直接驱动
+    `app.router.lifespan_context` 的用例验。
     """
 
     @asynccontextmanager
@@ -264,10 +287,16 @@ async def _wired_client(store, sqlite_session_factory, write_queue):
             async with sqlite_session_factory() as session:
                 yield session
 
+        # 局部 import：模块未落盘前 conftest 仍能收集，测试文件本身报
+        # ImportError 才是这一阶段的 red。
+        from app.agent.runtime import get_agent_graph
+
+        graph = build_graph(make_deps(model=model), InMemorySaver())
         app.dependency_overrides[get_chat_model] = lambda: model
         app.dependency_overrides[get_session_store] = lambda: store
         app.dependency_overrides[get_session] = session_override
         app.dependency_overrides[get_write_queue] = lambda: write_queue
+        app.dependency_overrides[get_agent_graph] = lambda: graph
         try:
             transport = httpx.ASGITransport(app=app)
             async with httpx.AsyncClient(
@@ -281,30 +310,14 @@ async def _wired_client(store, sqlite_session_factory, write_queue):
 
 
 @pytest_asyncio.fixture
-async def client(fake_model, _wired_client):
+async def client(_wired_client):
     """走真 ASGI 应用、真 SQLite、真仓储，只注入模型与写队列。
 
     用 `httpx.AsyncClient` 而不是 `TestClient`：后者把应用跑在自己的线程和
     自己的事件循环里，而 SQLite 引擎和测试在同一个循环上——aiosqlite 的连接
     绑在创建它的循环上，跨循环用就是挂死或乱码，两者拼不起来。
-
-    代价是 `ASGITransport` **不跑 lifespan**，`app.state.write_queue` 因此
-    根本不存在，`get_write_queue` 必须 override（这里就是）。lifespan 的
-    起停本身另用真进程验，见 Task 5 Step 6 的 `--reload` 实测。
     """
-    async with _wired_client(fake_model) as c:
-        yield c
-
-
-@pytest_asyncio.fixture
-async def client_with_tools(_wired_client):
-    """同上，但模型是**会调工具的**那只。
-
-    单独一个夹具而不是给 `client` 加个开关：工具轮的断言（事件序列、落库
-    四条、第二轮没绑工具）全都长在"这一轮确实调了工具"这个前提上，读者
-    一眼就该看出这个文件里哪些用例走的是工具链。
-    """
-    async with _wired_client(FakeToolModel()) as c:
+    async with _wired_client(AlwaysAnswerModel()) as c:
         yield c
 
 

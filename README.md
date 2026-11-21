@@ -2,11 +2,12 @@
 
 按章推进的智能客服系统。每一章是一个能独立验收的闭环。
 
-**当前：ch04 混合检索与重排** —— ch01 的纯对话链路、ch02 的四张表 / 五个工具 /
-单轮工具链编排、ch03 的 RAG 知识库都已完成。ch04 把 `query_faq` 的稠密单路
-检索升级成 **BM25 + dense 双路召回 + RRF 融合 + bge-reranker-v2-m3 精排**，
-回答带可点击的引用编号，证据不足时明确拒答并进低置信度池；同时补上
-40 题带标注的评估集与四策略对比报告。还没有 Agent 循环。
+**当前：ch05 LangGraph Workflow + 主力 ReAct Agent** —— ch01 的纯对话链路、
+ch02 的四张表 / 五个工具、ch03 的 RAG 知识库、ch04 的混合检索与重排都已完成。
+ch05 把对话内核升级成「LangGraph 确定性骨架 + 一个手写 ReAct Agent 节点」：
+七类意图硬编码分流到四个出口，知识类强制预检索并过证据闸，投诉/闲聊不进
+Agent；Agent 可多步调工具，用 `AsyncSqliteSaver` 持久化会话状态；前端多了
+「转人工」「建工单」两个独立动作。
 
 ## 快速开始
 
@@ -30,6 +31,9 @@ uv run python -m scripts.build_knowledge   # 文档 + FAQ + 挖掘保留项 → 
 
 # ⚠️ 从 ch03 升级到 ch04 必须重建集合（Milvus schema v2：新增 text 字段与 BM25 Function）
 # uv run python -m scripts.build_knowledge --reset
+
+# ch05：祛魅热身——不引 LangGraph 的裸 ReAct 循环，零成本演示
+uv run python -m scripts.bare_agent_loop --fake
 
 uv run uvicorn app.main:app --reload
 ```
@@ -91,6 +95,15 @@ data: {"name":"query_logistics","args":{"order_id":"1001"}}
 
 event: tool_end                       ← ch02
 data: {"name":"query_logistics","ok":true,"not_found":false,"elapsed_ms":3}
+
+event: stage                          ← ch05：节点可见性（排查/评估用）
+data: {"node":"retrieve_knowledge"}
+
+event: citations                      ← ch04/ch05：引用快照
+data: {"items":[...]}
+
+event: actions                        ← ch05：转人工 / 建工单，用户自选
+data: {"items":[{"id":"transfer_human","label":"转人工"},{"id":"create_ticket","label":"建工单","ticket_type":"投诉"}]}
 
 event: error
 data: {"message":"上游 500"}
@@ -222,18 +235,62 @@ MySQL 是正文与元数据的权威，Milvus 只存 `id + vector`。中断只�
   都不重试、不落工具轨迹，但前者是库里没有，后者是有候选不敢答；两者都会
   进低置信度池，供后续补知识库。
 
+## ch05 干了什么
+
+对话内核从 ch02 的「单轮工具链」升级成「Workflow 确定性骨架 + 核心 Agent
+节点」：
+
+```text
+START → 指代消解（透传）→ 意图识别（七类）
+  → 按意图分流（写死在代码里）
+      ├ 商品咨询 / 退款退货 → 强制检索 → 证据闸 → Agent
+      ├ 物流 / 订单 / 售后   → Agent（自己调工具）
+      ├ 投诉                 → 固定安抚 + 转人工/建工单两个选项
+      └ 闲聊                 → 固定话术（零模型调用）
+  → Agent 手写 ReAct 循环（多步工具、步数/token 预算）
+  → 日志记录 + 检查点瘦身 → END
+```
+
+| # | 功能 | 实现 | 验收 |
+|---|---|---|---|
+| 1 | LangGraph 图骨架与四出口 | `app/agent/graph.py`、`state.py` | 单测 + `eval.run_ch05_eval` ① |
+| 2 | 主力 ReAct Agent（多步工具） | `app/agent/react.py` | 订单→物流两步 ✅ |
+| 3 | 知识类强制检索 + 证据闸 | `app/agent/nodes.py` | 政策类回答带引用 ✅ |
+| 4 | 投诉双按钮 / 建工单端点 | `app/routers/actions.py`、`static/index.html` | 两个独立按钮，点建单才写 tickets ✅ |
+| 5 | 会话状态检查点 | `AsyncSqliteSaver` + `data/checkpoints.sqlite` | 两轮共享上下文 ✅ |
+| 6 | 祛魅对照：裸 ReAct 循环 | `scripts/bare_agent_loop.py` | `--fake` 看到两步收敛 ✅ |
+
+**本章刻意没做**：指代消解正式版、意图识别正式版、Langfuse/可观测、
+MCP、数据飞轮入库；转人工是前端模拟，不接真人系统。
+
+**状态与持久化**：State 一路贯穿；`thread_id = conversation_id`；检查点只在
+为空时灌 MySQL 历史，尾部残轮在下一次进入图时用 `RemoveMessage` 修掉，
+finalize 再按 `HISTORY_READ_LIMIT` 瘦身。MySQL 仍是消息审计与业务事实源。
+
+### ch05 的三个刻意的选择
+
+- **分流规则写死在代码里，不让模型决定出口。** 模型只负责七类意图；
+  `EXIT_BY_INTENT` 是常量，出口错配可以直接单测抓出来。
+- **知识类先检索、再进 Agent，而不是让 Agent 自己决定查不查。** Agent 的
+  回答是流式的，等它答完再判证据就晚了；闸门必须在进 Agent 之前。
+- **转人工与建工单是两件事。** 转人工只在前端模拟；建工单才请求
+  `POST /api/actions/ticket` 写 `tickets`。两个按钮互不绑定，用户不点就
+  继续普通对话。
+
 ## 实测结果
 
 单测不打真实上游，评估打真实上游，两者分开。
 
 | 验证 | 命令 | 结果 |
 |---|---|---|
-| 单测 | `uv run pytest -q` | **347 passed**（不打上游、不打真库） |
+| 单测 | `uv run pytest -q` | **388 passed**（不打上游、不打真库） |
 | 提取准确率 | `uv run python -m eval.run_extraction_eval` | `order_id` 10/10、`issue_type` 10/10（通过线 90%） |
 | System Prompt 硬边界 | `uv run python -m eval.run_prompt_probe` | 6 条探针；关键词断言要人复核，模型偶尔会在「不绑工具」那条编造物流 |
 | 验收 1 + 2 | `uv run python -m eval.run_chat_eval` | 20 chunk 流式到达（首 token 0.84s）；第二轮承接第一轮话题 |
-| ch02 工具链验收 | `uv run python -m eval.run_tool_eval` | 三条用例全过：命中落 4 条、没找到落 2 条 |
-| ch03 端到端 | `uv run python -m eval.run_rag_eval --case e2e` | 真 HTTP：`query_faq` → 回答含 99/10 |
+| ch02 工具链验收 | `uv run python -m eval.run_tool_eval` | 三条全过；命中 4 条、拒答 2 条，工具轨迹按 `tool_call_id` 配对 |
+| ch03 端到端 | `uv run python -m eval.run_rag_eval --case e2e` | 真 HTTP：强制检索 / `query_faq` → 回答含 99/10 |
+| **ch05 五条验收** | `uv run python -m eval.run_ch05_eval` | **五条全过**：强制检索、物流工具、投诉双按钮+建单、闲聊固定话术、两步 ReAct |
+| ch05 祛魅裸循环 | `uv run python -m scripts.bare_agent_loop --fake` | `第 1 步 query_order → 第 2 步 query_logistics → 收敛` |
 | ch03 中断续做 | `uv run python -m eval.run_rag_eval --case resume` | 1 done + 2 pending → 重跑 3 done |
 | ch04 四策略检索 | `uv run python -m eval.run_rag_bench --case retrieval` | MRR@10：dense 0.805 / bm25 0.757 / **hybrid 0.822** / hybrid_rerank 0.786；hybrid 综合最优 |
 | ch04 生成与拒答 | `uv run python -m eval.run_rag_bench --case full` | hybrid_rerank 误拒率 5.9%、Faithfulness 0.990、引用有效率 100%；负例 6/6 拒答、低置信度池 +6 |
@@ -260,6 +317,18 @@ curl -N -X POST localhost:8000/api/chat -H 'Content-Type: application/json' \
 curl -N -X POST localhost:8000/api/chat -H 'Content-Type: application/json' \
   -d '{"session_id":"demo4","user_id":"visitor-1","message":"支持货到付款吗"}'
 
+# ch05：知识类先走强制检索，回答带 [n]；有 stage 事件
+curl -N -X POST localhost:8000/api/chat -H 'Content-Type: application/json' \
+  -d '{"session_id":"demo5","user_id":"visitor-1","message":"退货政策是什么"}'
+
+# ch05：投诉 → 固定安抚 + actions（前端两个按钮）
+curl -N -X POST localhost:8000/api/chat -H 'Content-Type: application/json' \
+  -d '{"session_id":"demo6","user_id":"visitor-1","message":"我要投诉"}'
+
+# ch05：用户点「建工单」才写 tickets
+curl -X POST localhost:8000/api/actions/ticket -H 'Content-Type: application/json' \
+  -d '{"session_id":"demo6","user_id":"visitor-1","description":"我要投诉：商品破损","ticket_type":"投诉"}'
+
 curl -X POST localhost:8000/api/extract -H 'Content-Type: application/json' \
   -d '{"text":"订单 2024051234 的鞋子尺码不对，我想换成大一码的"}'
 # → {"order_id":"2024051234","issue_type":"换货","expected_resolution":"换成大一码的"}
@@ -283,16 +352,18 @@ app/
   llm.py           模型工厂：配置 → 一个 OpenAI 协议客户端
   memory.py        会话存储 + token 预算裁剪
   schemas.py       请求体与提取结果模型
-  prompts/         客服 System Prompt / 提取 Prompt / 挖掘 Prompt
-  routers/         chat.py（SSE + 单轮工具链）、extract.py
+  agent/           ch05 LangGraph：state / graph / nodes / react / streaming / runtime
+  prompts/         客服 / 提取 / 挖掘 / 意图 / ch05 固定话术 Prompt
+  routers/         chat.py（SSE 转发）、actions.py（建工单）、extract.py
   main.py          只做装配
 knowledge/          9 篇 Markdown 知识文档（切块前原文，73 个 chunk）
-scripts/            build_knowledge / mine_qa / setup_reranker / 连通性 smoke
+scripts/            build_knowledge / mine_qa / bare_agent_loop / 连通性 smoke
 sql/                建表与种子数据（教程版本 DDL）
-eval/               40 题评估集与六个真实服务验收脚本（含四策略 bench）
-tests/              347 个单测，不打上游、不打真库
-static/index.html   单文件聊天页（引用来源面板 + 本地反馈）
-dev-notes/          ch01.md · ch02.md · ch03.md · ch04.md，逐阶段开发留痕（含翻车与返工）
+eval/               40 题评估集与七个真实服务验收脚本（含四策略 bench、ch05 五条）
+tests/              388 个单测，不打上游、不打真库
+static/index.html   单文件聊天页（引用面板 + 本地反馈 + 转人工/建工单）
+data/               本地 LangGraph 检查点（.gitignore，不进 git）
+dev-notes/          ch01.md ~ ch05.md，逐阶段开发留痕（含翻车与返工）
 docs/superpowers/   各章的 spec 与实施计划
 ```
 
@@ -326,10 +397,17 @@ docs/superpowers/   各章的 spec 与实施计划
   最多 200 条，不上传。
 - **挖掘不自动入库**：`mine_qa` 只写暂存表，`kept` 项要人看过、再跑
   `build_knowledge` 才进知识库。
+- **ch05 用 Workflow 做骨架、Agent 只做一个节点**：分流、检索、闸门、固定
+  出口都是确定性代码；ReAct 循环封在 `agent` 节点里，步数/Token 预算可控。
+- **检查点只在为空时灌历史**：否则每一轮都会把 MySQL 历史再追加一遍，
+  消息翻倍；尾部残轮进图前先修，finalize 按条数瘦身。
+- **转人工与建工单分开**：转人工是前端模拟；建工单才写 `tickets`。两个按钮
+  互不绑定，用户不点就继续普通对话。
 
-## 后续章节明确不做（ch05+）
+## 后续章节明确不做（ch06+）
 
-Agent 循环、Langfuse 观测、鉴权与限流。
+指代消解与意图识别正式版、上下文管理策略升级、Langfuse/可观测平台、MCP
+接入、数据飞轮入库、鉴权与限流。
 
 架构不得阻碍它们——依赖单向，`routers/` 不被下层 import，后续章节的层能直接插进来。
 
@@ -341,10 +419,12 @@ Agent 循环、Langfuse 观测、鉴权与限流。
 | `docs/superpowers/specs/2026-10-13-…-function-calling-design.md` | ch02 的 spec，**ch02 冲突时以它为准** |
 | `docs/superpowers/specs/2026-10-22-…-rag-design.md` | ch03 的 spec，**ch03 冲突时以它为准** |
 | `docs/superpowers/specs/2026-10-29-…-hybrid-rerank-design.md` | ch04 的 spec，**ch04 冲突时以它为准** |
+| `docs/superpowers/specs/2026-11-20-…-langgraph-workflow-design.md` | ch05 的 spec，**ch05 冲突时以它为准** |
 | `docs/superpowers/plans/2026-10-10-…-pure-conversation.md` | ch01：9 个任务的实施计划 |
 | `docs/superpowers/plans/2026-10-14-…-function-calling.md` | ch02：12 个任务的实施计划 |
 | `docs/superpowers/plans/2026-10-23-…-rag.md` | ch03：15 个任务的实施计划 |
 | `docs/superpowers/plans/2026-10-29-…-hybrid-rerank.md` | ch04：20 个任务的实施计划 |
-| `dev-notes/ch01.md` · `ch02.md` · `ch03.md` · `ch04.md` | 开发过程留痕：关键原话、裁定、翻车与返工 |
+| `docs/superpowers/plans/2026-11-20-…-langgraph-workflow.md` | ch05：12 个任务的实施计划 |
+| `dev-notes/ch01.md` · `ch02.md` · `ch03.md` · `ch04.md` · `ch05.md` | 开发过程留痕：关键原话、裁定、翻车与返工 |
 | `eval/reports/2026-11-18-ch04-rag.md` | 四策略检索、生成质量与负例拒答的验收报告（11-11 / 11-17 为历史中间报告） |
 | `CLAUDE.md` | 给 Claude Code 的工作约定 |

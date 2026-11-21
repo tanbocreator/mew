@@ -62,6 +62,7 @@ CASES = [
         "message": "退货政策是什么",
         "expect_tools": {"query_faq"},
         "expect_not_found": False,
+        "expect_retrieval_stage": True,
         "answer_checks": "命中种子数据",
     },
     {
@@ -69,6 +70,7 @@ CASES = [
         "message": "支持货到付款吗",
         "expect_tools": {"query_faq"},
         "expect_not_found": True,
+        "expect_retrieval_stage": True,
         "answer_checks": "如实说没查到",
     },
 ]
@@ -99,6 +101,23 @@ def parse_sse(text: str) -> list[tuple[str, dict]]:
         elif line.startswith("data: "):
             events.append((name, json.loads(line[len("data: "):])))
     return events
+
+
+def _stage_nodes(events: list[tuple[str, dict]]) -> list[str]:
+    return [data.get("node") for name, data in events if name == "stage"]
+
+
+def _tracks_are_paired(rows: list[Message]) -> bool:
+    """所有 tool 行都能对上某个 assistant 的 tool_call id，且没有悬空调用。"""
+    pending: set[str] = set()
+    for row in rows:
+        if row.role == "assistant" and row.tool_calls:
+            pending.update(call["id"] for call in row.tool_calls)
+        elif row.role == "tool":
+            if row.tool_call_id not in pending:
+                return False
+            pending.discard(row.tool_call_id)
+    return not pending
 
 
 async def _tool_ground_truth(tool_name: str, order_id: str) -> str:
@@ -171,22 +190,25 @@ async def main() -> int:
                 print(f"事件序列：{seq}")
                 print(f"客服：{answer or '（空）'}")
 
-                check("事件流里有 tool_start", bool(starts))
-                check("事件流里有 tool_end", bool(ends))
+                stages = _stage_nodes(events)
+                if case.get("expect_retrieval_stage"):
+                    # ch05 知识类先强制检索；可能不再出现 query_faq 工具徽章。
+                    check(
+                        "走到强制检索节点（或 query_faq 工具）",
+                        "retrieve_knowledge" in stages
+                        or any(s["name"] == "query_faq" for s in starts),
+                    )
+                else:
+                    check("事件流里有 tool_start", bool(starts))
+                    check("事件流里有 tool_end", bool(ends))
+
                 check("正常结束（有 done、没有 error）", "done" in seq and "error" not in seq)
-                if starts and ends:
+                if starts:
                     check(
                         f"调用的工具在预期集合内（实际 {[s['name'] for s in starts]}）",
                         {s["name"] for s in starts} <= case["expect_tools"],
                     )
-                    if case["expect_not_found"]:
-                        # ch04 起「有候选但证据不足」走 refused，与 not_found
-                        # 同样是明确拒答；两者都不落工具轨迹。
-                        check(
-                            "tool_end 标记未回答（not_found 或 refused）",
-                            bool(ends[0]["not_found"] or ends[0].get("refused")),
-                        )
-                    else:
+                    if ends and not case["expect_not_found"]:
                         check(
                             "tool_end 没有标记 not_found / refused",
                             ends[0]["not_found"] is False
@@ -236,22 +258,22 @@ async def main() -> int:
                 print(f"落库 {len(rows)} 条：{roles}")
 
                 if case["expect_not_found"]:
-                    # 2026-10-19 的规矩：没找到的那一对工具轨迹不落库
+                    # 2026-10-19 的规矩：没找到/拒答的那一对工具轨迹不落库
                     check("没找到：只落 user + 最终回答", roles == ["user", "assistant"])
                     if len(rows) == 2:
                         check("最终回答那一行不带 tool_calls", rows[1].tool_calls is None)
                         check("user 消息原文落库", rows[0].content == case["message"])
                 else:
+                    # ch05 允许多步 Agent：落库不再固定 4 条，只要求
+                    # user 开头、assistant 结尾、每个 tool 行都能对上一个 call。
                     check(
-                        "落库四条且顺序正确",
-                        roles == ["user", "assistant", "tool", "assistant"],
+                        "落库以 user 开头、assistant 结尾",
+                        roles[0] == "user" and roles[-1] == "assistant",
                     )
-                    if len(rows) == 4:
-                        call_id = rows[1].tool_calls[0]["id"]
-                        check("assistant(tool_calls) 与 tool 行 id 对得上", rows[2].tool_call_id == call_id)
-                        check("工具返回的内容已落库", bool(rows[2].content))
-                        check("最终回答那一行不带 tool_calls", rows[3].tool_calls is None)
-                        check("user 消息原文落库", rows[0].content == case["message"])
+                    check("工具轨迹成对（无悬空 tool_call）", _tracks_are_paired(rows))
+                    check("至少 user + 最终回答", len(rows) >= 2)
+                    check("最终回答那一行不带 tool_calls", rows[-1].tool_calls is None)
+                    check("user 消息原文落库", rows[0].content == case["message"])
 
     print("\n" + "=" * 60)
     if failures:
