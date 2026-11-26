@@ -18,12 +18,14 @@ _REQUIRED: tuple[tuple[str, str], ...] = (
 )
 
 
-def get_chat_model() -> ChatOpenAI:
+def get_chat_model(model: str | None = None) -> ChatOpenAI:
     """构造上游客户端。配置有缺就抛，不返回半残的实例。
 
-    校验放在这里而不是 Settings 里：Settings 必须能在没有 .env 的
-    干净环境被 import（否则测试收集阶段就炸），所以它的字段默认空串，
-    真正的非空检查由本函数承担——这里出错时错误信息能直指缺哪个变量。
+    `model` 只覆盖模型名（ch06 的意图降级路用它拿小模型）；base_url /
+    api_key / temperature / extra_body 仍来自同一份配置。校验放在这里而
+    不是 Settings 里：Settings 必须能在没有 .env 的干净环境被 import
+    （否则测试收集阶段就炸），真正的非空检查由本函数承担——这里出错时
+    错误信息能直指缺哪个变量。
     """
     missing = [env for attr, env in _REQUIRED if not getattr(settings, attr)]
     if missing:
@@ -35,7 +37,7 @@ def get_chat_model() -> ChatOpenAI:
     return ChatOpenAI(
         base_url=settings.llm_base_url,
         api_key=settings.llm_api_key,
-        model=settings.llm_model,
+        model=model or settings.llm_model,
         temperature=settings.llm_temperature,
         **_extra_body(),
     )

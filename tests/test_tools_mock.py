@@ -10,6 +10,7 @@ import json
 import pytest
 
 from app.tools import ALL_TOOLS, TOOLS_BY_NAME
+from app.tools.order import list_orders_for_user, lookup_order
 from app.tools.runner import run_tool
 
 # 每个 mock 工具**允许**出现在 JSON Schema 里的形参，一个不多一个不少。
@@ -121,3 +122,47 @@ async def test_logistics_traces_are_ordered_in_time() -> None:
     assert len(traces) >= 2
     times = [t["time"] for t in traces]
     assert times == sorted(times)
+
+
+@pytest.mark.asyncio
+async def test_lookup_order_agrees_with_query_order():
+    order = lookup_order("A20261016001")
+    tool = await _content("query_order", {"order_id": "A20261016001"})
+    for key in (
+        "order_id",
+        "status",
+        "amount",
+        "created_at",
+        "signed_at",
+        "category",
+        "product",
+        "tracking_no",
+    ):
+        assert order[key] == tool[key]
+
+
+def test_lookup_order_signed_at_only_when_signed():
+    statuses = set()
+    for index in range(40):
+        order = lookup_order(f"X{index}")
+        statuses.add(order["status"])
+        assert (order["signed_at"] is not None) == (order["status"] == "已签收")
+    assert "已签收" in statuses, "样本里必须出现已签收，否则只测了 None 分支"
+
+
+def test_list_orders_for_user_is_deterministic_unique_and_consistent():
+    first = list_orders_for_user("visitor-1")
+    second = list_orders_for_user("visitor-1")
+    other = list_orders_for_user("visitor-2")
+
+    assert first == second
+    assert first != other
+    assert len(first) == 3
+    assert len({item["order_id"] for item in first}) == 3
+    for item in first:
+        assert item == lookup_order(item["order_id"])
+
+
+def test_order_helpers_are_not_model_tools():
+    assert "lookup_order" not in TOOLS_BY_NAME
+    assert "list_orders_for_user" not in TOOLS_BY_NAME

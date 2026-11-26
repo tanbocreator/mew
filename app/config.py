@@ -154,9 +154,27 @@ class Settings(BaseSettings):
     agent_token_budget: int = 12000
     agent_max_output_tokens: int = 1024
     agent_max_tool_calls_per_step: int = 4
-    # 意图识别只做一次轻量结构化调用；超过 5s 就 fail-open 到售后，
+    # 意图识别只做一次轻量结构化调用；超过 5s 就 fail-open 到「其他」，
     # 不让分类器把用户卡在入口。
     intent_timeout_seconds: float = 5
+
+    # ── ch06 指代消解 / 意图识别 / 退款子流程 ──
+    # 指代消解读最近 N 条纯文本历史；订单号必须在这段历史或当前话里逐字出现。
+    coreference_history_messages: int = 10
+    coreference_timeout_seconds: float = 6
+    # 空 = 直接用主模型；非空 = 小模型先判，低置信度升级主模型重判一次。
+    # 默认空是刻意的：先把准确率做上去，成本吃紧时再开降级路。
+    intent_model: str = ""
+    intent_escalation_model: str = ""
+    intent_escalation_threshold: float = 0.6
+    intent_escalation_timeout_seconds: float = 5
+    # Query 扩写只发生在退款/售后子流程的检索侧；索引侧零改动。
+    query_expansion_timeout_seconds: float = 3
+    query_expansion_max_queries: int = 4
+    # 多查询 hybrid + 一次重排的整体 deadline，比单查询宽。
+    refund_retrieval_timeout_seconds: float = 20
+    # 订单选择器最多展示几张。
+    order_picker_limit: int = 3
 
 
 settings = Settings()
