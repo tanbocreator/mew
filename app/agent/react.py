@@ -22,6 +22,7 @@ from app.agent.tool_exec import build_trace_rows, execute_tool
 from app.agent.tools import AGENT_TOOLS
 from app.config import settings
 from app.prompts.customer_service import render_system_message
+from app.prompts.refund import REFUND_ADDENDUM
 from app.prompts.workflow import (
     AGENT_ADDENDUM,
     AGENT_BUDGET_REPLY,
@@ -40,15 +41,43 @@ _ACTION_ORDER = ("transfer_human", "create_ticket")
 _ACTION_LABELS = {"transfer_human": "转人工", "create_ticket": "建工单"}
 
 
+_ORDER_PROMPT_FIELDS = (
+    ("order_id", "订单号"),
+    ("product", "商品"),
+    ("category", "品类"),
+    ("status", "状态"),
+    ("created_at", "下单时间"),
+    ("signed_at", "签收时间"),
+    ("amount", "金额"),
+)
+
+
+def _format_order_for_prompt(order: dict) -> str:
+    lines = []
+    for key, label in _ORDER_PROMPT_FIELDS:
+        value = order.get(key)
+        if value is not None:
+            lines.append(f"- {label}：{value}")
+    return "\n".join(lines)
+
+
 def _system_prompt(state: ChatState, max_steps: int) -> str:
-    """主 Prompt + 本章附加规则 + 本轮证据（如果有）。"""
+    """主 Prompt + 本章附加规则 + 订单信息 + 证据 + 退款判断规则。"""
     parts = [
         render_system_message().content,
         AGENT_ADDENDUM.format(max_steps=max_steps),
     ]
+    order = state.get("refund_order")
+    if order:
+        parts.append(
+            "# 本轮订单信息（系统查询结果，权威数据，不要改写）\n"
+            + _format_order_for_prompt(order)
+        )
     evidence = state.get("evidence")
     if evidence:
         parts.append("# 本轮知识库检索结果\n" + evidence)
+    if state.get("exit_route") == "refund":
+        parts.append(REFUND_ADDENDUM)
     return "\n\n".join(parts)
 
 

@@ -350,8 +350,14 @@ async def test_refund_route_with_order_retrieves_policy_and_agent():
         "retrieve_policy",
         "confidence_gate",
         "agent",
+        "offer_refund",
         "finalize_log",
     ]
+    assert any(
+        chunk["data"].get("type") == "refund_form"
+        for chunk in chunks
+        if chunk.get("type") == "custom"
+    )
     assert final.values["refund_order"]["order_id"] == "1001"
 
 
@@ -413,7 +419,28 @@ async def test_resume_turn_skips_classifier():
 
 
 @pytest.mark.asyncio
-async def test_refund_policy_without_order_skips_selector():
+async def test_business_agent_does_not_emit_refund_form():
+    model = ScriptedChatModel([text_chunks("物流运输中")])
+
+    graph = build_graph(
+        make_deps(
+            model=model,
+            classify_intent=lambda q: _intent(Intent.LOGISTICS),
+        ),
+        InMemorySaver(),
+    )
+
+    chunks, _ = await _collect(graph, _input("订单 1001 的物流到哪了"))
+
+    assert not any(
+        chunk["data"].get("type") == "refund_form"
+        for chunk in chunks
+        if chunk.get("type") == "custom"
+    )
+
+
+@pytest.mark.asyncio
+async def test_refund_policy_without_order_skips_selector_and_form():
     async def understand(question, history, *, selected_order_id=None):
         return QueryUnderstanding("退货政策是什么", [], None, False)
 
@@ -447,6 +474,7 @@ async def test_refund_policy_without_order_skips_selector():
     stages = _stages(chunks)
 
     assert "order_select" not in names
+    assert "refund_form" not in names
     assert "acquire_order" in stages
     assert "retrieve_policy" in stages and "agent" in stages
     assert final.values["refund_order"] is None

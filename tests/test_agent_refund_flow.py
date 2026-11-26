@@ -8,7 +8,7 @@ from langchain_core.messages import HumanMessage
 from app.agent.nodes import Nodes
 from app.agent.understanding import QueryUnderstanding
 from app.config import settings
-from app.prompts.refund import NO_ORDER_REPLY, ORDER_SELECT_REPLY
+from app.prompts.refund import NO_ORDER_REPLY, ORDER_SELECT_REPLY, REFUND_REASONS
 from app.rag.retrieval import RetrievedChunk
 from app.tools.order import list_orders_for_user
 from tests.agent_fakes import make_deps
@@ -294,3 +294,36 @@ async def test_resume_without_pending_falls_back_to_normal():
 
     assert update["resume_refund"] is False
     assert update["resolved_query"] == "我选择订单 SO1"
+
+
+@pytest.mark.asyncio
+async def test_offer_refund_emits_form_for_refund_with_order():
+    nodes, events = _nodes()
+
+    update = await nodes.offer_refund(
+        {
+            "turn_id": "t",
+            "intent": "退款退货",
+            "refund_order": {"order_id": "SO1"},
+            "gate_status": "ok",
+        }
+    )
+
+    assert update == {}
+    form = [event for event in events if event["type"] == "refund_form"][0]
+    assert form["order_id"] == "SO1"
+    assert form["reasons"] == list(REFUND_REASONS)
+
+
+@pytest.mark.asyncio
+async def test_offer_refund_skips_for_after_sales_or_missing_order():
+    nodes, events = _nodes()
+
+    await nodes.offer_refund(
+        {"turn_id": "t", "intent": "售后", "refund_order": {"order_id": "SO1"}}
+    )
+    await nodes.offer_refund(
+        {"turn_id": "t", "intent": "退款退货", "refund_order": None}
+    )
+
+    assert not [event for event in events if event["type"] == "refund_form"]

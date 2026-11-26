@@ -10,6 +10,7 @@ from langgraph.graph.state import CompiledStateGraph
 from app.agent.deps import AgentDeps
 from app.agent.nodes import (
     Nodes,
+    after_agent_key,
     gate_key,
     order_key,
     resume_key,
@@ -31,6 +32,7 @@ def build_graph(deps: AgentDeps, checkpointer) -> CompiledStateGraph:
     builder.add_node("retrieve_policy", nodes.retrieve_policy)
     builder.add_node("confidence_gate", nodes.confidence_gate)
     builder.add_node("agent", nodes.agent)
+    builder.add_node("offer_refund", nodes.offer_refund)
     builder.add_node("complaint_reply", nodes.complaint_reply)
     builder.add_node("chitchat_reply", nodes.chitchat_reply)
     builder.add_node("fallback_reply", nodes.fallback_reply)
@@ -79,7 +81,15 @@ def build_graph(deps: AgentDeps, checkpointer) -> CompiledStateGraph:
         },
     )
 
-    builder.add_edge("agent", "finalize_log")
+    builder.add_conditional_edges(
+        "agent",
+        after_agent_key,
+        {
+            "refund_form": "offer_refund",
+            "finalize": "finalize_log",
+        },
+    )
+    builder.add_edge("offer_refund", "finalize_log")
     builder.add_edge("complaint_reply", "finalize_log")
     builder.add_edge("chitchat_reply", "finalize_log")
     builder.add_edge("fallback_reply", "finalize_log")

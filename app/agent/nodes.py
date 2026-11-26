@@ -17,13 +17,18 @@ from app.agent.deps import AgentDeps, Emit, langgraph_emit
 from app.agent.state import (
     ChatState,
     ExitRoute,
+    Intent,
     ensure_message_id,
     exit_for_intent,
     sanitize_messages,
 )
 from app.config import settings
 from app.prompts.customer_service import REFUSAL_REPLY
-from app.prompts.refund import NO_ORDER_REPLY, ORDER_SELECT_REPLY
+from app.prompts.refund import (
+    NO_ORDER_REPLY,
+    ORDER_SELECT_REPLY,
+    REFUND_REASONS,
+)
 from app.prompts.workflow import (
     CHITCHAT_REPLY,
     COMPLAINT_REPLY,
@@ -381,6 +386,40 @@ class Nodes:
             "retrieval_error": None,
         }
 
+    async def offer_refund(self, state: ChatState) -> dict:
+        """退款退货 + 具体订单 + 闸门 ok：推退款表单。
+
+        表单是**申请入口，不是批准**；note 明确写「需人工审核」。售后不自动
+        弹——维修/发票问题弹「申请退款」会误导，用户明确要退款时下一轮会
+        被判成退款退货。
+        """
+        turn = state.get("turn_id")
+        order = state.get("refund_order") or {}
+        order_id = order.get("order_id")
+        eligible = (
+            state.get("intent") == Intent.REFUND.value
+            and bool(order_id)
+            and state.get("gate_status") == "ok"
+        )
+        self._stage(
+            "offer_refund",
+            turn=turn,
+            order_id=order_id,
+            offered=eligible,
+        )
+        if not eligible:
+            return {}
+
+        self._emit(
+            {
+                "type": "refund_form",
+                "order_id": order_id,
+                "reasons": list(REFUND_REASONS),
+                "note": "提交后由人工审核，最终结果以审核为准。",
+            }
+        )
+        return {}
+
     async def confidence_gate(self, state: ChatState) -> dict:
         """三档：ok / not_found / refused；检索故障单独 error。
 
@@ -570,6 +609,17 @@ def resume_key(state: ChatState) -> str:
 def order_key(state: ChatState) -> str:
     """条件边：缺订单等待选卡片；有订单 / 泛政策继续检索。"""
     return "wait" if state.get("awaiting_slot") == "order_id" else "ready"
+
+
+def after_agent_key(state: ChatState) -> str:
+    """条件边：只有退款退货 + 具体订单 + 闸门 ok 才推退款表单。"""
+    if (
+        state.get("intent") == Intent.REFUND.value
+        and state.get("refund_order")
+        and state.get("gate_status") == "ok"
+    ):
+        return "refund_form"
+    return "finalize"
 
 
 def gate_key(state: ChatState) -> str:
