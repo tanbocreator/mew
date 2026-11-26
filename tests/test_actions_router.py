@@ -112,3 +112,74 @@ async def test_no_messages_row_is_written(client, sqlite_session_factory):
     assert resp.status_code == 200
     # 用户点击动作不是一轮对话；写 messages 会让下一轮模型把它当成自己说过的话
     assert await _message_count(sqlite_session_factory) == 0
+
+
+def _refund_body(**overrides):
+    body = {
+        "session_id": "refund-s1",
+        "user_id": "u1",
+        "order_id": "SO123456",
+        "reason": "质量问题",
+    }
+    body.update(overrides)
+    return body
+
+
+@pytest.mark.asyncio
+async def test_refund_action_writes_ticket(client, sqlite_session_factory):
+    resp = await client.post("/api/actions/refund", json=_refund_body())
+
+    assert resp.status_code == 200
+    assert "退款申请已提交" in resp.json()["message"]
+    tickets = await _tickets(sqlite_session_factory)
+    assert len(tickets) == 1
+    assert tickets[0].ticket_type == "售后"
+    assert "SO123456" in tickets[0].description
+    assert "质量问题" in tickets[0].description
+
+
+@pytest.mark.asyncio
+async def test_refund_invalid_reason_returns_400(client):
+    resp = await client.post(
+        "/api/actions/refund", json=_refund_body(reason="随便")
+    )
+
+    assert resp.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_refund_tool_failure_returns_502(client, monkeypatch):
+    async def broken(*args, **kwargs):
+        return ToolOutcome(
+            tool_call_id="c1",
+            name="create_ticket",
+            ok=False,
+            content="工单系统暂时不可用",
+            elapsed_ms=1,
+        )
+
+    monkeypatch.setattr("app.routers.actions.run_tool", broken)
+
+    resp = await client.post("/api/actions/refund", json=_refund_body())
+
+    assert resp.status_code == 502
+    assert "工单系统暂时不可用" in resp.json()["detail"]
+
+
+@pytest.mark.asyncio
+async def test_refund_no_messages_row(client, sqlite_session_factory):
+    resp = await client.post("/api/actions/refund", json=_refund_body())
+
+    assert resp.status_code == 200
+    assert await _message_count(sqlite_session_factory) == 0
+
+
+@pytest.mark.asyncio
+async def test_refund_missing_session_creates_conversation(
+    client, store, sqlite_session_factory
+):
+    resp = await client.post("/api/actions/refund", json=_refund_body())
+
+    assert resp.status_code == 200
+    assert store.get("refund-s1") is not None
+    assert len(await _conversations(sqlite_session_factory)) == 1
