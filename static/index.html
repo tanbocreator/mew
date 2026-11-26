@@ -155,6 +155,48 @@
   .action-btn:active:not(:disabled) { transform: translateY(1px); box-shadow: var(--press); }
   .action-btn.done { color: var(--muted); border-color: var(--line); background: var(--bg); }
 
+  /* 订单卡片：缺订单号时由 order_select 事件渲染。每张卡片是信息块，
+     不是胶囊按钮；点选后同组卡片全部禁用，自动发下一轮。 */
+  .row.orders {
+    margin-top: -6px; padding-left: 47px;
+    display: flex; gap: 10px; flex-wrap: wrap;
+  }
+  .order-card {
+    display: flex; flex-direction: column; align-items: flex-start; gap: 3px;
+    height: auto; min-width: 170px; max-width: 240px; padding: 10px 12px;
+    text-align: left; font-size: 12px; line-height: 1.45;
+    background: var(--panel); color: var(--text);
+    border: 1.5px solid var(--line); border-radius: 12px;
+    box-shadow: var(--press);
+  }
+  .order-card:hover:not(:disabled) {
+    border-color: var(--accent); transform: none;
+    box-shadow: 0 2px 0 var(--line);
+  }
+  .order-card[data-selected="1"] {
+    border-color: var(--accent); background: var(--bg-deep);
+  }
+  .order-card .order-id { font-weight: 700; color: var(--accent-deep); }
+  .order-card .order-meta { color: var(--muted); }
+
+  /* 退款表单：卡片式，固定类目下拉 + 提交；它出现在 Agent 回答之后。 */
+  .row.refund { margin-top: -6px; padding-left: 47px; }
+  .refund-card {
+    display: flex; flex-direction: column; gap: 8px;
+    width: min(360px, 100%); padding: 12px 14px;
+    background: var(--panel); border: 1.5px solid var(--line);
+    border-radius: 12px; box-shadow: var(--press);
+  }
+  .refund-card .refund-title { font-size: 13px; font-weight: 700; }
+  .refund-card .refund-note { font-size: 11px; color: var(--muted); }
+  .refund-card .refund-row { display: flex; gap: 8px; align-items: center; }
+  .refund-card select {
+    flex: 1; height: 34px; padding: 0 8px; font: inherit; font-size: 13px;
+    color: var(--text); background: var(--bg);
+    border: 1.5px solid var(--line); border-radius: 8px;
+  }
+  .refund-card button.action-btn { height: 34px; padding: 0 14px; font-size: 13px; }
+
   /* 系统提示（已转接人工客服 / 建单结果）居中显示，不冒充客服说的话。 */
   .row.system { justify-content: center; }
   .system-note {
@@ -504,6 +546,154 @@ async function onAction(turn, item, button) {
   // 未知动作：不在前端自作主张执行。
 }
 
+// ── 订单卡片与退款表单（ch06 槽位交互）─────────────────────────────────
+// 订单号缺失时后端推 order_select；用户点选后自动发下一轮，隐藏字段
+// selected_order_id 是权威回填值，页面不解析文本。退款表单出现在 Agent
+// 判断之后，提交走 /api/actions/refund。
+
+function renderOrderSelect(turn, payload) {
+  const items = Array.isArray(payload.items) ? payload.items : [];
+  if (items.length === 0) return;
+
+  if (!turn.orderRow) {
+    const row = document.createElement("div");
+    row.className = "row orders";
+    turn.orderRow = row;
+    turn.orderButtons = [];
+    log.appendChild(row);
+  }
+  turn.orderIntent = payload.intent || "退款";
+
+  for (const item of items) {
+    if (!item || !item.order_id) continue;
+    const card = document.createElement("button");
+    card.type = "button";
+    card.className = "order-card";
+
+    const orderId = document.createElement("span");
+    orderId.className = "order-id";
+    orderId.textContent = "订单 " + item.order_id;
+
+    const product = document.createElement("span");
+    product.textContent = item.product || "商品";
+
+    const summary = document.createElement("span");
+    summary.className = "order-meta";
+    summary.textContent = [item.status, item.amount != null ? "¥" + item.amount : ""]
+      .filter(Boolean)
+      .join(" · ");
+
+    const dates = document.createElement("span");
+    dates.className = "order-meta";
+    dates.textContent =
+      "下单 " + (item.created_at || "-") +
+      (item.signed_at ? " · 签收 " + item.signed_at : "");
+
+    card.appendChild(orderId);
+    card.appendChild(product);
+    card.appendChild(summary);
+    card.appendChild(dates);
+    card.addEventListener("click", () => chooseOrder(turn, item, card));
+    turn.orderButtons.push(card);
+    turn.orderRow.appendChild(card);
+  }
+  follow();
+}
+
+async function chooseOrder(turn, item, card) {
+  if (sending || turn.orderChosen) return;
+  turn.orderChosen = true;
+  for (const button of turn.orderButtons || []) button.disabled = true;
+  card.dataset.selected = "1";
+  systemNote("已选择订单 " + item.order_id);
+  await send(
+    "我选择订单 " + item.order_id + "，继续处理" + (turn.orderIntent || "退款"),
+    { selected_order_id: item.order_id },
+  );
+}
+
+function renderRefundForm(turn, payload) {
+  if (!payload || !payload.order_id || turn.refundRow) return;
+
+  const row = document.createElement("div");
+  row.className = "row refund";
+  const card = document.createElement("div");
+  card.className = "refund-card";
+
+  const title = document.createElement("div");
+  title.className = "refund-title";
+  title.textContent = "申请退款 · 订单 " + payload.order_id;
+
+  const note = document.createElement("div");
+  note.className = "refund-note";
+  note.textContent = payload.note || "提交后由人工审核，最终结果以审核为准。";
+
+  const select = document.createElement("select");
+  for (const reason of payload.reasons || []) {
+    const option = document.createElement("option");
+    option.value = reason;
+    option.textContent = reason;
+    select.appendChild(option);
+  }
+
+  const controls = document.createElement("div");
+  controls.className = "refund-row";
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "action-btn";
+  button.textContent = "提交退款申请";
+  button.addEventListener("click", () =>
+    submitRefund(turn, payload.order_id, select.value, button),
+  );
+  controls.appendChild(select);
+  controls.appendChild(button);
+
+  card.appendChild(title);
+  card.appendChild(note);
+  card.appendChild(controls);
+  row.appendChild(card);
+  log.appendChild(row);
+  turn.refundRow = row;
+  follow();
+}
+
+async function submitRefund(turn, orderId, reason, button) {
+  if (button.dataset.loading === "1" || button.dataset.done === "1") return;
+  button.dataset.loading = "1";
+  button.disabled = true;
+  const original = button.textContent;
+  button.textContent = "提交中…";
+
+  try {
+    const resp = await fetch("/api/actions/refund", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        session_id: sessionId,
+        user_id: userId,
+        order_id: orderId,
+        reason,
+      }),
+    });
+    const payload = await resp.json().catch(() => ({}));
+    if (!resp.ok) {
+      const detail = typeof payload.detail === "string"
+        ? payload.detail
+        : `请求失败（${resp.status}）`;
+      throw new Error(detail);
+    }
+    button.dataset.done = "1";
+    button.textContent = "已提交";
+    systemNote(payload.message || "退款申请已提交");
+  } catch (err) {
+    systemNote("提交失败：" + err.message, true);
+    button.textContent = original;
+    button.disabled = false;
+  } finally {
+    delete button.dataset.loading;
+  }
+}
+
 // ── 引用、来源面板与本地反馈 ───────────────────────────────────────────
 
 const FEEDBACK_KEY = "mew.feedback.v1";
@@ -744,6 +934,12 @@ function handle(event, data, turn) {
     turn.actions = Array.isArray(payload.items) ? payload.items : [];
     renderActions(turn);
     return;                                // 动作事件不碰光标
+  } else if (event === "order_select") {
+    renderOrderSelect(turn, payload);
+    return;                                // 卡片事件不碰光标
+  } else if (event === "refund_form") {
+    renderRefundForm(turn, payload);
+    return;                                // 表单事件不碰光标
   } else if (event === "stage") {
     // 节点可见性只给日志/评估用，页面不展示。
     return;
@@ -774,15 +970,16 @@ function handle(event, data, turn) {
   follow();
 }
 
-async function send() {
-  const text = input.value.trim();
+async function send(textOverride, extra) {
+  const fromInput = textOverride === undefined;
+  const text = (fromInput ? input.value : textOverride).trim();
   if (!text || sending) return;
 
   sending = true;
   sendBtn.disabled = true;
   newBtn.disabled = true;
   input.disabled = true;
-  input.value = "";
+  if (fromInput) input.value = "";
 
   bubble("user", text);
   const replyEl = bubble("bot", "");
@@ -815,13 +1012,23 @@ async function send() {
     actions: null,
     actionRow: null,
     actionButtons: new Map(),
+    orderRow: null,
+    orderButtons: null,
+    orderChosen: false,
+    orderIntent: null,
+    refundRow: null,
   };
 
   try {
     const resp = await fetch("/api/chat", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ session_id: sessionId, user_id: userId, message: text }),
+      body: JSON.stringify({
+        session_id: sessionId,
+        user_id: userId,
+        message: text,
+        ...(extra || {}),
+      }),
     });
 
     if (!resp.ok) {
@@ -873,7 +1080,7 @@ newBtn.addEventListener("click", () => {
   input.focus();
 });
 
-sendBtn.addEventListener("click", send);
+sendBtn.addEventListener("click", () => send());
 input.addEventListener("keydown", (e) => {
   if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send(); }
 });
