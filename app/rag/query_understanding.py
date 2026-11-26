@@ -54,8 +54,14 @@ class QueryPlanDraft(BaseModel):
     )
 
 
-def _clean_keywords(values: list[str]) -> list[str]:
-    """去空、去重（保序）、截断。模型偶尔会重复或塞空白字符串。"""
+def clean_keywords(
+    values: list[str], *, max_items: int = MAX_KEYWORDS
+) -> list[str]:
+    """去空、去重（保序）、截断。模型偶尔会重复或塞空白字符串。
+
+    ch06 的指代消解也复用它，所以从私有函数提成公开接口；`max_items`
+    由调用方决定（当前两处都是 8）。
+    """
     seen: set[str] = set()
     result: list[str] = []
     for value in values or []:
@@ -64,7 +70,7 @@ def _clean_keywords(values: list[str]) -> list[str]:
             continue
         seen.add(word)
         result.append(word)
-        if len(result) == MAX_KEYWORDS:
+        if len(result) >= max_items:
             break
     return result
 
@@ -109,4 +115,4 @@ async def build_query_plan(
         logger.warning("查询改写返回空 canonical，退回原话")
         return QueryPlan(question, [])
 
-    return QueryPlan(canonical, _clean_keywords(getattr(draft, "keywords", [])))
+    return QueryPlan(canonical, clean_keywords(getattr(draft, "keywords", [])))
