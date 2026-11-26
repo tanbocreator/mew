@@ -18,6 +18,7 @@ from app.agent.understanding import QueryUnderstanding
 from app.config import settings
 from app.prompts.intent import INTENT_SYSTEM_PROMPT, IntentClassification
 from app.rag.gate import EvidenceDecision
+from app.rag.query_understanding import QueryPlan
 from app.rag.retrieval import RetrievedChunk
 
 logger = logging.getLogger(__name__)
@@ -33,7 +34,13 @@ class AgentDeps:
     model: BaseChatModel
     understand_query: Callable[..., Awaitable[QueryUnderstanding]]
     classify_intent: Callable[[str], Awaitable[IntentClassification]]
-    retrieve: Callable[[str], Awaitable[list[RetrievedChunk]]]
+    expand_queries: Callable[
+        [str, dict | None], Awaitable[list[str]]
+    ]
+    retrieve: Callable[[str, QueryPlan], Awaitable[list[RetrievedChunk]]]
+    retrieve_multi: Callable[
+        [Sequence[str], QueryPlan], Awaitable[list[RetrievedChunk]]
+    ]
     assess: Callable[
         [str, Sequence[RetrievedChunk]], Awaitable[EvidenceDecision]
     ]
@@ -128,8 +135,12 @@ def default_deps(model: BaseChatModel) -> AgentDeps:
     from app.llm import get_chat_model
     from app.rag.gate import assess_evidence
     from app.rag.low_confidence import record_low_confidence
-    from app.rag.query_understanding import build_query_plan
-    from app.rag.retrieval import Strategy, retrieve as rag_retrieve
+    from app.rag.query_understanding import build_expanded_queries
+    from app.rag.retrieval import (
+        Strategy,
+        retrieve as rag_retrieve,
+        retrieve_multi as rag_retrieve_multi,
+    )
 
     async def understand(
         question: str, history, *, selected_order_id: str | None = None
@@ -141,13 +152,33 @@ def default_deps(model: BaseChatModel) -> AgentDeps:
             selected_order_id=selected_order_id,
         )
 
-    async def retrieve(question: str) -> list[RetrievedChunk]:
-        plan = await build_query_plan(question)
+    async def expand_queries(
+        question: str, order: dict | None = None
+    ) -> list[str]:
+        return await build_expanded_queries(
+            question,
+            order,
+            timeout=settings.query_expansion_timeout_seconds,
+            max_queries=settings.query_expansion_max_queries,
+        )
+
+    async def retrieve(
+        question: str, plan: QueryPlan
+    ) -> list[RetrievedChunk]:
         return await rag_retrieve(
             question,
             strategy=Strategy.HYBRID_RERANK,
             top_k=settings.rag_rerank_top_n,
             plan=plan,
+        )
+
+    async def retrieve_multi(
+        queries: Sequence[str], plan: QueryPlan
+    ) -> list[RetrievedChunk]:
+        return await rag_retrieve_multi(
+            queries,
+            plan=plan,
+            top_k=settings.rag_rerank_top_n,
         )
 
     async def assess(
@@ -172,7 +203,9 @@ def default_deps(model: BaseChatModel) -> AgentDeps:
             primary_timeout=settings.intent_timeout_seconds,
             escalation_timeout=settings.intent_escalation_timeout_seconds,
         ),
+        expand_queries=expand_queries,
         retrieve=retrieve,
+        retrieve_multi=retrieve_multi,
         assess=assess,
         record_low_confidence=record_low_confidence,
     )

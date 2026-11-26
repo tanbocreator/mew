@@ -36,7 +36,7 @@ def _nodes(**kwargs):
 async def test_retrieve_knowledge_stores_dict_candidates():
     chunk = _chunk()
 
-    async def retrieve(question: str) -> list[RetrievedChunk]:
+    async def retrieve(question: str, plan) -> list[RetrievedChunk]:
         assert question == "邮费是多少"
         return [chunk]
 
@@ -52,7 +52,7 @@ async def test_retrieve_knowledge_stores_dict_candidates():
 
 @pytest.mark.asyncio
 async def test_retrieve_knowledge_timeout_sets_retrieval_error(monkeypatch):
-    async def slow(question: str) -> list[RetrievedChunk]:
+    async def slow(question: str, plan) -> list[RetrievedChunk]:
         await asyncio.sleep(1)
         return [_chunk()]
 

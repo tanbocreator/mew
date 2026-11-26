@@ -92,7 +92,7 @@ async def test_chitchat_stream_has_exact_reply_and_no_tool_events(write_queue):
 
 @pytest.mark.asyncio
 async def test_knowledge_stream_has_stage_events_and_citations(write_queue):
-    async def retrieve(question: str):
+    async def retrieve(question: str, plan):
         return [_chunk()]
 
     async def assess(question: str, hits):
@@ -104,7 +104,7 @@ async def test_knowledge_stream_has_stage_events_and_citations(write_queue):
         assess=assess,
     )
 
-    events = await _collect(graph, _turn("退货政策是什么"), write_queue)
+    events = await _collect(graph, _turn("这个型号支持快充吗"), write_queue)
     names = [name for name, _ in events]
     stages = [
         data["node"] for name, data in events if name == "stage"

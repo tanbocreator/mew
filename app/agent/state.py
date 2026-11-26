@@ -26,29 +26,29 @@ from app.prompts.intent import Intent
 
 
 class ExitRoute(str, Enum):
-    """四个出口。知识类是唯一会先检索再进 Agent 的出口。"""
+    """五个出口。知识类与退款类都会先检索再进 Agent。"""
 
     KNOWLEDGE = "knowledge"
     BUSINESS = "business"
+    REFUND = "refund"
     COMPLAINT = "complaint"
     CHITCHAT = "chitchat"
 
 
-# 用户 2026-11 明确给定的分流规则：
-#   商品咨询 / 退款退货 → 知识类（强制预检索）
-#   物流 / 订单 / 售后   → 业务数据类（Agent 自己调工具）
+# 用户 2026-11 明确给定的分流规则（ch06）：
+#   商品咨询             → 知识类（强制预检索，不扩写）
+#   退款退货 / 售后      → 退款确定性子流程（订单 + 扩写 + 强制政策检索）
+#   物流 / 订单 / 其他   → 业务数据类（Agent 自己调工具 / 澄清）
 #   投诉                 → 不进 Agent，固定安抚 + 双动作选项
 #   闲聊                 → 不进 Agent，固定话术
 EXIT_BY_INTENT: dict[str, str] = {
     Intent.PRODUCT.value: ExitRoute.KNOWLEDGE.value,
-    Intent.REFUND.value: ExitRoute.KNOWLEDGE.value,
+    Intent.REFUND.value: ExitRoute.REFUND.value,
     Intent.LOGISTICS.value: ExitRoute.BUSINESS.value,
     Intent.ORDER.value: ExitRoute.BUSINESS.value,
-    Intent.AFTER_SALES.value: ExitRoute.BUSINESS.value,
+    Intent.AFTER_SALES.value: ExitRoute.REFUND.value,
     Intent.COMPLAINT.value: ExitRoute.COMPLAINT.value,
     Intent.CHITCHAT.value: ExitRoute.CHITCHAT.value,
-    # ch06：拿不准/业务范围外进 Agent 澄清。退款/售后到 refund 的改动在
-    # Task 6 与子流程一起落，避免这里先出现一个不存在的出口。
     Intent.OTHER.value: ExitRoute.BUSINESS.value,
 }
 

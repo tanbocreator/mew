@@ -23,6 +23,7 @@ from app.agent.state import (
 )
 from app.config import settings
 from app.prompts.customer_service import REFUSAL_REPLY
+from app.prompts.refund import NO_ORDER_REPLY, ORDER_SELECT_REPLY
 from app.prompts.workflow import (
     CHITCHAT_REPLY,
     COMPLAINT_REPLY,
@@ -32,7 +33,9 @@ from app.prompts.workflow import (
 from app.agent.react import run_react_loop
 from app.rag.evidence import build_citations, render_evidence
 from app.rag.gate import EvidenceDecision
+from app.rag.query_understanding import QueryPlan
 from app.rag.retrieval import RetrievedChunk
+from app.tools.order import list_orders_for_user, lookup_order
 
 logger = logging.getLogger(__name__)
 
@@ -51,7 +54,7 @@ class Nodes:
         self._emit({"type": "stage", "node": node, **fields})
 
     async def resolve_coreference(self, state: ChatState) -> dict:
-        """指代消解 + Query 改写；顺手修掉上一轮中断留下的尾部残轮。
+        """指代消解 + Query 改写；续跑轮用已选订单补全并跳过意图分类。
 
         历史不包含本轮 user（最后一条）；`deps.understand_query` 内部只取
         最近 N 条纯文本 Human/AI，ToolMessage 与带 tool_calls 的 AI 会被跳过。
@@ -60,11 +63,60 @@ class Nodes:
         messages = state.get("messages", [])
         _, removed = sanitize_messages(messages[:-1])
 
+        selected = (state.get("selected_order_id") or "").strip() or None
+        pending_intent = state.get("pending_intent")
+        resume = (
+            state.get("awaiting_slot") == "order_id"
+            and bool(selected)
+            and bool(pending_intent)
+        )
+
+        if resume:
+            # 续跑轮用 pending_query（补全前的问题）+ 已选订单再补全一次；
+            # 不重新分类，意图就是等槽位时那个。
+            question = state.get("pending_query") or state.get(
+                "user_message", ""
+            )
+            understanding = await self._deps.understand_query(
+                question, messages[:-1], selected_order_id=selected
+            )
+            resolved = understanding.resolved_query
+            if selected not in resolved:
+                resolved = f"{resolved}（订单 {selected}）"
+            update: dict = {
+                "resolved_query": resolved,
+                "query_keywords": understanding.keywords,
+                "order_id": selected,
+                "needs_order": True,
+                "intent": pending_intent,
+                "intent_confidence": 1.0,
+                "intent_reason": "槽位回填，跳过意图分类",
+                "exit_route": ExitRoute.REFUND.value,
+                "resume_refund": True,
+            }
+            if removed:
+                logger.warning(
+                    "清理尾部不完整轮次：turn=%s removed=%s", turn, removed
+                )
+                update["messages"] = [
+                    RemoveMessage(id=mid) for mid in removed
+                ]
+            self._stage(
+                "resolve_coreference",
+                turn=turn,
+                resolved=resolved,
+                order_id=selected,
+                needs_order=True,
+                removed=len(removed),
+                resume=True,
+            )
+            return update
+
         understanding = await self._deps.understand_query(
             state.get("user_message", ""), messages[:-1]
         )
 
-        update: dict = {
+        update = {
             "resolved_query": understanding.resolved_query,
             "query_keywords": understanding.keywords,
             "order_id": understanding.order_id,
@@ -89,6 +141,7 @@ class Nodes:
             order_id=understanding.order_id,
             needs_order=understanding.needs_order,
             removed=len(removed),
+            resume=False,
         )
         return update
 
@@ -141,7 +194,8 @@ class Nodes:
         route = exit_for_intent(intent)
 
         update: dict = {"exit_route": route}
-        if route != ExitRoute.KNOWLEDGE.value:
+        # knowledge / refund 都要过闸门；其余出口明确标记被跳过。
+        if route not in {ExitRoute.KNOWLEDGE.value, ExitRoute.REFUND.value}:
             update["gate_status"] = "skipped"
 
         self._stage("route_by_intent", turn=turn, intent=intent, exit=route)
@@ -161,13 +215,162 @@ class Nodes:
         if not question.strip():
             return {"candidates": [], "retrieval_error": None}
 
+        plan = QueryPlan(
+            canonical=question,
+            keywords=list(state.get("query_keywords", []) or []),
+        )
         try:
             hits = await asyncio.wait_for(
-                self._deps.retrieve(question),
+                self._deps.retrieve(question, plan),
                 timeout=settings.rag_tool_timeout_seconds,
             )
         except Exception as exc:  # noqa: BLE001 - 检索故障要变成显式 error 档
             logger.exception("知识检索失败：turn=%s", turn)
+            return {
+                "candidates": [],
+                "retrieval_error": f"{type(exc).__name__}: {exc}",
+            }
+
+        return {
+            "candidates": [asdict(hit) for hit in hits],
+            "retrieval_error": None,
+        }
+
+    async def acquire_order(self, state: ChatState) -> dict:
+        """退款子流程第一步：确定订单；缺订单时推选择器并结束本轮。
+
+        订单号优先级：selected_order_id（用户刚点选）> order_id（指代消解
+        从原话/历史里 grounding 到的）> 无。缺订单且 `needs_order` 为真时
+        推订单卡片；泛政策问题（needs_order=false）直接跳过。
+        """
+        turn = state.get("turn_id")
+        user_id = state.get("user_id", "")
+        selected = (state.get("selected_order_id") or "").strip() or None
+        understood = (state.get("order_id") or "").strip() or None
+        needs_order = bool(state.get("needs_order"))
+
+        if selected:
+            valid = {
+                item["order_id"]
+                for item in list_orders_for_user(
+                    user_id, limit=settings.order_picker_limit
+                )
+            }
+            if selected not in valid:
+                logger.warning(
+                    "槽位回填的订单号 %r 不在用户订单列表里，重新选择",
+                    selected,
+                )
+                selected = None
+                # understanding 已被 hint 强制成同一个无效单号，不能再用。
+                understood = None
+
+        order_id = selected or understood
+        if order_id:
+            order = lookup_order(order_id)
+            self._stage(
+                "acquire_order",
+                turn=turn,
+                order_id=order_id,
+                waiting=False,
+            )
+            return {
+                "refund_order": order,
+                "awaiting_slot": None,
+                "pending_intent": None,
+                "pending_query": None,
+            }
+
+        if not needs_order:
+            self._stage(
+                "acquire_order", turn=turn, order_id=None, waiting=False
+            )
+            return {"refund_order": None}
+
+        orders = list_orders_for_user(
+            user_id, limit=settings.order_picker_limit
+        )
+        if not orders:
+            self._emit({"type": "token", "text": NO_ORDER_REPLY})
+            self._emit(
+                {
+                    "type": "actions",
+                    "items": [{"id": "transfer_human", "label": "转人工"}],
+                }
+            )
+            self._stage(
+                "acquire_order",
+                turn=turn,
+                order_id=None,
+                waiting=False,
+                orders=0,
+            )
+            return {
+                "reply": NO_ORDER_REPLY,
+                "messages": [AIMessage(NO_ORDER_REPLY)],
+                "refund_order": None,
+            }
+
+        intent = state.get("intent")
+        question = state.get("resolved_query") or state.get(
+            "user_message", ""
+        )
+        self._emit({"type": "token", "text": ORDER_SELECT_REPLY})
+        self._emit(
+            {
+                "type": "order_select",
+                "items": orders,
+                "intent": intent,
+                "question": question,
+            }
+        )
+        self._stage(
+            "acquire_order",
+            turn=turn,
+            order_id=None,
+            waiting=True,
+            orders=len(orders),
+        )
+        return {
+            "reply": ORDER_SELECT_REPLY,
+            "messages": [AIMessage(ORDER_SELECT_REPLY)],
+            "refund_order": None,
+            "awaiting_slot": "order_id",
+            "pending_intent": intent,
+            "pending_query": question,
+        }
+
+    async def retrieve_policy(self, state: ChatState) -> dict:
+        """退款子流程第二步：扩写 + 多查询强制检索政策；故障显式记 error。"""
+        turn = state.get("turn_id")
+        question = state.get("resolved_query") or state.get(
+            "user_message", ""
+        )
+        order = state.get("refund_order")
+
+        try:
+            queries = await self._deps.expand_queries(question, order)
+        except Exception as exc:  # noqa: BLE001 - 扩写失败退回原句
+            logger.warning("Query 扩写失败，退回原句：%s", exc)
+            queries = [question]
+
+        plan = QueryPlan(
+            canonical=question,
+            keywords=list(state.get("query_keywords", []) or []),
+        )
+        self._stage(
+            "retrieve_policy",
+            turn=turn,
+            queries=len(queries),
+            order_id=(order or {}).get("order_id"),
+        )
+        try:
+            hits = await asyncio.wait_for(
+                self._deps.retrieve_multi(queries, plan),
+                timeout=settings.refund_retrieval_timeout_seconds,
+            )
+        except Exception as exc:  # noqa: BLE001 - 检索故障要变成显式 error 档
+            logger.exception("退款政策检索失败：turn=%s", turn)
             return {
                 "candidates": [],
                 "retrieval_error": f"{type(exc).__name__}: {exc}",
@@ -352,11 +555,21 @@ def _citation_payload(citations) -> list[dict]:
 
 
 def route_key(state: ChatState) -> str:
-    """条件边：只允许四个合法出口；脏值按业务数据类兜底。"""
+    """条件边：只允许五个合法出口；脏值按业务数据类兜底。"""
     route = state.get("exit_route")
     if route in {item.value for item in ExitRoute}:
         return route
     return ExitRoute.BUSINESS.value
+
+
+def resume_key(state: ChatState) -> str:
+    """条件边：槽位续跑跳过意图分类，直接进取订单节点。"""
+    return "resume" if state.get("resume_refund") else "normal"
+
+
+def order_key(state: ChatState) -> str:
+    """条件边：缺订单等待选卡片；有订单 / 泛政策继续检索。"""
+    return "wait" if state.get("awaiting_slot") == "order_id" else "ready"
 
 
 def gate_key(state: ChatState) -> str:

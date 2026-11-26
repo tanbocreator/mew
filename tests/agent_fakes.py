@@ -13,6 +13,7 @@ from app.agent.state import Intent
 from app.agent.understanding import QueryUnderstanding
 from app.prompts.intent import IntentClassification
 from app.rag.gate import EvidenceDecision
+from app.rag.query_understanding import QueryPlan
 from app.rag.retrieval import RetrievedChunk
 
 
@@ -47,7 +48,19 @@ async def _passthrough_understanding(
     )
 
 
-async def _empty_retrieve(question: str) -> list[RetrievedChunk]:
+async def _single_query(question: str, order=None) -> list[str]:
+    return [question] if question.strip() else []
+
+
+async def _empty_retrieve(
+    question: str, plan: QueryPlan
+) -> list[RetrievedChunk]:
+    return []
+
+
+async def _empty_retrieve_multi(
+    queries, plan: QueryPlan
+) -> list[RetrievedChunk]:
     return []
 
 
@@ -66,7 +79,9 @@ def make_deps(
     model: Any = None,
     understand_query: Callable[..., Awaitable[QueryUnderstanding]] | None = None,
     classify_intent: Callable[[str], Awaitable[IntentClassification]] | None = None,
-    retrieve: Callable[[str], Awaitable[list[RetrievedChunk]]] | None = None,
+    expand_queries: Callable[[str, dict | None], Awaitable[list[str]]] | None = None,
+    retrieve: Callable[[str, QueryPlan], Awaitable[list[RetrievedChunk]]] | None = None,
+    retrieve_multi: Callable[[object, QueryPlan], Awaitable[list[RetrievedChunk]]] | None = None,
     assess: Callable[[str, list[RetrievedChunk]], Awaitable[EvidenceDecision]] | None = None,
     record_low_confidence: Callable[..., Awaitable[bool]] | None = None,
 ) -> AgentDeps:
@@ -76,7 +91,9 @@ def make_deps(
         model=model,
         understand_query=understand_query or _passthrough_understanding,
         classify_intent=classify_intent or keyword_classifier,
+        expand_queries=expand_queries or _single_query,
         retrieve=retrieve or _empty_retrieve,
+        retrieve_multi=retrieve_multi or _empty_retrieve_multi,
         assess=assess or _assess_ok,
         record_low_confidence=record_low_confidence or _record_ok,
     )

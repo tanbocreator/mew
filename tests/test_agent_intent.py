@@ -199,6 +199,24 @@ async def test_route_leaves_gate_status_unset_for_knowledge():
 
 
 @pytest.mark.asyncio
+async def test_route_refund_leaves_gate_status_unset():
+    nodes, _ = _nodes()
+
+    update = await nodes.route_by_intent({"intent": "退款退货", "turn_id": "t"})
+
+    assert update == {"exit_route": "refund"}
+
+
+@pytest.mark.asyncio
+async def test_route_other_goes_business_with_skipped():
+    nodes, _ = _nodes()
+
+    update = await nodes.route_by_intent({"intent": "其他", "turn_id": "t"})
+
+    assert update == {"exit_route": "business", "gate_status": "skipped"}
+
+
+@pytest.mark.asyncio
 async def test_resolve_coreference_is_passthrough():
     nodes, _ = _nodes()
     history = [
