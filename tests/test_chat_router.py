@@ -113,6 +113,29 @@ async def test_two_turns_share_checkpoint_messages(
 
 
 @pytest.mark.asyncio
+async def test_chat_accepts_selected_order_id(client):
+    resp = await client.post(
+        "/api/chat",
+        json=_body(
+            message="我选择订单 SO1，继续申请退款",
+            selected_order_id="SO1",
+        ),
+    )
+
+    assert resp.status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_blank_selected_order_id_returns_400(client):
+    resp = await client.post(
+        "/api/chat",
+        json=_body(message="继续", selected_order_id="   "),
+    )
+
+    assert resp.status_code == 400
+
+
+@pytest.mark.asyncio
 async def test_two_sessions_are_independent(
     client, write_queue, sqlite_session_factory
 ):

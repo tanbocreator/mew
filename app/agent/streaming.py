@@ -33,6 +33,8 @@ _FORWARD_EVENTS = {
     "tool_end",
     "citations",
     "actions",
+    "order_select",
+    "refund_form",
     "stage",
 }
 
@@ -47,6 +49,7 @@ class TurnInput:
     user_message: str
     turn_id: str
     seed_messages: list[BaseMessage]
+    selected_order_id: str | None = None
 
 
 def _graph_input(turn: TurnInput) -> dict:
@@ -57,6 +60,8 @@ def _graph_input(turn: TurnInput) -> dict:
         "conversation_id": turn.conversation_id,
         "user_message": turn.user_message,
         "turn_id": turn.turn_id,
+        # 每轮显式传（没有就是 None），防止上一轮的隐藏回填值残留。
+        "selected_order_id": turn.selected_order_id,
     }
 
 
