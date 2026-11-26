@@ -5,11 +5,12 @@ import asyncio
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
+from app.agent.deps import default_classify_intent
 from app.agent.nodes import Nodes
 from app.agent.state import Intent
 from app.config import settings
 from app.prompts.customer_service import REFUSAL_REPLY
-from app.prompts.intent import IntentClassification
+from app.prompts.intent import INTENT_SYSTEM_PROMPT, IntentClassification
 from app.prompts.workflow import (
     CHITCHAT_REPLY,
     COMPLAINT_REPLY,
@@ -48,9 +49,7 @@ def _tool_call(message_id: str = "a1") -> AIMessage:
 @pytest.mark.asyncio
 async def test_classify_intent_returns_structured_output():
     async def classify(question: str) -> IntentClassification:
-        return IntentClassification(
-            intent=Intent.LOGISTICS, confidence=0.88, reason="问物流"
-        )
+        return IntentClassification(intent=Intent.LOGISTICS, confidence=0.88)
 
     nodes, events = _nodes(classify_intent=classify)
 
@@ -58,7 +57,7 @@ async def test_classify_intent_returns_structured_output():
 
     assert update["intent"] == "物流"
     assert update["intent_confidence"] == 0.88
-    assert update["intent_reason"] == "问物流"
+    assert update["intent_reason"] == ""
     assert any(event["node"] == "classify_intent" for event in events)
 
 
@@ -71,7 +70,7 @@ async def test_classify_intent_fail_open_on_exception():
 
     update = await nodes.classify_intent(_state())
 
-    assert update["intent"] == "售后"
+    assert update["intent"] == "其他"
     assert update["intent_confidence"] == 0.0
     assert "fail-open" in update["intent_reason"]
 
@@ -80,17 +79,104 @@ async def test_classify_intent_fail_open_on_exception():
 async def test_classify_intent_fail_open_on_timeout(monkeypatch):
     async def slow(question: str) -> IntentClassification:
         await asyncio.sleep(1)
-        return IntentClassification(
-            intent=Intent.ORDER, confidence=1.0, reason="太慢"
-        )
+        return IntentClassification(intent=Intent.ORDER, confidence=1.0)
 
     monkeypatch.setattr(settings, "intent_timeout_seconds", 0.01)
+    monkeypatch.setattr(settings, "intent_model", "")
     nodes, _ = _nodes(classify_intent=slow)
 
     update = await nodes.classify_intent(_state())
 
-    assert update["intent"] == "售后"
+    assert update["intent"] == "其他"
     assert "fail-open" in update["intent_reason"]
+
+
+def test_intent_schema_has_exactly_two_fields():
+    assert set(IntentClassification.model_fields) == {"intent", "confidence"}
+
+
+def test_intent_prompt_lists_all_eight_and_few_shots():
+    for value in (
+        "物流",
+        "订单",
+        "商品咨询",
+        "退款退货",
+        "售后",
+        "投诉",
+        "闲聊",
+        "其他",
+    ):
+        assert value in INTENT_SYSTEM_PROMPT
+    assert "帮我写一首诗" in INTENT_SYSTEM_PROMPT
+    assert "我的快递怎么还没到" in INTENT_SYSTEM_PROMPT
+
+
+class _Structured:
+    """最小结构化假模型：with_structured_output 直接返回自己。"""
+
+    def __init__(self, result=None, exc=None):
+        self.result = result
+        self.exc = exc
+        self.calls = 0
+
+    def with_structured_output(self, schema, method=None):
+        return self
+
+    async def ainvoke(self, messages):
+        self.calls += 1
+        if self.exc:
+            raise self.exc
+        return self.result
+
+
+@pytest.mark.asyncio
+async def test_escalates_only_below_threshold():
+    primary = _Structured(
+        IntentClassification(intent=Intent.OTHER, confidence=0.3)
+    )
+    escalation = _Structured(
+        IntentClassification(intent=Intent.REFUND, confidence=0.9)
+    )
+
+    classify = default_classify_intent(
+        primary, escalation_model=escalation, threshold=0.6
+    )
+    result = await classify("这单能退吗")
+
+    assert result.intent is Intent.REFUND
+    assert primary.calls == 1 and escalation.calls == 1
+
+
+@pytest.mark.asyncio
+async def test_does_not_escalate_above_threshold():
+    primary = _Structured(
+        IntentClassification(intent=Intent.LOGISTICS, confidence=0.9)
+    )
+    escalation = _Structured(
+        IntentClassification(intent=Intent.REFUND, confidence=0.9)
+    )
+
+    classify = default_classify_intent(
+        primary, escalation_model=escalation, threshold=0.6
+    )
+    result = await classify("物流到哪了")
+
+    assert result.intent is Intent.LOGISTICS and escalation.calls == 0
+
+
+@pytest.mark.asyncio
+async def test_escalation_failure_keeps_primary():
+    primary = _Structured(
+        IntentClassification(intent=Intent.OTHER, confidence=0.2)
+    )
+    escalation = _Structured(exc=RuntimeError("大模型挂了"))
+
+    classify = default_classify_intent(
+        primary, escalation_model=escalation
+    )
+    result = await classify("随便问点什么")
+
+    assert result.intent is Intent.OTHER
 
 
 @pytest.mark.asyncio

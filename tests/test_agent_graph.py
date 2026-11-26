@@ -221,7 +221,7 @@ async def test_unknown_intent_fail_open_routes_business():
 
     chunks, final = await _collect(graph, _input("那它呢"))
 
-    assert final.values["intent"] == "售后"
+    assert final.values["intent"] == "其他"
     assert final.values["exit_route"] == "business"
     assert "agent" in _stages(chunks)
 
@@ -290,4 +290,4 @@ async def _hits():
 
 
 async def _intent(intent: Intent) -> IntentClassification:
-    return IntentClassification(intent=intent, confidence=0.9, reason="test")
+    return IntentClassification(intent=intent, confidence=0.9)

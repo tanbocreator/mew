@@ -67,36 +67,45 @@ class Nodes:
         return update
 
     async def classify_intent(self, state: ChatState) -> dict:
-        """一次结构化调用；任何失败都 fail-open 到售后。"""
+        """一次结构化调用；任何失败都 fail-open 到「其他」。
+
+        「其他」进 business 出口由 Agent 澄清；不能 fail-open 到「售后」，
+        因为售后现在会进退款子流程，分类器挂掉不该把用户推进要订单的子流程。
+        """
         turn = state.get("turn_id")
-        question = state.get("user_message", "")
+        question = state.get("resolved_query") or state.get("user_message", "")
         self._stage("classify_intent", turn=turn)
 
+        # 没配小模型时预算只算主调用；配了才把升级重判的预算加上。
+        budget = settings.intent_timeout_seconds + (
+            settings.intent_escalation_timeout_seconds
+            if settings.intent_model
+            else 0
+        )
         try:
             result = await asyncio.wait_for(
                 self._deps.classify_intent(question),
-                timeout=settings.intent_timeout_seconds,
+                timeout=budget,
             )
         except Exception as exc:  # noqa: BLE001 - 分类失败必须 fail-open
-            logger.warning("意图识别失败，fail-open 到售后：%s", exc)
+            logger.warning("意图识别失败，fail-open 到其他：%s", exc)
             return {
-                "intent": "售后",
+                "intent": "其他",
                 "intent_confidence": 0.0,
-                "intent_reason": f"分类失败，fail-open 到业务数据类：{exc}",
+                "intent_reason": "分类失败，fail-open 到其他",
             }
 
         intent = getattr(result.intent, "value", str(result.intent))
         logger.info(
-            "意图识别 turn=%s intent=%s confidence=%.2f reason=%s",
+            "意图识别 turn=%s intent=%s confidence=%.2f",
             turn,
             intent,
             result.confidence,
-            result.reason,
         )
         return {
             "intent": intent,
             "intent_confidence": float(result.confidence),
-            "intent_reason": result.reason,
+            "intent_reason": "",
         }
 
     async def route_by_intent(self, state: ChatState) -> dict:

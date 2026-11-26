@@ -9,7 +9,7 @@ from app.agent.state import (
 )
 
 
-def test_exit_by_intent_covers_all_seven():
+def test_exit_by_intent_covers_all_eight():
     assert set(EXIT_BY_INTENT) == {intent.value for intent in Intent}
     assert set(EXIT_BY_INTENT.values()) == {route.value for route in ExitRoute}
 
@@ -22,6 +22,7 @@ def test_mapping_matches_user_rules():
     assert EXIT_BY_INTENT["售后"] == "business"
     assert EXIT_BY_INTENT["投诉"] == "complaint"
     assert EXIT_BY_INTENT["闲聊"] == "chitchat"
+    assert EXIT_BY_INTENT["其他"] == "business"
 
 
 def test_unknown_intent_falls_back_to_business():
@@ -38,6 +39,7 @@ def test_intent_values_are_exact_chinese():
         "售后",
         "投诉",
         "闲聊",
+        "其他",
     ]
 
 

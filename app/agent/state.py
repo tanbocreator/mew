@@ -47,6 +47,9 @@ EXIT_BY_INTENT: dict[str, str] = {
     Intent.AFTER_SALES.value: ExitRoute.BUSINESS.value,
     Intent.COMPLAINT.value: ExitRoute.COMPLAINT.value,
     Intent.CHITCHAT.value: ExitRoute.CHITCHAT.value,
+    # ch06：拿不准/业务范围外进 Agent 澄清。退款/售后到 refund 的改动在
+    # Task 6 与子流程一起落，避免这里先出现一个不存在的出口。
+    Intent.OTHER.value: ExitRoute.BUSINESS.value,
 }
 
 

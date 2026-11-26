@@ -33,10 +33,8 @@ async def keyword_classifier(question: str) -> IntentClassification:
     elif "天气" in question or "你好" in question or "闲聊" in question:
         intent = Intent.CHITCHAT
     else:
-        intent = Intent.AFTER_SALES
-    return IntentClassification(
-        intent=intent, confidence=0.9, reason=f"关键词命中「{intent.value}」"
-    )
+        intent = Intent.OTHER
+    return IntentClassification(intent=intent, confidence=0.9)
 
 
 async def _empty_retrieve(question: str) -> list[RetrievedChunk]:
