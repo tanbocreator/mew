@@ -14,6 +14,7 @@ from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import HumanMessage, SystemMessage
 from langgraph.config import get_stream_writer
 
+from app.agent.understanding import QueryUnderstanding
 from app.config import settings
 from app.prompts.intent import INTENT_SYSTEM_PROMPT, IntentClassification
 from app.rag.gate import EvidenceDecision
@@ -30,6 +31,7 @@ class AgentDeps:
     """图的外部依赖。字段名同时是测试注入点。"""
 
     model: BaseChatModel
+    understand_query: Callable[..., Awaitable[QueryUnderstanding]]
     classify_intent: Callable[[str], Awaitable[IntentClassification]]
     retrieve: Callable[[str], Awaitable[list[RetrievedChunk]]]
     assess: Callable[
@@ -122,11 +124,22 @@ def default_deps(model: BaseChatModel) -> AgentDeps:
     RAG 相关 import 放在函数内：`app.rag.retrieval` 会带出 Milvus / 重排
     客户端，单测只想要 `AgentDeps` 时不该被迫加载它们。
     """
+    from app.agent.understanding import resolve_query
     from app.llm import get_chat_model
     from app.rag.gate import assess_evidence
     from app.rag.low_confidence import record_low_confidence
     from app.rag.query_understanding import build_query_plan
     from app.rag.retrieval import Strategy, retrieve as rag_retrieve
+
+    async def understand(
+        question: str, history, *, selected_order_id: str | None = None
+    ) -> QueryUnderstanding:
+        return await resolve_query(
+            question,
+            history,
+            timeout=settings.coreference_timeout_seconds,
+            selected_order_id=selected_order_id,
+        )
 
     async def retrieve(question: str) -> list[RetrievedChunk]:
         plan = await build_query_plan(question)
@@ -151,6 +164,7 @@ def default_deps(model: BaseChatModel) -> AgentDeps:
 
     return AgentDeps(
         model=model,
+        understand_query=understand,
         classify_intent=default_classify_intent(
             primary,
             escalation_model=escalation,

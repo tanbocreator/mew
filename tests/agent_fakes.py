@@ -10,6 +10,7 @@ from langchain_core.messages import AIMessageChunk, BaseMessage
 
 from app.agent.deps import AgentDeps
 from app.agent.state import Intent
+from app.agent.understanding import QueryUnderstanding
 from app.prompts.intent import IntentClassification
 from app.rag.gate import EvidenceDecision
 from app.rag.retrieval import RetrievedChunk
@@ -37,6 +38,15 @@ async def keyword_classifier(question: str) -> IntentClassification:
     return IntentClassification(intent=intent, confidence=0.9)
 
 
+async def _passthrough_understanding(
+    question: str, history, *, selected_order_id: str | None = None
+) -> QueryUnderstanding:
+    """测试默认：原话透传；有槽位回填时把订单号带进结果。"""
+    return QueryUnderstanding(
+        question, [], selected_order_id, bool(selected_order_id)
+    )
+
+
 async def _empty_retrieve(question: str) -> list[RetrievedChunk]:
     return []
 
@@ -54,6 +64,7 @@ async def _record_ok(**kwargs: Any) -> bool:
 def make_deps(
     *,
     model: Any = None,
+    understand_query: Callable[..., Awaitable[QueryUnderstanding]] | None = None,
     classify_intent: Callable[[str], Awaitable[IntentClassification]] | None = None,
     retrieve: Callable[[str], Awaitable[list[RetrievedChunk]]] | None = None,
     assess: Callable[[str, list[RetrievedChunk]], Awaitable[EvidenceDecision]] | None = None,
@@ -63,6 +74,7 @@ def make_deps(
 
     return AgentDeps(
         model=model,
+        understand_query=understand_query or _passthrough_understanding,
         classify_intent=classify_intent or keyword_classifier,
         retrieve=retrieve or _empty_retrieve,
         assess=assess or _assess_ok,

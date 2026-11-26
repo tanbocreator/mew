@@ -78,6 +78,18 @@ class ChatState(TypedDict, total=False):
 
     # 节点产物
     resolved_query: str
+    # 以下四个来自 resolve_coreference 的指代消解结果；query_keywords 只用于
+    # 检索侧，绝不写进索引。
+    query_keywords: list[str]
+    order_id: str | None
+    needs_order: bool
+    # 退款子流程 / 槽位续跑
+    refund_order: dict[str, Any] | None
+    awaiting_slot: str | None
+    pending_intent: str | None
+    pending_query: str | None
+    resume_refund: bool
+    selected_order_id: str | None
     intent: str
     intent_confidence: float
     intent_reason: str

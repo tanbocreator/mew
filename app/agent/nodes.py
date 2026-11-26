@@ -51,19 +51,45 @@ class Nodes:
         self._emit({"type": "stage", "node": node, **fields})
 
     async def resolve_coreference(self, state: ChatState) -> dict:
-        """本章原样透传；顺手修掉上一轮中断留下的尾部残轮。"""
+        """指代消解 + Query 改写；顺手修掉上一轮中断留下的尾部残轮。
+
+        历史不包含本轮 user（最后一条）；`deps.understand_query` 内部只取
+        最近 N 条纯文本 Human/AI，ToolMessage 与带 tool_calls 的 AI 会被跳过。
+        """
         turn = state.get("turn_id")
         messages = state.get("messages", [])
         _, removed = sanitize_messages(messages[:-1])
 
-        update: dict = {"resolved_query": state.get("user_message", "")}
+        understanding = await self._deps.understand_query(
+            state.get("user_message", ""), messages[:-1]
+        )
+
+        update: dict = {
+            "resolved_query": understanding.resolved_query,
+            "query_keywords": understanding.keywords,
+            "order_id": understanding.order_id,
+            "needs_order": understanding.needs_order,
+            # 订单数据只在当前轮有效；正常轮先清掉上一轮的退款上下文。
+            "refund_order": None,
+            "resume_refund": False,
+            "awaiting_slot": None,
+            "pending_intent": None,
+            "pending_query": None,
+        }
         if removed:
             logger.warning(
                 "清理尾部不完整轮次：turn=%s removed=%s", turn, removed
             )
             update["messages"] = [RemoveMessage(id=mid) for mid in removed]
 
-        self._stage("resolve_coreference", turn=turn, removed=len(removed))
+        self._stage(
+            "resolve_coreference",
+            turn=turn,
+            resolved=understanding.resolved_query,
+            order_id=understanding.order_id,
+            needs_order=understanding.needs_order,
+            removed=len(removed),
+        )
         return update
 
     async def classify_intent(self, state: ChatState) -> dict:
