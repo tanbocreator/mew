@@ -97,7 +97,7 @@ uv run python -m eval.run_ch06_eval --case intent   # 只跑 42 条意图标注
 uv run python -m eval.run_ch06_eval --case picker   # 只跑订单选择器 + 续跑
 
 # 完整验收前确保 Ollama 在跑（本机：D:\ollama-0.40.11\ollama.exe serve）
-uv run python -m <任何脚本>                 # ⚠️ 一律用 -m，见下「二十二个坑」
+uv run python -m <任何脚本>                 # ⚠️ 一律用 -m，见下「二十四个坑」
 ```
 
 **建库灌数据**（库在 Docker @192.168.172.130，口令只在本机 `.env`）：
@@ -447,6 +447,11 @@ few-shot + 拿不准归其他。默认主模型；`INTENT_MODEL` 可配小模型
 仍 `error`。Agent 结合订单事实与政策证据判断「这一单能不能退」。
 退款退货 + 具体订单 + gate ok 才推 `refund_form`；售后不自动弹。
 
+Mock 订单与物流共用 `_mock.mock_order_timeline`：下单日 6–20 天前，第一条
+轨迹在下单后第 1 天；已签收时 `signed_at` = 最后一条轨迹日期。退款端点
+`POST /api/actions/refund` 校验订单归属（用户订单列表或检查点 `refund_order`），
+并按「同会话 + 同订单 + 同原因」幂等：重复提交返回已有工单号，不建新单。
+
 **32. 槽位续跑** —— `ChatRequest.selected_order_id`、
 `ChatState.awaiting_slot / pending_*`
 
@@ -492,7 +497,7 @@ few-shot + 拿不准归其他。默认主模型；`INTENT_MODEL` 可配小模型
 | `eval.run_ch06_eval --case refund-form` | 退款表单 + 提交端点 `tickets +1` |
 | `uv run pytest -q` | 466 个单测，不打上游、不打真库 |
 
-## 二十二个坑（都已踩过一次，别再踩）
+## 二十四个坑（都已踩过一次，别再踩）
 
 1. **`fastapi.sse` 的两种用法只有一种对。**
    必须用装饰器形式 `@router.post(..., response_class=EventSourceResponse)` + async generator
@@ -589,6 +594,14 @@ few-shot + 拿不准归其他。默认主模型；`INTENT_MODEL` 可配小模型
     一次带已选订单的指代补全。退款表单只在「退款退货 + 具体订单 + gate ok」
     时推，售后不自动弹。
 
+23. **订单与物流共用 mock 时间线。** 各自播种会造出「11-26 下单、11-23
+    已签收」的矛盾，模型会当场指出来；`mock_order_timeline` 保证 created_at
+    早于第一条轨迹，已签收时 signed_at = 最后一条轨迹日期。
+
+24. **退款端点校验订单归属并做幂等。** 订单必须属于用户订单列表，或正是
+    当前会话检查点的 `refund_order`；同会话 + 同订单 + 同原因返回已有工单号。
+    并发双提交仍需唯一键，本章只保证顺序重复不重复建单。
+
 ## 测试约定
 
 - `pytest`，配置在 `pyproject.toml` 的 `[tool.pytest.ini_options]`，`testpaths = ["tests"]`。
@@ -662,6 +675,8 @@ few-shot + 拿不准归其他。默认主模型；`INTENT_MODEL` 可配小模型
 | **续跑仍做一次带已选订单的指代补全** | 「这个能退吗」选完订单后必须变成「订单 X 能退吗」，否则检索和 Agent 拿到的还是模糊问题 |
 | **退款表单只在退款退货 + 具体订单 + gate ok 时推** | 售后可能是维修/发票，自动弹退款会误导；表单是申请入口，不是批准 |
 | **Mock 订单补 `signed_at/category/product`** | 政策是「签收 7 天内」「例外商品」；没有签收时间和品类，Agent 只能猜 |
+| **订单/物流共用 mock 时间线** | 各自播种会造出「11-26 下单、11-23 已签收」的矛盾；共用时间线让订单日期、状态、签收日与轨迹一致 |
+| **退款端点校验订单归属 + 同会话幂等** | 防止表单提交别人的订单/重复建单；并发唯一键留给正式退款系统 |
 
 ## 工作方式
 

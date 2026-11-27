@@ -9,16 +9,9 @@
 `ALL_TOOLS`**——它是槽位组件的数据源，不是模型能自由调用的工具。
 """
 
-from datetime import date, timedelta
-
 from langchain_core.tools import tool
 
-from app.tools._mock import days_ago, rng_for, tracking_no
-
-# 状态分档沿用电商的常见节点。刻意不放"已取消""退款中"这类分支状态：
-# 一旦放进候选池，模型就会拿着一个"已取消"的订单去回答退款问题，
-# 而我们没有配套的流程可讲。
-_STATUSES = ("已付款", "已发货", "运输中", "已签收")
+from app.tools._mock import mock_order_timeline, rng_for, tracking_no
 
 # ch06：退款判断需要品类（例外商品）与签收时间（7 天从签收起算）。
 _ORDER_CATEGORIES = ("宠物食品", "宠物用品", "服饰", "数码配件", "家居")
@@ -37,35 +30,22 @@ _ORDER_PRODUCTS = (
 def lookup_order(order_id: str) -> dict:
     """按订单号派生一份确定性的 mock 订单。
 
-    原有字段（status / amount / created_at / tracking_no）的播种方式不变，
-    保证 ch02–ch05 的输出不漂移；新字段用独立的 `order_meta` 流，混进
-    原流会改变状态/金额/下单日期的取值。
+    `status / created_at / signed_at` 来自 `mock_order_timeline`，与
+    `query_logistics` 的轨迹共用同一条时间线；`amount / category / product`
+    各用独立随机流，互不影响。
     """
-    rng = rng_for("order", order_id)
-    status = rng.choice(_STATUSES)
-    amount = round(rng.uniform(29, 899), 2)
-    # 下单时间收在 20 天内：状态池里有"运输中""已签收"，配一个 90 天前
-    # 下的单，模型照样会一字不差地念出来，但人一眼就看得出不对。
-    created_at = days_ago(rng, 1, 20)
-
+    timeline = mock_order_timeline(order_id)
+    amount_rng = rng_for("order_amount", order_id)
     meta = rng_for("order_meta", order_id)
-    signed_days = meta.randint(0, 12)
-    category = meta.choice(_ORDER_CATEGORIES)
-    product = meta.choice(_ORDER_PRODUCTS)
-    signed_at = (
-        (date.today() - timedelta(days=signed_days)).isoformat()
-        if status == "已签收"
-        else None
-    )
 
     return {
         "order_id": order_id,
-        "status": status,
-        "amount": amount,
-        "created_at": created_at,
-        "signed_at": signed_at,
-        "category": category,
-        "product": product,
+        "status": timeline.status,
+        "amount": round(amount_rng.uniform(29, 899), 2),
+        "created_at": timeline.created_at,
+        "signed_at": timeline.signed_at,
+        "category": meta.choice(_ORDER_CATEGORIES),
+        "product": meta.choice(_ORDER_PRODUCTS),
         "tracking_no": tracking_no(order_id),
     }
 

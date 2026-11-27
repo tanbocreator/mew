@@ -17,6 +17,7 @@ mock 是假的，但**不能是随机的**：模型在同一轮里可能既调 `
 
 import hashlib
 import random
+from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
 
 # 分隔符不能用普通字符：'ab'+'c' 和 'a'+'bc' 会撞成同一个种子，
@@ -62,3 +63,59 @@ def today_at(rng: random.Random, hour_low: int, hour_high: int, day_offset: int 
     """
     day = date.today() + timedelta(days=day_offset)
     return datetime.combine(day, time(rng.randint(hour_low, hour_high), 0))
+
+
+# ── 订单 / 物流共用时间线（ch06）────────────────────────────────────────
+# 订单与物流各自播种会造出「11-26 下单、11-23 已签收」的矛盾，模型会当场
+# 指出来。这里让两边读同一条时间线：订单的 created_at/status/signed_at 和
+# 物流的 traces 都从这里派生。
+LOGISTICS_STEPS = ("已揽收", "到达分拣中心", "运输中", "派送中", "已签收")
+
+_STATUS_BY_PROGRESS = {
+    2: "已发货",
+    3: "运输中",
+    4: "运输中",
+    5: "已签收",
+}
+
+
+@dataclass(frozen=True)
+class OrderTimeline:
+    created_at: str
+    status: str
+    signed_at: str | None
+    traces: list[dict]
+
+
+def mock_order_timeline(order_id: str) -> OrderTimeline:
+    """按订单号派生一条自洽的订单/物流时间线。
+
+    - 下单日 6–20 天前；
+    - 第一条轨迹在下单后第 1 天；
+    - 进度 2–5：已发货 / 运输中 / 已签收；
+    - 已签收时 signed_at 就是最后一条轨迹的日期。
+    """
+    rng = rng_for("order_timeline", order_id)
+    created = date.today() - timedelta(days=rng.randint(6, 20))
+    progress = rng.randint(2, len(LOGISTICS_STEPS))
+    steps = LOGISTICS_STEPS[:progress]
+
+    cursor = datetime.combine(
+        created + timedelta(days=1), time(rng.randint(8, 20), 0)
+    )
+    traces: list[dict] = []
+    for index, step in enumerate(steps):
+        if index:
+            cursor += timedelta(hours=rng.randint(3, 9))
+        traces.append(
+            {"time": cursor.strftime("%Y-%m-%d %H:%M"), "status": step}
+        )
+
+    status = _STATUS_BY_PROGRESS[progress]
+    signed_at = traces[-1]["time"][:10] if status == "已签收" else None
+    return OrderTimeline(
+        created_at=created.isoformat(),
+        status=status,
+        signed_at=signed_at,
+        traces=traces,
+    )

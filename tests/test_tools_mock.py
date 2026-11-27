@@ -125,6 +125,35 @@ async def test_logistics_traces_are_ordered_in_time() -> None:
 
 
 @pytest.mark.asyncio
+async def test_order_and_logistics_dates_are_consistent() -> None:
+    """订单与物流必须共用同一条时间线。
+
+    之前的 mock 各自播种：订单可能 11-26 下单，物流却 11-23 已签收，模型会
+    在回答里主动指出矛盾（ch05 验收实测）。现在 created_at 必须早于第一条
+    轨迹；状态=已签收时 signed_at 必须等于最后一条「已签收」的日期。
+    """
+    for order_id in (
+        "A20261016001",
+        "B20261016002",
+        "C20261016003",
+        "X0",
+        "X1",
+        "X2",
+    ):
+        order = lookup_order(order_id)
+        logistics = await _content("query_logistics", {"order_id": order_id})
+        traces = logistics["traces"]
+
+        assert traces, order_id
+        assert order["created_at"] <= traces[0]["time"][:10], order_id
+        if order["status"] == "已签收":
+            assert traces[-1]["status"] == "已签收", order_id
+            assert order["signed_at"] == traces[-1]["time"][:10], order_id
+        else:
+            assert order["signed_at"] is None, order_id
+
+
+@pytest.mark.asyncio
 async def test_lookup_order_agrees_with_query_order():
     order = lookup_order("A20261016001")
     tool = await _content("query_order", {"order_id": "A20261016001"})

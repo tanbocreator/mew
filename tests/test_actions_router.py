@@ -1,10 +1,18 @@
 """`POST /api/actions/ticket`：用户点「建工单」才落 tickets。"""
 
+import re
+
 import pytest
 from sqlalchemy import func, select
 
+from app.agent.runtime import get_agent_graph
+from app.main import app
 from app.models import Conversation, Message, Ticket
+from app.tools.order import list_orders_for_user
 from app.tools.runner import ToolOutcome
+
+# 退款端点要求订单属于当前用户；测试统一用该用户订单列表里的第一张。
+VALID_ORDER = list_orders_for_user("u1")[0]["order_id"]
 
 
 def _body(**overrides):
@@ -118,7 +126,7 @@ def _refund_body(**overrides):
     body = {
         "session_id": "refund-s1",
         "user_id": "u1",
-        "order_id": "SO123456",
+        "order_id": VALID_ORDER,
         "reason": "质量问题",
     }
     body.update(overrides)
@@ -134,8 +142,48 @@ async def test_refund_action_writes_ticket(client, sqlite_session_factory):
     tickets = await _tickets(sqlite_session_factory)
     assert len(tickets) == 1
     assert tickets[0].ticket_type == "售后"
-    assert "SO123456" in tickets[0].description
+    assert VALID_ORDER in tickets[0].description
     assert "质量问题" in tickets[0].description
+
+
+@pytest.mark.asyncio
+async def test_refund_action_is_idempotent(client, sqlite_session_factory):
+    first = await client.post("/api/actions/refund", json=_refund_body())
+    second = await client.post("/api/actions/refund", json=_refund_body())
+
+    assert first.status_code == 200 and second.status_code == 200
+    assert len(await _tickets(sqlite_session_factory)) == 1
+    first_no = re.search(r"T\d{11}", first.json()["message"]).group(0)
+    second_no = re.search(r"T\d{11}", second.json()["message"]).group(0)
+    assert first_no == second_no
+
+
+@pytest.mark.asyncio
+async def test_refund_rejects_foreign_order(client):
+    resp = await client.post(
+        "/api/actions/refund", json=_refund_body(order_id="NOT-AN-ORDER")
+    )
+
+    assert resp.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_refund_accepts_checkpoint_order(client, sqlite_session_factory):
+    class _Snapshot:
+        values = {"refund_order": {"order_id": "1001"}}
+
+    class _FakeGraph:
+        async def aget_state(self, config):
+            return _Snapshot()
+
+    app.dependency_overrides[get_agent_graph] = lambda: _FakeGraph()
+
+    resp = await client.post(
+        "/api/actions/refund", json=_refund_body(order_id="1001")
+    )
+
+    assert resp.status_code == 200
+    assert len(await _tickets(sqlite_session_factory)) == 1
 
 
 @pytest.mark.asyncio

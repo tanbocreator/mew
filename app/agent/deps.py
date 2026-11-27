@@ -1,8 +1,8 @@
 """图的依赖注入面。
 
-`Nodes` 只认识这里的五个 callable，不认识 `get_chat_model`、不认识 MySQL、
-不认识 Ollama。生产由 `default_deps` 装配；单测直接塞假函数——同一张图、
-同一份节点代码，只换外部世界。
+`Nodes` 只认识这里的 `model` 与七个 callable，不认识 `get_chat_model`、
+不认识 MySQL、不认识 Ollama。生产由 `default_deps` 装配；单测直接塞假函数
+——同一张图、同一份节点代码，只换外部世界。
 """
 
 import asyncio

@@ -54,7 +54,11 @@ EXIT_BY_INTENT: dict[str, str] = {
 
 
 def exit_for_intent(intent: str | None) -> str:
-    """未知意图/None 一律按售后处理：业务数据类，Agent 能接手追问。"""
+    """未知意图/None 一律按业务数据类处理：Agent 能接手追问。
+
+    ch06 起「售后」走 refund，兜底仍是 business；不要再按「售后」兜底，
+    否则分类异常会把用户推进需要订单的退款子流程。
+    """
     return EXIT_BY_INTENT.get(intent or "", ExitRoute.BUSINESS.value)
 
 
