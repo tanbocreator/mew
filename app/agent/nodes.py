@@ -158,7 +158,6 @@ class Nodes:
         """
         turn = state.get("turn_id")
         question = state.get("resolved_query") or state.get("user_message", "")
-        self._stage("classify_intent", turn=turn)
 
         # 没配小模型时预算只算主调用；配了才把升级重判的预算加上。
         budget = settings.intent_timeout_seconds + (
@@ -173,6 +172,13 @@ class Nodes:
             )
         except Exception as exc:  # noqa: BLE001 - 分类失败必须 fail-open
             logger.warning("意图识别失败，fail-open 到其他：%s", exc)
+            self._stage(
+                "classify_intent",
+                turn=turn,
+                intent="其他",
+                confidence=0.0,
+                failed=True,
+            )
             return {
                 "intent": "其他",
                 "intent_confidence": 0.0,
@@ -185,6 +191,14 @@ class Nodes:
             turn,
             intent,
             result.confidence,
+        )
+        # stage 放在分类之后：评估按 stage.intent 断言多轮意图，事件必须
+        # 带结果，不能只有 node 名。
+        self._stage(
+            "classify_intent",
+            turn=turn,
+            intent=intent,
+            confidence=float(result.confidence),
         )
         return {
             "intent": intent,
@@ -445,13 +459,24 @@ class Nodes:
             for candidate in state.get("candidates", [])
         ]
 
-        try:
-            decision = await self._deps.assess(question, hits)
-        except Exception as exc:  # noqa: BLE001 - 自评失败必须 fail-open
-            logger.warning("证据闸门异常，fail-open 放行：%s", exc)
+        order = state.get("refund_order")
+        if order and hits:
+            # 退款子流程：政策证据已检索到，是否够用来判「这一单能不能退」
+            # 交给 Agent（它同时有订单事实）。不让 ch04 的「能否直接回答」
+            # 自评在这里误拒——实测它要求政策证据重复订单字段。
             decision = EvidenceDecision(
-                status="ok", reason=f"闸门异常，放行：{exc}", hits=hits
+                status="ok",
+                reason="退款子流程：已检索到政策证据，交由 Agent 结合订单事实判断",
+                hits=hits,
             )
+        else:
+            try:
+                decision = await self._deps.assess(question, hits)
+            except Exception as exc:  # noqa: BLE001 - 自评失败必须 fail-open
+                logger.warning("证据闸门异常，fail-open 放行：%s", exc)
+                decision = EvidenceDecision(
+                    status="ok", reason=f"闸门异常，放行：{exc}", hits=hits
+                )
 
         if decision.status == "ok":
             citations = build_citations(decision.hits or hits)

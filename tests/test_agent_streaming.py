@@ -115,7 +115,7 @@ async def test_stream_forwards_refund_form(write_queue):
     async def retrieve_multi(queries, plan):
         return [_chunk()]
 
-    async def assess(question, hits):
+    async def assess(question, hits, *, context=None):
         return EvidenceDecision(status="ok", reason="够", hits=[_chunk()])
 
     graph = _graph(
@@ -171,7 +171,7 @@ async def test_knowledge_stream_has_stage_events_and_citations(write_queue):
     async def retrieve(question: str, plan):
         return [_chunk()]
 
-    async def assess(question: str, hits):
+    async def assess(question: str, hits, *, context=None):
         return EvidenceDecision(status="ok", reason="够", hits=[_chunk()])
 
     graph = _graph(

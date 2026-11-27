@@ -65,7 +65,7 @@ async def _empty_retrieve_multi(
 
 
 async def _assess_ok(
-    question: str, hits: list[RetrievedChunk]
+    question: str, hits: list[RetrievedChunk], *, context=None
 ) -> EvidenceDecision:
     return EvidenceDecision(status="ok", reason="测试放行", hits=list(hits))
 

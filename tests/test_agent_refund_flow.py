@@ -8,7 +8,12 @@ from langchain_core.messages import HumanMessage
 from app.agent.nodes import Nodes
 from app.agent.understanding import QueryUnderstanding
 from app.config import settings
-from app.prompts.refund import NO_ORDER_REPLY, ORDER_SELECT_REPLY, REFUND_REASONS
+from app.prompts.refund import (
+    NO_ORDER_REPLY,
+    ORDER_SELECT_REPLY,
+    REFUND_REASONS,
+    format_order_facts,
+)
 from app.rag.retrieval import RetrievedChunk
 from app.tools.order import list_orders_for_user
 from tests.agent_fakes import make_deps
@@ -327,3 +332,18 @@ async def test_offer_refund_skips_for_after_sales_or_missing_order():
     )
 
     assert not [event for event in events if event["type"] == "refund_form"]
+
+
+def test_format_order_facts_marks_missing_signed_at():
+    text = format_order_facts(
+        {
+            "order_id": "1001",
+            "product": "驱虫滴剂 中型犬",
+            "status": "已发货",
+            "signed_at": None,
+        }
+    )
+
+    assert "订单号：1001" in text
+    assert "状态：已发货" in text
+    assert "签收时间：无" in text

@@ -59,6 +59,10 @@ async def test_classify_intent_returns_structured_output():
     assert update["intent_confidence"] == 0.88
     assert update["intent_reason"] == ""
     assert any(event["node"] == "classify_intent" for event in events)
+    # 评估按 stage 断言意图；事件必须带分类结果，不能只有 node 名。
+    stage = [event for event in events if event["node"] == "classify_intent"][-1]
+    assert stage["intent"] == "物流"
+    assert stage["confidence"] == 0.88
 
 
 @pytest.mark.asyncio
@@ -66,13 +70,16 @@ async def test_classify_intent_fail_open_on_exception():
     async def broken(question: str) -> IntentClassification:
         raise RuntimeError("上游挂了")
 
-    nodes, _ = _nodes(classify_intent=broken)
+    nodes, events = _nodes(classify_intent=broken)
 
     update = await nodes.classify_intent(_state())
 
     assert update["intent"] == "其他"
     assert update["intent_confidence"] == 0.0
     assert "fail-open" in update["intent_reason"]
+    stage = [event for event in events if event["node"] == "classify_intent"][-1]
+    assert stage["intent"] == "其他"
+    assert stage["confidence"] == 0.0
 
 
 @pytest.mark.asyncio

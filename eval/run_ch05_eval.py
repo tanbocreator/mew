@@ -115,8 +115,12 @@ async def case_1_policy(client) -> None:
     events, answer, seq = result
     stages = _stage_nodes(events)
 
-    check("stage 走 retrieve_knowledge", "retrieve_knowledge" in stages)
+    check("stage 走 retrieve_policy", "retrieve_policy" in stages)
     check("stage 走 confidence_gate", "confidence_gate" in stages)
+    check(
+        "泛政策不弹订单选择器",
+        not any(name == "order_select" for name, _ in events),
+    )
     check("回答含退货政策关键内容", "退货" in answer and ("7" in answer or "七" in answer))
     check("正常结束", "done" in seq and "error" not in seq)
 

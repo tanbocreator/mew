@@ -77,7 +77,7 @@ async def test_knowledge_route_visits_retrieve_and_gate_then_agent():
     async def retrieve(question: str, plan):
         return [_chunk()]
 
-    async def assess(question: str, hits):
+    async def assess(question: str, hits, *, context=None):
         return EvidenceDecision(status="ok", reason="够", hits=[_chunk()])
 
     graph = build_graph(
@@ -114,7 +114,7 @@ async def test_knowledge_route_visits_retrieve_and_gate_then_agent():
 async def test_weak_evidence_routes_to_fallback_without_agent():
     model = ScriptedChatModel([])  # 被调用就 AssertionError
 
-    async def assess(question: str, hits):
+    async def assess(question: str, hits, *, context=None):
         return EvidenceDecision(
             status="refused", reason="不够", hits=[_chunk()], source="self_check"
         )
@@ -324,7 +324,7 @@ async def test_refund_route_with_order_retrieves_policy_and_agent():
     async def retrieve_multi(queries, plan):
         return [_chunk()]
 
-    async def assess(question, hits):
+    async def assess(question, hits, *, context=None):
         return EvidenceDecision(status="ok", reason="够", hits=[_chunk()])
 
     graph = build_graph(
@@ -381,7 +381,7 @@ async def test_resume_turn_skips_classifier():
     async def retrieve_multi(queries, plan):
         return [_chunk()]
 
-    async def assess(question, hits):
+    async def assess(question, hits, *, context=None):
         return EvidenceDecision(status="ok", reason="够", hits=[_chunk()])
 
     graph = build_graph(
@@ -450,7 +450,7 @@ async def test_refund_policy_without_order_skips_selector_and_form():
     async def retrieve_multi(queries, plan):
         return [_chunk()]
 
-    async def assess(question, hits):
+    async def assess(question, hits, *, context=None):
         return EvidenceDecision(status="ok", reason="够", hits=[_chunk()])
 
     graph = build_graph(
