@@ -50,21 +50,6 @@ def tracking_no(order_id: str) -> str:
     return "SF" + "".join(str(rng.randint(0, 9)) for _ in range(12))
 
 
-def days_ago(rng: random.Random, low: int, high: int) -> str:
-    """N 天前的日期（`YYYY-MM-DD`）。只到天，不含时分秒。"""
-    return (date.today() - timedelta(days=rng.randint(low, high))).isoformat()
-
-
-def today_at(rng: random.Random, hour_low: int, hour_high: int, day_offset: int = 0) -> datetime:
-    """今天的某个整点（可偏移若干天）。
-
-    时分秒一律给 0：掺进 `datetime.now()` 的话，两次相隔一分钟的调用就会
-    得出两条不同的轨迹，"同入参同结果"当场破功。
-    """
-    day = date.today() + timedelta(days=day_offset)
-    return datetime.combine(day, time(rng.randint(hour_low, hour_high), 0))
-
-
 # ── 订单 / 物流共用时间线（ch06）────────────────────────────────────────
 # 订单与物流各自播种会造出「11-26 下单、11-23 已签收」的矛盾，模型会当场
 # 指出来。这里让两边读同一条时间线：订单的 created_at/status/signed_at 和

@@ -3,7 +3,9 @@
 import re
 
 import pytest
+from langchain_core.messages import HumanMessage
 from sqlalchemy import func, select
+from sqlalchemy.exc import SQLAlchemyError
 
 from app.agent.runtime import get_agent_graph
 from app.main import app
@@ -176,6 +178,8 @@ async def test_refund_accepts_checkpoint_order(client, sqlite_session_factory):
         async def aget_state(self, config):
             return _Snapshot()
 
+    # client fixture 的 teardown 会 clear() 全部 dependency_overrides；这个
+    # 临时覆盖不会泄漏到别的用例。
     app.dependency_overrides[get_agent_graph] = lambda: _FakeGraph()
 
     resp = await client.post(
@@ -184,6 +188,57 @@ async def test_refund_accepts_checkpoint_order(client, sqlite_session_factory):
 
     assert resp.status_code == 200
     assert len(await _tickets(sqlite_session_factory)) == 1
+
+
+@pytest.mark.asyncio
+async def test_refund_accepts_order_from_conversation_history(
+    client, sqlite_session_factory
+):
+    class _Snapshot:
+        values = {
+            "messages": [HumanMessage("订单 1001 能退吗")],
+            "refund_order": None,
+        }
+
+    class _FakeGraph:
+        async def aget_state(self, config):
+            return _Snapshot()
+
+    app.dependency_overrides[get_agent_graph] = lambda: _FakeGraph()
+
+    resp = await client.post(
+        "/api/actions/refund", json=_refund_body(order_id="1001")
+    )
+
+    assert resp.status_code == 200
+    assert len(await _tickets(sqlite_session_factory)) == 1
+
+
+@pytest.mark.asyncio
+async def test_refund_checkpoint_failure_returns_503(client):
+    class _BrokenGraph:
+        async def aget_state(self, config):
+            raise RuntimeError("checkpoint down")
+
+    app.dependency_overrides[get_agent_graph] = lambda: _BrokenGraph()
+
+    resp = await client.post(
+        "/api/actions/refund", json=_refund_body(order_id="1001")
+    )
+
+    assert resp.status_code == 503
+
+
+@pytest.mark.asyncio
+async def test_refund_db_failure_returns_503(client, monkeypatch):
+    async def broken(*args, **kwargs):
+        raise SQLAlchemyError("db down")
+
+    monkeypatch.setattr("app.routers.actions.find_refund_ticket", broken)
+
+    resp = await client.post("/api/actions/refund", json=_refund_body())
+
+    assert resp.status_code == 503
 
 
 @pytest.mark.asyncio

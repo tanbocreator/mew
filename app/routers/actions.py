@@ -8,9 +8,11 @@
 """
 
 import logging
+import re
 import uuid
 
 from fastapi import APIRouter, Depends, HTTPException
+from langchain_core.messages import HumanMessage
 from langgraph.graph.state import CompiledStateGraph
 from pydantic import BaseModel, Field
 from sqlalchemy.exc import SQLAlchemyError
@@ -120,13 +122,29 @@ async def _order_is_allowed(
         snapshot = await graph.aget_state(
             {"configurable": {"thread_id": str(conversation_id)}}
         )
-    except Exception as exc:  # noqa: BLE001 - 读不到检查点按不允许处理
-        logger.warning("读取退款会话检查点失败：%s", exc)
-        return False
+    except Exception as exc:  # noqa: BLE001 - 检查点故障是 503，不是授权失败
+        logger.exception("读取退款会话检查点失败：%s", exc)
+        raise HTTPException(
+            status_code=503, detail="会话状态暂时不可用，请稍后重试"
+        ) from exc
 
     values = (snapshot.values if snapshot else {}) or {}
     state_order = (values.get("refund_order") or {}).get("order_id")
-    return order_id == state_order
+    if order_id == state_order:
+        return True
+
+    # 过期表单：用户问完「订单 1001 能退吗」后又问了别的，正常轮把
+    # refund_order 清了，但页面上那张表单还在。只要该订单号出现在本会话
+    # **用户自己**的消息里，就仍允许提交；不认 assistant 的转述，避免幻觉单号。
+    pattern = re.compile(
+        rf"(?<![A-Za-z0-9]){re.escape(order_id)}(?![A-Za-z0-9])"
+    )
+    for message in values.get("messages", []) or []:
+        if isinstance(message, HumanMessage) and pattern.search(
+            message.text or ""
+        ):
+            return True
+    return False
 
 
 @router.post("/api/actions/refund")
@@ -168,12 +186,17 @@ async def refund_action(
             status_code=400, detail="订单不属于当前用户或会话"
         )
 
-    existing = await find_refund_ticket(
-        session,
-        conversation_id=conversation_id,
-        order_id=req.order_id,
-        reason=req.reason,
-    )
+    try:
+        existing = await find_refund_ticket(
+            session,
+            conversation_id=conversation_id,
+            order_id=req.order_id,
+            reason=req.reason,
+        )
+    except SQLAlchemyError as exc:
+        raise HTTPException(
+            status_code=503, detail="数据库暂时不可用，请稍后重试"
+        ) from exc
     if existing is not None:
         return {
             "message": "退款申请已提交：" + (

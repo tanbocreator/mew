@@ -581,17 +581,37 @@ class IntentClassification(BaseModel):
   `SOxxxxxx` 订单号，再逐个 `lookup_order`。
 - 订单字段在原有 `order_id / status / amount / created_at / tracking_no`
   基础上增加：
-  - `signed_at: str | None`：`status == "已签收"` 时是最近 0–12 天的日期，
-    否则 `None`；
+  - `signed_at: str | None`：`status == "已签收"` 时等于最后一条物流轨迹的
+    日期，否则 `None`；
   - `category: str`：从固定品类池派生（宠物食品 / 宠物用品 / 服饰 /
     数码配件 / 家居）；
   - `product: str`：从固定商品名池派生，供订单卡片显示。
-- **不扰动既有字段**：新增字段用独立 `rng_for("order_meta", order_id)`
-  随机流；`status / amount / created_at` 仍来自原来的 `rng_for("order",
-  order_id)`，`tracking_no` 仍来自原函数。这样 `query_order` 对同一
-  order_id 的旧字段与 ch02–ch05 完全一致。
+- **旧字段不漂移的约束已在收尾修改**：`status / created_at / signed_at`
+  与物流轨迹共用 `_mock.mock_order_timeline`，`amount` 用独立
+  `rng_for("order_amount", order_id)`。详见 §9.1.1。
 - `list_orders_for_user` / `lookup_order` **不注册进 `ALL_TOOLS`**；
   模型看不见它们，只有确定性节点调用。
+
+#### 9.1.1 订单 / 物流时间线（2026-11-27 收尾修改）
+
+原 §9.1 要求「status / amount / created_at 仍来自原来的
+`rng_for("order", order_id)`，同一 order_id 的旧字段与 ch02–ch05 完全
+一致」。这与「订单/物流日期自洽」冲突：旧实现两边各自播种，实测会出现
+「11-26 下单、11-23 已签收」，模型会在回答里主动指出（ch05 验收实测）。
+
+本章收尾明确修改：
+
+- `status / created_at / signed_at` 改由
+  `_mock.mock_order_timeline(order_id)` 派生：下单日 6–20 天前，第一条
+  轨迹在下单后第 1 天，进度 2–5 → 已发货 / 运输中 / 已签收；已签收时
+  `signed_at` = 最后一条轨迹日期；
+- `amount` 改由独立的 `rng_for("order_amount", order_id)` 派生，不再复用
+  旧 `rng_for("order")` 流；
+- `query_order` 的**字段集合与语义不变**，但同一 order_id 的具体值可能与
+  ch02–ch05 不同；旧的「旧字段完全一致」约束从本章起失效。
+
+理由：mock 数据自洽优先于值不漂移；ch02–ch05 的评估不依赖这些具体值。
+这是本章第三处对 ch05 行为的明确修改（前两处见 §1）。
 
 ### 9.2 Query 扩写
 
