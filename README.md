@@ -330,7 +330,7 @@ START → 指代消解 + Query 改写（一次调用，读最近 N 条纯文本�
 
 | 验证 | 命令 | 结果 |
 |---|---|---|
-| 单测 | `uv run pytest -q` | **470 passed**（不打上游、不打真库） |
+| 单测 | `uv run pytest -q` | **473 passed**（不打上游、不打真库） |
 | 提取准确率 | `uv run python -m eval.run_extraction_eval` | `order_id` 10/10、`issue_type` 10/10（通过线 90%） |
 | System Prompt 硬边界 | `uv run python -m eval.run_prompt_probe` | 6 条探针；关键词断言要人复核，模型偶尔会在「不绑工具」那条编造物流 |
 | 验收 1 + 2 | `uv run python -m eval.run_chat_eval` | 20 chunk 流式到达（首 token 0.84s）；第二轮承接第一轮话题 |
@@ -421,7 +421,7 @@ knowledge/          9 篇 Markdown 知识文档（切块前原文，73 个 chunk
 scripts/            build_knowledge / mine_qa / bare_agent_loop / 连通性 smoke
 sql/                建表与种子数据（教程版本 DDL）
 eval/               40 题评估集 + ch06 意图标注集 + 真实服务验收脚本
-tests/              470 个单测，不打上游、不打真库
+tests/              473 个单测，不打上游、不打真库
 static/index.html   单文件聊天页（引用 + 反馈 + 双动作 + 订单卡片 + 退款表单）
 data/               本地 LangGraph 检查点（.gitignore，不进 git）
 dev-notes/          ch01.md ~ ch06.md，逐阶段开发留痕（含翻车与返工）

@@ -53,7 +53,7 @@ ch01-pure-conversation   ← 历史台阶（ch01 实现 + 误带的 ch02 spec）
 uv sync                                  # 装依赖（Python 3.12，uv 非打包布局）
 uv run uvicorn app.main:app --reload     # 起服务；聊天页在 http://localhost:8000/
 
-uv run pytest -q                         # 全部单测，470 个，不碰真实上游、不碰真库
+uv run pytest -q                         # 全部单测，473 个，不碰真实上游、不碰真库
 uv run pytest tests/test_db.py -q        # 单个文件
 uv run pytest 'tests/test_db.py::test_name' -q   # 单条用例
 
@@ -495,7 +495,7 @@ Mock 订单与物流共用 `_mock.mock_order_timeline`：下单日 6–20 天前
 | `eval.run_ch06_eval --case refund-coref` | 「这个能退吗」：指代补全 + 退款子流程 |
 | `eval.run_ch06_eval --case picker` | 无订单退款：`order_select` + 续跑跳过分类 |
 | `eval.run_ch06_eval --case refund-form` | 退款表单 + 提交端点 `tickets +1` |
-| `uv run pytest -q` | 470 个单测，不打上游、不打真库 |
+| `uv run pytest -q` | 473 个单测，不打上游、不打真库 |
 
 ## 二十四个坑（都已踩过一次，别再踩）
 
