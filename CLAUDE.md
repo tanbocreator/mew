@@ -28,8 +28,11 @@ ch01-pure-conversation   ← 历史台阶（ch01 实现 + 误带的 ch02 spec）
 `ch02-function-calling`、`ch03-rag`、`ch04-hybrid-rerank`、
 `ch05-langgraph-workflow` 都已合并进 main 后删除；`ch06-intent-routing`
 已合并，远程分支保留作历史备份。**不要直接改 main**；后续章节从 `main`
-开新分支。本机 Git 缺 `git-remote-https` 助手，推送用 SSH 远程（上面的
-`origin`），不要用 HTTPS URL。
+开新分支。`origin` 用 SSH。本机 Git 的 HTTPS transport 已从官方
+PortableGit 2.56.0.2 补回 `git-remote-http/https/ftps`（2026-12-01，
+安装位置不变）；但本机到 `github.com:443` 的网络当前不稳定，仓库统一走
+SSH。不要设置带空格的 `GIT_SSH_COMMAND`（本机 Git 会段错误），需要 SSH
+选项写 `~/.ssh/config`。
 
 ### 权威文档（改代码前先读）
 
