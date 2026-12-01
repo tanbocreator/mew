@@ -17,17 +17,18 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 | **ch06** | **正式分流器**：指代消解 + Query 改写/扩写 + 八类意图 + 退款确定性子流程 + 订单选择器/退款表单 | ✅ **已完成**（13 个任务 + 真实验收） |
 | ch07+ | Langfuse / 可观测 / 跨会话记忆 / 真实退款系统 | 未开始 |
 
-### 分支现状（仓库**没有配置远程**）
+### 分支现状（远程 `origin`：`git@github.com:tanbocreator/mew.git`，2026-12-01 添加）
 
 ```
-main                     ← 真身：ch01 + ch02 + ch03 + ch04 + ch05（ch06 评审后合并）
-ch06-intent-routing      ← 本章分支（评审中 / 待合并）
+main                     ← 真身：ch01 + ch02 + ch03 + ch04 + ch05（已推送）
+ch06-intent-routing      ← 本章分支（已推送；评审通过，待合并）
 ch01-pure-conversation   ← 历史台阶（ch01 实现 + 误带的 ch02 spec），不再用
 ```
 
 `ch02-function-calling`、`ch03-rag`、`ch04-hybrid-rerank`、
 `ch05-langgraph-workflow` 都已合并进 main 后删除。**不要直接改 main**；
-后续章节从 `main` 开新分支。
+后续章节从 `main` 开新分支。本机 Git 缺 `git-remote-https` 助手，推送用
+SSH 远程（上面的 `origin`），不要用 HTTPS URL。
 
 ### 权威文档（改代码前先读）
 
