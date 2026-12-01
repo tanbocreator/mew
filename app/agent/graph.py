@@ -8,7 +8,14 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
 
 from app.agent.deps import AgentDeps
-from app.agent.nodes import Nodes, gate_key, route_key
+from app.agent.nodes import (
+    Nodes,
+    after_agent_key,
+    gate_key,
+    order_key,
+    resume_key,
+    route_key,
+)
 from app.agent.state import ChatState
 
 
@@ -21,15 +28,25 @@ def build_graph(deps: AgentDeps, checkpointer) -> CompiledStateGraph:
     builder.add_node("classify_intent", nodes.classify_intent)
     builder.add_node("route_by_intent", nodes.route_by_intent)
     builder.add_node("retrieve_knowledge", nodes.retrieve_knowledge)
+    builder.add_node("acquire_order", nodes.acquire_order)
+    builder.add_node("retrieve_policy", nodes.retrieve_policy)
     builder.add_node("confidence_gate", nodes.confidence_gate)
     builder.add_node("agent", nodes.agent)
+    builder.add_node("offer_refund", nodes.offer_refund)
     builder.add_node("complaint_reply", nodes.complaint_reply)
     builder.add_node("chitchat_reply", nodes.chitchat_reply)
     builder.add_node("fallback_reply", nodes.fallback_reply)
     builder.add_node("finalize_log", nodes.finalize_log)
 
     builder.add_edge(START, "resolve_coreference")
-    builder.add_edge("resolve_coreference", "classify_intent")
+    builder.add_conditional_edges(
+        "resolve_coreference",
+        resume_key,
+        {
+            "resume": "acquire_order",
+            "normal": "classify_intent",
+        },
+    )
     builder.add_edge("classify_intent", "route_by_intent")
 
     builder.add_conditional_edges(
@@ -37,6 +54,7 @@ def build_graph(deps: AgentDeps, checkpointer) -> CompiledStateGraph:
         route_key,
         {
             "knowledge": "retrieve_knowledge",
+            "refund": "acquire_order",
             "business": "agent",
             "complaint": "complaint_reply",
             "chitchat": "chitchat_reply",
@@ -44,6 +62,15 @@ def build_graph(deps: AgentDeps, checkpointer) -> CompiledStateGraph:
     )
 
     builder.add_edge("retrieve_knowledge", "confidence_gate")
+    builder.add_conditional_edges(
+        "acquire_order",
+        order_key,
+        {
+            "ready": "retrieve_policy",
+            "wait": "finalize_log",
+        },
+    )
+    builder.add_edge("retrieve_policy", "confidence_gate")
     builder.add_conditional_edges(
         "confidence_gate",
         gate_key,
@@ -54,7 +81,15 @@ def build_graph(deps: AgentDeps, checkpointer) -> CompiledStateGraph:
         },
     )
 
-    builder.add_edge("agent", "finalize_log")
+    builder.add_conditional_edges(
+        "agent",
+        after_agent_key,
+        {
+            "refund_form": "offer_refund",
+            "finalize": "finalize_log",
+        },
+    )
+    builder.add_edge("offer_refund", "finalize_log")
     builder.add_edge("complaint_reply", "finalize_log")
     builder.add_edge("chitchat_reply", "finalize_log")
     builder.add_edge("fallback_reply", "finalize_log")

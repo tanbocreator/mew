@@ -39,6 +39,36 @@ async def next_ticket_no(session: AsyncSession) -> str:
     return prefix + f"{count + 1:03d}"
 
 
+def refund_ticket_description(order_id: str, reason: str) -> str:
+    """退款工单的描述格式；端点与幂等查询共用，避免字符串对不上。"""
+    return f"退款申请：订单 {order_id}；原因：{reason}"
+
+
+async def find_refund_ticket(
+    session: AsyncSession,
+    *,
+    conversation_id: int,
+    order_id: str,
+    reason: str,
+) -> Ticket | None:
+    """同一会话 + 同订单 + 同原因只认一张退款工单。
+
+    这是服务端幂等的第一道闸：重复提交（双击/刷新后重试）返回已有工单号，
+    不再建新单。真正的并发双提交仍需唯一键；本章先保证顺序重复不重复建单。
+    """
+    description = refund_ticket_description(order_id, reason)
+    return await session.scalar(
+        select(Ticket)
+        .where(
+            Ticket.conversation_id == conversation_id,
+            Ticket.ticket_type == "售后",
+            Ticket.description == description,
+        )
+        .order_by(Ticket.ticket_no.desc())
+        .limit(1)
+    )
+
+
 async def insert_ticket(
     session: AsyncSession, *, conversation_id: int, description: str, ticket_type: str
 ) -> str:

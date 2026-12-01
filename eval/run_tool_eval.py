@@ -192,10 +192,12 @@ async def main() -> int:
 
                 stages = _stage_nodes(events)
                 if case.get("expect_retrieval_stage"):
-                    # ch05 知识类先强制检索；可能不再出现 query_faq 工具徽章。
+                    # ch06：退货政策走退款子流程的 retrieve_policy；商品咨询仍走
+                    # retrieve_knowledge。两种都算「强制检索走到了」。
                     check(
-                        "走到强制检索节点（或 query_faq 工具）",
+                        "走到强制检索节点（retrieve_knowledge / retrieve_policy / query_faq）",
                         "retrieve_knowledge" in stages
+                        or "retrieve_policy" in stages
                         or any(s["name"] == "query_faq" for s in starts),
                     )
                 else:

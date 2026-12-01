@@ -33,6 +33,26 @@ def test_chat_request_rejects_overlong_message():
         ChatRequest(session_id="s1", message="x" * 4001)
 
 
+def test_chat_request_accepts_selected_order_id():
+    req = ChatRequest(
+        session_id="s",
+        user_id="u",
+        message="hi",
+        selected_order_id="SO123",
+    )
+    assert req.selected_order_id == "SO123"
+
+
+def test_chat_request_rejects_blank_selected_order_id():
+    with pytest.raises(ValidationError):
+        ChatRequest(
+            session_id="s",
+            user_id="u",
+            message="hi",
+            selected_order_id="   ",
+        )
+
+
 def test_extract_request_accepts_text_field():
     assert ExtractRequest(text="订单 123 要退货").text == "订单 123 要退货"
 

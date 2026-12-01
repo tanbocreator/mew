@@ -2,12 +2,11 @@
 
 按章推进的智能客服系统。每一章是一个能独立验收的闭环。
 
-**当前：ch05 LangGraph Workflow + 主力 ReAct Agent** —— ch01 的纯对话链路、
-ch02 的四张表 / 五个工具、ch03 的 RAG 知识库、ch04 的混合检索与重排都已完成。
-ch05 把对话内核升级成「LangGraph 确定性骨架 + 一个手写 ReAct Agent 节点」：
-七类意图硬编码分流到四个出口，知识类强制预检索并过证据闸，投诉/闲聊不进
-Agent；Agent 可多步调工具，用 `AsyncSqliteSaver` 持久化会话状态；前端多了
-「转人工」「建工单」两个独立动作。
+**当前：ch06 正式分流器** —— ch01 的纯对话链路、ch02 的四张表 / 五个工具、
+ch03 的 RAG 知识库、ch04 的混合检索与重排、ch05 的 LangGraph Workflow 都已完成。
+ch06 把 ch05 的两个占位节点做成正式版：指代消解 + Query 改写、八类意图
+（七类 + 其他）、退款退货 / 售后的确定性子流程（订单数据 → Query 扩写 →
+多查询 RRF → 政策证据 → Agent 判断），以及订单选择器与退款表单两个槽位组件。
 
 ## 快速开始
 
@@ -20,7 +19,8 @@ mysql -h <host> -u root -p --default-character-set=utf8mb4 < sql/02_seed.sql  # 
 mysql -h <host> -u root -p --default-character-set=utf8mb4 < sql/03_schema.sql # ch03 两张表
 mysql -h <host> -u root -p --default-character-set=utf8mb4 < sql/04_schema.sql # ch04 两张表
 
-# ch03/ch04 前置：本地 Ollama 有 bge-m3（1024 维），Milvus 可达
+# ch03/ch04/ch06 前置：本地 Ollama 有 bge-m3（1024 维），Milvus 可达
+# Windows 本机可先起服务：D:\ollama-0.40.11\ollama.exe serve
 ollama pull bge-m3
 uv run python -m scripts.smoke_embedding   # 嵌入连通性
 uv run python -m scripts.smoke_milvus      # Milvus 连通性
@@ -104,6 +104,12 @@ data: {"items":[...]}
 
 event: actions                        ← ch05：转人工 / 建工单，用户自选
 data: {"items":[{"id":"transfer_human","label":"转人工"},{"id":"create_ticket","label":"建工单","ticket_type":"投诉"}]}
+
+event: order_select                   ← ch06：缺订单号时的订单卡片
+data: {"items":[{"order_id":"SO111111","product":"全价冻干猫粮","status":"已签收","amount":99.0,"created_at":"2026-11-20","signed_at":"2026-11-22"}],"intent":"退款退货","question":"我要退款"}
+
+event: refund_form                    ← ch06：退款表单（固定类目下拉）
+data: {"order_id":"SO111111","reasons":["质量问题","七天无理由","其他"],"note":"提交后由人工审核，最终结果以审核为准。"}
 
 event: error
 data: {"message":"上游 500"}
@@ -277,19 +283,63 @@ finalize 再按 `HISTORY_READ_LIMIT` 瘦身。MySQL 仍是消息审计与业务�
   `POST /api/actions/ticket` 写 `tickets`。两个按钮互不绑定，用户不点就
   继续普通对话。
 
+## ch06 干了什么
+
+把 ch05 的占位分流器做成正式版：
+
+```text
+START → 指代消解 + Query 改写（一次调用，读最近 N 条纯文本历史）
+  → 八类意图（物流 / 订单 / 商品咨询 / 退款退货 / 售后 / 投诉 / 闲聊 / 其他）
+  → 分流（常量表）
+      ├ 商品咨询           → retrieve_knowledge → 证据闸 → Agent
+      ├ 退款退货 / 售后    → acquire_order
+      │     ├ 缺订单       → order_select 卡片（本轮结束）
+      │     └ 有订单/泛政策 → retrieve_policy（3–5 条扩写 + 多查询 RRF）
+      │                      → 政策证据 → Agent 判断「这一单能不能退」
+      │                      → 退款退货 + 具体订单 + gate ok → refund_form
+      ├ 物流 / 订单 / 其他 → Agent（自己调工具 / 澄清）
+      ├ 投诉               → 固定安抚 + 转人工/建工单
+      └ 闲聊               → 固定话术
+```
+
+| # | 功能 | 实现 | 验收 |
+|---|---|---|---|
+| 1 | 指代消解 + Query 改写 | `app/agent/understanding.py`、`app/prompts/coreference.py` | 多轮「这个能退吗」补成「订单 1001 能退吗」✅ |
+| 2 | 八类意图 + 降级路 | `app/prompts/intent.py`、`deps.default_classify_intent` | 42 条标注准确率 97.6%、unseen 97.0% ✅ |
+| 3 | Query 扩写 + 多查询 RRF | `app/rag/query_understanding.py`、`retrieval.retrieve_multi` | 部分失败/全失败/一次回填+重排单测 ✅ |
+| 4 | 退款确定性子流程 | `acquire_order`、`retrieve_policy`、`offer_refund` | 「这个能退吗」走完子流程并出表单 ✅ |
+| 5 | 槽位续跑 | `ChatRequest.selected_order_id` + 检查点 pending | 选择器点选后 `resume=True`、跳过分类 ✅ |
+| 6 | 前端订单卡片 / 退款表单 | `static/index.html` | DOM 桩 + Chrome 截图 ✅ |
+
+**本章刻意没做**：微调 / BERT 意图分类、跨会话记忆、真实退款状态机、订单归属
+校验；退款单落 `tickets`（type=售后），是申请入口，不是批准。
+
+**三个刻意的选择**：
+
+- **指代消解与改写合并为一次调用。** 分开调两次延迟翻倍；改写结果同时是检索
+  的 canonical。订单号必须逐字出现在原话/历史里，否则丢弃（grounding）。
+- **退款/售后先拿订单事实与政策证据，再由 Agent 判「这一单能不能退」。**
+  闸门只查政策证据是否检索到（有候选直接放行），不再用「能否直接回答」的
+  自评——实测它会要求政策证据重复订单号/签收时间，误拒订单特定问题。
+- **扩写只在检索侧。** 3–5 条查询跑 hybrid 后跨查询 RRF，只回填一次、只重排
+  一次；知识库仍只存一份，不在入库侧拆多份。
+
 ## 实测结果
 
 单测不打真实上游，评估打真实上游，两者分开。
 
 | 验证 | 命令 | 结果 |
 |---|---|---|
-| 单测 | `uv run pytest -q` | **388 passed**（不打上游、不打真库） |
+| 单测 | `uv run pytest -q` | **473 passed**（不打上游、不打真库） |
 | 提取准确率 | `uv run python -m eval.run_extraction_eval` | `order_id` 10/10、`issue_type` 10/10（通过线 90%） |
 | System Prompt 硬边界 | `uv run python -m eval.run_prompt_probe` | 6 条探针；关键词断言要人复核，模型偶尔会在「不绑工具」那条编造物流 |
 | 验收 1 + 2 | `uv run python -m eval.run_chat_eval` | 20 chunk 流式到达（首 token 0.84s）；第二轮承接第一轮话题 |
 | ch02 工具链验收 | `uv run python -m eval.run_tool_eval` | 三条全过；命中 4 条、拒答 2 条，工具轨迹按 `tool_call_id` 配对 |
 | ch03 端到端 | `uv run python -m eval.run_rag_eval --case e2e` | 真 HTTP：强制检索 / `query_faq` → 回答含 99/10 |
-| **ch05 五条验收** | `uv run python -m eval.run_ch05_eval` | **五条全过**：强制检索、物流工具、投诉双按钮+建单、闲聊固定话术、两步 ReAct |
+| **ch05 五条验收** | `uv run python -m eval.run_ch05_eval` | **五条全过**：强制检索 / 物流工具 / 投诉双按钮+建单 / 闲聊固定话术 / 两步 ReAct；用例 1 已接受 `retrieve_policy` |
+| **ch06 意图标注集** | `uv run python -m eval.run_ch06_eval --case intent` | 42 条：解析率 100%、准确率 **97.6%**、unseen 97.0%、其他类全对 |
+| **ch06 五条验收** | `uv run python -m eval.run_ch06_eval` | **五条全过**：多轮物流→退款→物流、这个能退吗、选择器续跑、退款表单；真上游 + 真库 + 真 Milvus |
+| ch06 ch05 兼容回归 | `run_tool_eval` / `run_rag_eval --case e2e` | 三条工具链全过；「邮费是多少」仍命中 99/10 |
 | ch05 祛魅裸循环 | `uv run python -m scripts.bare_agent_loop --fake` | `第 1 步 query_order → 第 2 步 query_logistics → 收敛` |
 | ch03 中断续做 | `uv run python -m eval.run_rag_eval --case resume` | 1 done + 2 pending → 重跑 3 done |
 | ch04 四策略检索 | `uv run python -m eval.run_rag_bench --case retrieval` | MRR@10：dense 0.805 / bm25 0.757 / **hybrid 0.822** / hybrid_rerank 0.786；hybrid 综合最优 |
@@ -329,6 +379,16 @@ curl -N -X POST localhost:8000/api/chat -H 'Content-Type: application/json' \
 curl -X POST localhost:8000/api/actions/ticket -H 'Content-Type: application/json' \
   -d '{"session_id":"demo6","user_id":"visitor-1","description":"我要投诉：商品破损","ticket_type":"投诉"}'
 
+# ch06：无订单退款 → order_select 卡片；点卡片后带 selected_order_id 续跑
+curl -N -X POST localhost:8000/api/chat -H 'Content-Type: application/json' \
+  -d '{"session_id":"demo7","user_id":"visitor-1","message":"我要退款"}'
+curl -N -X POST localhost:8000/api/chat -H 'Content-Type: application/json' \
+  -d '{"session_id":"demo7","user_id":"visitor-1","message":"我选择订单 SO111111，继续申请退款","selected_order_id":"SO111111"}'
+
+# ch06：退款表单提交（写 tickets，type=售后）
+curl -X POST localhost:8000/api/actions/refund -H 'Content-Type: application/json' \
+  -d '{"session_id":"demo7","user_id":"visitor-1","order_id":"SO111111","reason":"质量问题"}'
+
 curl -X POST localhost:8000/api/extract -H 'Content-Type: application/json' \
   -d '{"text":"订单 2024051234 的鞋子尺码不对，我想换成大一码的"}'
 # → {"order_id":"2024051234","issue_type":"换货","expected_resolution":"换成大一码的"}
@@ -352,18 +412,19 @@ app/
   llm.py           模型工厂：配置 → 一个 OpenAI 协议客户端
   memory.py        会话存储 + token 预算裁剪
   schemas.py       请求体与提取结果模型
-  agent/           ch05 LangGraph：state / graph / nodes / react / streaming / runtime
-  prompts/         客服 / 提取 / 挖掘 / 意图 / ch05 固定话术 Prompt
-  routers/         chat.py（SSE 转发）、actions.py（建工单）、extract.py
+  agent/           ch05/ch06 LangGraph：state / graph / nodes / react / streaming /
+                   runtime / understanding（指代消解）
+  prompts/         客服 / 提取 / 挖掘 / 意图 / 固定话术 / 指代 / 扩写 / 退款 Prompt
+  routers/         chat.py（SSE 转发）、actions.py（建工单 / 退款）、extract.py
   main.py          只做装配
 knowledge/          9 篇 Markdown 知识文档（切块前原文，73 个 chunk）
 scripts/            build_knowledge / mine_qa / bare_agent_loop / 连通性 smoke
 sql/                建表与种子数据（教程版本 DDL）
-eval/               40 题评估集与七个真实服务验收脚本（含四策略 bench、ch05 五条）
-tests/              388 个单测，不打上游、不打真库
-static/index.html   单文件聊天页（引用面板 + 本地反馈 + 转人工/建工单）
+eval/               40 题评估集 + ch06 意图标注集 + 真实服务验收脚本
+tests/              473 个单测，不打上游、不打真库
+static/index.html   单文件聊天页（引用 + 反馈 + 双动作 + 订单卡片 + 退款表单）
 data/               本地 LangGraph 检查点（.gitignore，不进 git）
-dev-notes/          ch01.md ~ ch05.md，逐阶段开发留痕（含翻车与返工）
+dev-notes/          ch01.md ~ ch06.md，逐阶段开发留痕（含翻车与返工）
 docs/superpowers/   各章的 spec 与实施计划
 ```
 
@@ -403,11 +464,24 @@ docs/superpowers/   各章的 spec 与实施计划
   消息翻倍；尾部残轮进图前先修，finalize 按条数瘦身。
 - **转人工与建工单分开**：转人工是前端模拟；建工单才写 `tickets`。两个按钮
   互不绑定，用户不点就继续普通对话。
+- **指代消解 + 改写一次调用，订单号 grounding**：订单号必须逐字出现在原话/
+  历史里；`needs_order` 保留模型判断，幻觉订单号只丢号、不丢「需要订单」。
+- **退款子流程的闸门只看政策证据是否存在**：有候选直接放行交给 Agent 判
+  「这一单能不能退」；无候选 not_found、检索故障 error。自评仍用于知识类。
+- **扩写只作用于检索侧**：3–5 条查询 hybrid 后跨查询 RRF，只回填一次、只重排
+  一次；索引侧知识仍只存一份。
+- **槽位续跑走同一条 `/api/chat`**：点订单卡片 = 可见消息 + 隐藏
+  `selected_order_id`；检查点存 pending，续跑轮跳过意图分类但仍补全指代。
+- **退款表单只在退款退货 + 具体订单 + gate ok 时推**：售后可能是维修/发票，
+  自动弹「申请退款」会误导；表单是申请入口，不是批准。
+- **Mock 订单与物流共用时间线**：下单日早于第一条轨迹，已签收时 `signed_at`
+  等于最后一条轨迹日期；退款端点还会校验订单归属（用户订单列表或当前会话
+  的 `refund_order`），并按「同会话 + 同订单 + 同原因」返回已有工单号。
 
-## 后续章节明确不做（ch06+）
+## 后续章节明确不做（ch07+）
 
-指代消解与意图识别正式版、上下文管理策略升级、Langfuse/可观测平台、MCP
-接入、数据飞轮入库、鉴权与限流。
+Langfuse / 可观测平台、跨会话记忆、真实退款状态机与审核打款、MCP 接入、
+数据飞轮入库、鉴权与限流、意图/指代的进一步调优。
 
 架构不得阻碍它们——依赖单向，`routers/` 不被下层 import，后续章节的层能直接插进来。
 
@@ -420,11 +494,13 @@ docs/superpowers/   各章的 spec 与实施计划
 | `docs/superpowers/specs/2026-10-22-…-rag-design.md` | ch03 的 spec，**ch03 冲突时以它为准** |
 | `docs/superpowers/specs/2026-10-29-…-hybrid-rerank-design.md` | ch04 的 spec，**ch04 冲突时以它为准** |
 | `docs/superpowers/specs/2026-11-20-…-langgraph-workflow-design.md` | ch05 的 spec，**ch05 冲突时以它为准** |
+| `docs/superpowers/specs/2026-11-26-…-intent-routing-design.md` | ch06 的 spec，**ch06 冲突时以它为准** |
 | `docs/superpowers/plans/2026-10-10-…-pure-conversation.md` | ch01：9 个任务的实施计划 |
 | `docs/superpowers/plans/2026-10-14-…-function-calling.md` | ch02：12 个任务的实施计划 |
 | `docs/superpowers/plans/2026-10-23-…-rag.md` | ch03：15 个任务的实施计划 |
 | `docs/superpowers/plans/2026-10-29-…-hybrid-rerank.md` | ch04：20 个任务的实施计划 |
 | `docs/superpowers/plans/2026-11-20-…-langgraph-workflow.md` | ch05：12 个任务的实施计划 |
-| `dev-notes/ch01.md` · `ch02.md` · `ch03.md` · `ch04.md` · `ch05.md` | 开发过程留痕：关键原话、裁定、翻车与返工 |
+| `docs/superpowers/plans/2026-11-26-…-intent-routing.md` | ch06：13 个任务的实施计划 |
+| `dev-notes/ch01.md` · `ch02.md` · `ch03.md` · `ch04.md` · `ch05.md` · `ch06.md` | 开发过程留痕：关键原话、裁定、翻车与返工 |
 | `eval/reports/2026-11-18-ch04-rag.md` | 四策略检索、生成质量与负例拒答的验收报告（11-11 / 11-17 为历史中间报告） |
 | `CLAUDE.md` | 给 Claude Code 的工作约定 |

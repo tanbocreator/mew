@@ -9,9 +9,13 @@ from langgraph.checkpoint.memory import InMemorySaver
 from sqlalchemy import select
 
 from app.agent.graph import build_graph
+from app.agent.state import Intent
 from app.agent.streaming import TurnInput, stream_turn
+from app.agent.understanding import QueryUnderstanding
 from app.main import app
 from app.models import Message
+from app.prompts.intent import IntentClassification
+from app.prompts.refund import ORDER_SELECT_REPLY
 from app.prompts.workflow import CHITCHAT_REPLY, COMPLAINT_REPLY
 from app.rag.gate import EvidenceDecision
 from app.rag.retrieval import RetrievedChunk
@@ -60,6 +64,78 @@ async def _collect(graph, turn, queue) -> list[tuple[str, dict]]:
     return events
 
 
+def test_turn_input_selected_order_id_defaults_to_none():
+    assert _turn("hi").selected_order_id is None
+
+
+def test_graph_input_includes_selected_order_id():
+    from app.agent.streaming import _graph_input
+
+    turn = _turn("hi")
+    turn = TurnInput(**{**turn.__dict__, "selected_order_id": "SO1"})
+
+    assert _graph_input(turn)["selected_order_id"] == "SO1"
+
+
+@pytest.mark.asyncio
+async def test_stream_forwards_order_select(write_queue):
+    async def understand(question, history, *, selected_order_id=None):
+        return QueryUnderstanding("我要退款", [], None, True)
+
+    async def classify(question):
+        return IntentClassification(intent=Intent.REFUND, confidence=0.9)
+
+    graph = _graph(
+        ScriptedChatModel([]),
+        understand_query=understand,
+        classify_intent=classify,
+    )
+
+    events = await _collect(graph, _turn("我要退款"), write_queue)
+    names = [name for name, _ in events]
+
+    assert "order_select" in names
+    assert (
+        "token",
+        {"text": ORDER_SELECT_REPLY},
+    ) in events
+
+
+@pytest.mark.asyncio
+async def test_stream_forwards_refund_form(write_queue):
+    async def understand(question, history, *, selected_order_id=None):
+        return QueryUnderstanding("订单 1001 能退吗", [], "1001", True)
+
+    async def classify(question):
+        return IntentClassification(intent=Intent.REFUND, confidence=0.9)
+
+    async def expand(question, order):
+        return [question]
+
+    async def retrieve_multi(queries, plan):
+        return [_chunk()]
+
+    async def assess(question, hits, *, context=None):
+        return EvidenceDecision(status="ok", reason="够", hits=[_chunk()])
+
+    graph = _graph(
+        ScriptedChatModel([text_chunks("按退货政策，这一单可以退。")]),
+        understand_query=understand,
+        classify_intent=classify,
+        expand_queries=expand,
+        retrieve_multi=retrieve_multi,
+        assess=assess,
+    )
+
+    events = await _collect(graph, _turn("订单 1001 能退吗"), write_queue)
+    names = [name for name, _ in events]
+
+    assert "refund_form" in names
+    form = [data for name, data in events if name == "refund_form"][0]
+    assert form["order_id"] == "1001"
+    assert form["reasons"]
+
+
 @pytest.mark.asyncio
 async def test_complaint_stream_has_token_actions_done(write_queue):
     graph = _graph(ScriptedChatModel([]))
@@ -92,10 +168,10 @@ async def test_chitchat_stream_has_exact_reply_and_no_tool_events(write_queue):
 
 @pytest.mark.asyncio
 async def test_knowledge_stream_has_stage_events_and_citations(write_queue):
-    async def retrieve(question: str):
+    async def retrieve(question: str, plan):
         return [_chunk()]
 
-    async def assess(question: str, hits):
+    async def assess(question: str, hits, *, context=None):
         return EvidenceDecision(status="ok", reason="够", hits=[_chunk()])
 
     graph = _graph(
@@ -104,7 +180,7 @@ async def test_knowledge_stream_has_stage_events_and_citations(write_queue):
         assess=assess,
     )
 
-    events = await _collect(graph, _turn("退货政策是什么"), write_queue)
+    events = await _collect(graph, _turn("这个型号支持快充吗"), write_queue)
     names = [name for name, _ in events]
     stages = [
         data["node"] for name, data in events if name == "stage"

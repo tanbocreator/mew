@@ -14,18 +14,21 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 | **ch03** | **RAG 知识库**：Markdown 切块 + 对话挖掘 + MySQL/Milvus 双写 + 稠密检索 + 灰色区间判定 | ✅ **已完成**（15 个任务 + 评审修复） |
 | **ch04** | **混合检索与重排**：BM25 + dense + RRF + bge-reranker-v2-m3 + 引用/拒答 + 四策略评估 | ✅ **已完成**（20 个任务 + 整分支评审） |
 | **ch05** | **LangGraph Workflow + 主力 ReAct Agent**：七类意图四出口 + 强制检索/证据闸 + 多步工具循环 + AsyncSqliteSaver + 转人工/建工单 | ✅ **已完成**（12 个任务 + 真实验收） |
-| ch06+ | Langfuse / 可观测 / 指代消解正式版 | 未开始 |
+| **ch06** | **正式分流器**：指代消解 + Query 改写/扩写 + 八类意图 + 退款确定性子流程 + 订单选择器/退款表单 | ✅ **已完成**（13 个任务 + 真实验收） |
+| ch07+ | Langfuse / 可观测 / 跨会话记忆 / 真实退款系统 | 未开始 |
 
-### 分支现状（仓库**没有配置远程**）
+### 分支现状（远程 `origin`：`git@github.com:tanbocreator/mew.git`，2026-12-01 添加）
 
 ```
-main                     ← 真身：ch01 + ch02 + ch03 + ch04 + ch05 全部实现
+main                     ← 真身：ch01 + ch02 + ch03 + ch04 + ch05（已推送）
+ch06-intent-routing      ← 本章分支（已推送；评审通过，待合并）
 ch01-pure-conversation   ← 历史台阶（ch01 实现 + 误带的 ch02 spec），不再用
 ```
 
 `ch02-function-calling`、`ch03-rag`、`ch04-hybrid-rerank`、
 `ch05-langgraph-workflow` 都已合并进 main 后删除。**不要直接改 main**；
-后续章节从 `main` 开新分支。
+后续章节从 `main` 开新分支。本机 Git 缺 `git-remote-https` 助手，推送用
+SSH 远程（上面的 `origin`），不要用 HTTPS URL。
 
 ### 权威文档（改代码前先读）
 
@@ -41,7 +44,9 @@ ch01-pure-conversation   ← 历史台阶（ch01 实现 + 误带的 ch02 spec）
 | `docs/superpowers/plans/2026-10-29-ch04-hybrid-rerank.md` | 20 个任务的实施计划 |
 | `docs/superpowers/specs/2026-11-20-ch05-langgraph-workflow-design.md` | ch05 Workflow / ReAct Agent / 检查点 / 双动作 spec，**ch05 冲突时以它为准** |
 | `docs/superpowers/plans/2026-11-20-ch05-langgraph-workflow.md` | 12 个任务的实施计划 |
-| `dev-notes/ch01.md` · `dev-notes/ch02.md` · `dev-notes/ch03.md` · `dev-notes/ch04.md` · `dev-notes/ch05.md` | 逐阶段开发留痕，翻车与返工都在里面，**排查问题先看它** |
+| `docs/superpowers/specs/2026-11-26-ch06-intent-routing-design.md` | ch06 指代消解 / 八类意图 / 退款子流程 / 槽位 spec，**ch06 冲突时以它为准** |
+| `docs/superpowers/plans/2026-11-26-ch06-intent-routing.md` | 13 个任务的实施计划 |
+| `dev-notes/ch01.md` · `ch02.md` · `ch03.md` · `ch04.md` · `ch05.md` · `ch06.md` | 逐阶段开发留痕，翻车与返工都在里面，**排查问题先看它** |
 
 ## 常用命令
 
@@ -49,7 +54,7 @@ ch01-pure-conversation   ← 历史台阶（ch01 实现 + 误带的 ch02 spec）
 uv sync                                  # 装依赖（Python 3.12，uv 非打包布局）
 uv run uvicorn app.main:app --reload     # 起服务；聊天页在 http://localhost:8000/
 
-uv run pytest -q                         # 全部单测，388 个，不碰真实上游、不碰真库
+uv run pytest -q                         # 全部单测，473 个，不碰真实上游、不碰真库
 uv run pytest tests/test_db.py -q        # 单个文件
 uv run pytest 'tests/test_db.py::test_name' -q   # 单条用例
 
@@ -88,8 +93,12 @@ uv run python -m eval.run_rag_bench         # ch04 全部：标定 + 四策略�
 uv run python -m eval.run_rag_bench --case calibrate-rerank   # 只打印重排分分布
 uv run python -m eval.run_rag_bench --case retrieval          # 只跑四策略检索
 uv run python -m eval.run_ch05_eval         # ch05 五条：强制检索/物流/投诉/闲聊/两步 ReAct
+uv run python -m eval.run_ch06_eval         # ch06 五条：标注集/多轮/指代退款/选择器/退款表单
+uv run python -m eval.run_ch06_eval --case intent   # 只跑 42 条意图标注
+uv run python -m eval.run_ch06_eval --case picker   # 只跑订单选择器 + 续跑
 
-uv run python -m <任何脚本>                 # ⚠️ 一律用 -m，见下「十七个坑」
+# 完整验收前确保 Ollama 在跑（本机：D:\ollama-0.40.11\ollama.exe serve）
+uv run python -m <任何脚本>                 # ⚠️ 一律用 -m，见下「二十四个坑」
 ```
 
 **建库灌数据**（库在 Docker @192.168.172.130，口令只在本机 `.env`）：
@@ -134,13 +143,14 @@ app/repositories/    ← 仓储层（conversations / messages / faq / tickets / 
 app/rag/             ← 切块 / 嵌入 / Milvus / 构建 / 挖掘 / 查询理解 / 混合检索 /
                         重排 / 证据闸门 / 引用 / 低置信度池 / 生命周期
    ↓
-app/agent/           ← ch05 LangGraph 编排：state / graph / nodes / react / tool_exec /
-                        streaming / runtime / deps / tools（五个工具 + suggest_actions）
-app/tools/           ← 工具层：注册表 + runner（重试/超时/not_found/refused）+ 五个工具
+app/agent/           ← ch05/ch06 LangGraph 编排：state / graph / nodes / react / tool_exec /
+                        streaming / runtime / deps / tools / understanding（指代消解）
+app/tools/           ← 工具层：注册表 + runner（重试/超时/not_found/refused）+ 五个工具；
+                        order.py 另有 lookup_order / list_orders_for_user（只给确定性节点用）
 app/write_queue.py   ← 响应开始后的写入队列（后台 worker 落库）
-app/llm.py           ← 模型工厂，把配置翻译成一个 ChatOpenAI
+app/llm.py           ← 模型工厂，把配置翻译成一个 ChatOpenAI（支持 model 覆盖）
 app/prompts/         ← Prompt 模板（customer_service / extraction / qa_mining / rag /
-                        intent / workflow）
+                        intent / workflow / coreference / expansion / refund）
 app/memory.py        ← 会话存储 + token 预算裁剪
 app/schemas.py       ← 请求体与提取结果模型
    ↓
@@ -355,7 +365,8 @@ Milvus 只存 id + vector，正文与元数据由 MySQL 回填；回填后**保�
 按 `knowledge / business / complaint / chitchat` 四出口分流；知识类先
 `retrieve_knowledge → confidence_gate`，证据够才进 `agent`；`agent` 收敛
 后统一 `finalize_log`。`EXIT_BY_INTENT` 是常量，**分流不交给模型**。
-`ChatState.messages` 用 `add_messages`；未知意图/分类失败 fail-open 到售后。
+`ChatState.messages` 用 `add_messages`；ch05 当时未知意图/分类失败 fail-open 到售后。
+（ch06 起改为八类 + fail-open 到「其他」，并把退款/售后接进退款子流程。）
 
 **22. 意图识别与固定出口** —— `app/agent/nodes.py`、`app/prompts/intent.py`
 
@@ -402,6 +413,67 @@ citations/actions/stage`；`tool_trace` 是内部事件，收到就 `queue.enque
 `已转人工`；`max_retries=0`（建单非幂等），且**不写 messages**。转人工没有
 后端端点，纯前端模拟；两个按钮互不绑定，都不点就继续普通对话。
 
+### ch06 · 正式分流器：指代消解、意图识别与退款子流程
+
+**28. 指代消解 + Query 改写** —— `app/agent/understanding.py`、`app/prompts/coreference.py`
+
+一次结构化调用读最近 N 条纯文本历史，输出 `resolved_query / keywords /
+order_id / needs_order`；问题已完整就原样透传；订单号必须在原话/历史里逐字
+出现（grounding），否则丢弃；`selected_order_id` 槽位回填优先于模型判断。
+失败 fail-open 到原话；续跑时兜底必须保住已选订单号。
+
+**29. 八类意图 + 降级路** —— `app/prompts/intent.py`、`deps.default_classify_intent`
+
+七类 + 「其他」；schema **只有** `intent / confidence`；枚举 + 9 条边界
+few-shot + 拿不准归其他。默认主模型；`INTENT_MODEL` 可配小模型，置信度低于
+阈值才升级主模型重判一次。分类失败 fail-open 到「其他」（不是售后）。
+`classify_intent` 的 `stage` 在分类**之后**发，必须带 intent/confidence——
+多轮评估按它断言。
+
+**30. Query 扩写与多查询 RRF** —— `app/rag/query_understanding.py`、
+`retrieval.retrieve_multi`
+
+退款/售后子流程里把问题扩成 3–5 条查询（只输出 `queries`）；每条跑 hybrid，
+跨查询做第二层 RRF 去重；**只回填一次、只重排一次**（canonical）。canonical
+的 BM25 带 keywords，扩写查询只用自己的文本；部分查询失败用成功的，全失败
+才报错；索引侧零改动。
+
+**31. 退款确定性子流程** —— `acquire_order`、`retrieve_policy`、
+`confidence_gate`、`offer_refund`
+
+订单号优先级 `selected_order_id` > understanding；缺订单且 `needs_order`
+推 `order_select` 卡片并结束本轮；有订单则 `lookup_order` + 扩写检索政策。
+**退款子流程有政策候选时跳过 LLM 自评直接 gate ok**（自评按「能否给出确定
+结论」判，实测会误拒「订单 1001 能退吗」）；无候选仍 `not_found`、检索故障
+仍 `error`。Agent 结合订单事实与政策证据判断「这一单能不能退」。
+退款退货 + 具体订单 + gate ok 才推 `refund_form`；售后不自动弹。
+
+Mock 订单与物流共用 `_mock.mock_order_timeline`：下单日 6–20 天前，第一条
+轨迹在下单后第 1 天；已签收时 `signed_at` = 最后一条轨迹日期。退款端点
+`POST /api/actions/refund` 校验订单归属（用户订单列表或检查点 `refund_order`），
+并按「同会话 + 同订单 + 同原因」幂等：重复提交返回已有工单号，不建新单。
+
+**32. 槽位续跑** —— `ChatRequest.selected_order_id`、
+`ChatState.awaiting_slot / pending_*`
+
+点订单卡片 = 一条可见消息 + 隐藏字段 `selected_order_id`；检查点存
+`pending_intent / pending_query`；下一轮 `resolve_coreference` 用已选订单
+再补全一次，**跳过意图分类**，直接 `acquire_order`。正常轮显式清 pending；
+续跑无 pending 退化为普通轮；每轮 `_graph_input` 都带 `selected_order_id`
+（None 也带，防残留）。
+
+**33. SSE 与前端** —— `app/agent/streaming.py`、`static/index.html`
+
+新增 `order_select`（订单卡片）与 `refund_form`（固定类目下拉）事件；卡片/
+表单行在气泡外，`done` 重绘不擦掉；点选自动发下一轮，表单提交
+`POST /api/actions/refund` 写 `tickets`（type=售后），不写 messages。
+
+**34. 评估** —— `eval/run_ch06_eval.py`、`eval/ch06_intent_samples.jsonl`
+
+42 条意图标注（解析率 100%、准确率 ≥90%、其他全对）+ 多轮切换 +
+「这个能退吗」+ 无订单选择器续跑 + 退款表单提交；`run_ch05_eval` 用例 1
+改断言 `retrieve_policy`，`run_tool_eval` 接受 `retrieve_policy`。
+
 ### 验收脚本各自验什么
 
 | 脚本 | 验什么 |
@@ -419,9 +491,14 @@ citations/actions/stage`；`tool_trace` 是内部事件，收到就 `queue.enque
 | `eval.run_rag_bench --case calibrate-rerank` | 打印正/负例 top-1 重排分与建议阈值 |
 | `eval.run_rag_bench --case retrieval` | 四策略 × 40 题的 Recall/MRR 与分桶报告 |
 | `eval.run_rag_bench --case full` | 标定 + 检索 + 生成 + 负例 + 四条验收，退出码即结论 |
-| `uv run pytest -q` | 388 个单测，不打上游、不打真库 |
+| `eval.run_ch06_eval --case intent` | 42 条意图标注：解析率 100%、准确率 ≥90%、其他全对 |
+| `eval.run_ch06_eval --case multi-turn` | 物流 → 退款 → 物流：逐轮 stage.intent / resolved |
+| `eval.run_ch06_eval --case refund-coref` | 「这个能退吗」：指代补全 + 退款子流程 |
+| `eval.run_ch06_eval --case picker` | 无订单退款：`order_select` + 续跑跳过分类 |
+| `eval.run_ch06_eval --case refund-form` | 退款表单 + 提交端点 `tickets +1` |
+| `uv run pytest -q` | 473 个单测，不打上游、不打真库 |
 
-## 十七个坑（都已踩过一次，别再踩）
+## 二十四个坑（都已踩过一次，别再踩）
 
 1. **`fastapi.sse` 的两种用法只有一种对。**
    必须用装饰器形式 `@router.post(..., response_class=EventSourceResponse)` + async generator
@@ -496,6 +573,36 @@ citations/actions/stage`；`tool_trace` 是内部事件，收到就 `queue.enque
     元工具不进 `ALL_TOOLS`、不落 `tool_trace`、不推工具徽章；建单端点
     `max_retries=0`，因为 `create_ticket` 非幂等，超时重试会重复建单。
 
+18. **意图 `stage` 必须在分类之后发，且带 `intent/confidence`。**
+    ch06 评估按 `stage.intent` 断言多轮意图；把 `_stage` 放在分类前只剩
+    node 名，路由对、评估全红。失败分支也要发 `intent=其他/confidence=0`。
+
+19. **退款子流程的闸门不能复用「能否直接回答」的 LLM 自评。**
+    自评会要求政策证据重复订单号/签收时间，实测把「订单 1001 能退吗」误拒；
+    有政策候选直接 `gate ok`，无候选 `not_found`、检索故障 `error`，由 Agent
+    结合订单事实判断。自评仍用于知识类（无订单）路径。
+
+20. **订单号 grounding 只丢订单号，不丢 `needs_order`。**
+    模型幻觉的订单号必须丢弃；但「这个能退吗」本身仍需要一张具体订单，
+    `needs_order=true` 才会弹选择器。
+
+21. **多查询检索只回填/重排一次。** 每条查询 hybrid 后跨查询 RRF；canonical
+    的 BM25 带 keywords，扩写查询不带；部分查询失败用成功的，全失败才报错；
+    空结果直接返回，不打开数据库。
+
+22. **槽位续跑每轮都要显式传 `selected_order_id`（None 也传）。**
+    不传会让上一轮的隐藏值残留；正常轮清 pending，续跑轮跳过意图分类但仍做
+    一次带已选订单的指代补全。退款表单只在「退款退货 + 具体订单 + gate ok」
+    时推，售后不自动弹。
+
+23. **订单与物流共用 mock 时间线。** 各自播种会造出「11-26 下单、11-23
+    已签收」的矛盾，模型会当场指出来；`mock_order_timeline` 保证 created_at
+    早于第一条轨迹，已签收时 signed_at = 最后一条轨迹日期。
+
+24. **退款端点校验订单归属并做幂等。** 订单必须属于用户订单列表，或正是
+    当前会话检查点的 `refund_order`；同会话 + 同订单 + 同原因返回已有工单号。
+    并发双提交仍需唯一键，本章只保证顺序重复不重复建单。
+
 ## 测试约定
 
 - `pytest`，配置在 `pyproject.toml` 的 `[tool.pytest.ini_options]`，`testpaths = ["tests"]`。
@@ -544,7 +651,7 @@ citations/actions/stage`；`tool_trace` 是内部事件，收到就 `queue.enque
 | **挖掘不自动入库** | 暂存表先给人看，`kept` 项由下一次 `build_knowledge` 带进知识库 |
 | **ch05 用 LangGraph 做骨架，但 Agent 循环手写** | 用户明确要 Workflow 确定性编排；不用 `create_react_agent`，循环必须可见、可测、可加停止条件 |
 | **分流表是常量，不让模型决定出口** | 模型只负责七类意图；出口错配可以直接单测抓出来 |
-| **意图分类失败 fail-open 到售后** | 分类器挂掉不该把用户卡在入口；售后是业务数据类，Agent 能接手追问 |
+| **意图分类失败 fail-open 到「其他」（ch06 起）** | ch05 曾到售后；ch06 售后会进退款子流程，fail-open 到售后会把用户推进要订单的子流程。其他进 Agent 澄清，不卡入口 |
 | **知识类先强制检索再进 Agent** | Agent 的回答是流式的，答完再判证据就晚了；闸门必须在进 Agent 之前 |
 | **置信度闸复用 ch04 `assess_evidence`** | 重排分已被 ch04 实测证明不可分；不引入第二套阈值 |
 | **检索故障与证据不足分开** | 「库挂了」和「库里没有」对用户和运维是两件事；故障不写低置信度池 |
@@ -555,6 +662,22 @@ citations/actions/stage`；`tool_trace` 是内部事件，收到就 `queue.enque
 | **检查点空才灌 MySQL 历史** | 否则每轮都会把历史再追加一遍，消息翻倍 |
 | **尾部残轮在入口用 `RemoveMessage` 修** | 进程死在 Agent 循环会留下悬空 tool_call；不修下一轮上游协议违规 |
 | **建工单端点 `max_retries=0`、不写 messages** | 建单非幂等，超时重试会重复建单；点击动作不是一轮对话 |
+| **订单列表用确定性 mock，不建 orders 表** | 仓库没有订单库；现有 mock 工具按入参播种。新建表会把「接真实订单系统」这件没做的事伪装成做了 |
+| **订单选择器只在 `needs_order` 时弹** | 泛政策问题（「退货政策是什么」）弹选择器是错的；指代消解一次判出是否需要具体订单 |
+| **退款单落 `tickets`（type=售后），不建 refunds 表** | 不新增表/ENUM，立刻可查；真实退款状态机不是本章范围 |
+| **指代消解与 Query 改写合并为一次调用** | 分开调两次延迟翻倍；改写结果本来就要用于检索 |
+| **意图 schema 只有 `intent/confidence`** | 用户明确要求；reason 只增加输出 token，不参与路由 |
+| **默认主模型，降级路配置化** | 先把准确率做上去；小模型 + 低置信度升级是成本吃紧时的开关 |
+| **扩写只在退款/售后子流程、检索侧** | 索引侧拆存多份会稀释 dense 召回；改知识要重建 |
+| **多查询 RRF 合并 + 一次重排** | 跨查询分数不可比；RRF 只看名次；一次重排控制延迟 |
+| **退款子流程有政策候选跳过自评** | 自评按「能否给出确定结论」判，会误拒订单特定的「能不能退」；政策证据存在即交给 Agent 判 |
+| **订单事实只进 Agent Prompt，不进自评** | 试过塞进自评仍被要求确定结论；自评回退到 ch04 原样，避免无谓 prompt 漂移 |
+| **槽位续跑走 `/api/chat` + `selected_order_id`** | 不新增 SSE 端点；检查点本来能存 pending；点卡片就是一轮真实对话 |
+| **续跑仍做一次带已选订单的指代补全** | 「这个能退吗」选完订单后必须变成「订单 X 能退吗」，否则检索和 Agent 拿到的还是模糊问题 |
+| **退款表单只在退款退货 + 具体订单 + gate ok 时推** | 售后可能是维修/发票，自动弹退款会误导；表单是申请入口，不是批准 |
+| **Mock 订单补 `signed_at/category/product`** | 政策是「签收 7 天内」「例外商品」；没有签收时间和品类，Agent 只能猜 |
+| **订单/物流共用 mock 时间线** | 各自播种会造出「11-26 下单、11-23 已签收」的矛盾；共用时间线让订单日期、状态、签收日与轨迹一致 |
+| **退款端点校验订单归属 + 同会话幂等** | 防止表单提交别人的订单/重复建单；并发唯一键留给正式退款系统 |
 
 ## 工作方式
 

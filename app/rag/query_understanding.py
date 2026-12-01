@@ -20,6 +20,7 @@ from pydantic import BaseModel, Field
 
 from app.config import settings
 from app.llm import get_chat_model
+from app.prompts.expansion import QUERY_EXPANSION_SYSTEM_PROMPT
 from app.prompts.rag import QUERY_REWRITE_SYSTEM_PROMPT
 
 logger = logging.getLogger(__name__)
@@ -54,8 +55,14 @@ class QueryPlanDraft(BaseModel):
     )
 
 
-def _clean_keywords(values: list[str]) -> list[str]:
-    """去空、去重（保序）、截断。模型偶尔会重复或塞空白字符串。"""
+def clean_keywords(
+    values: list[str], *, max_items: int = MAX_KEYWORDS
+) -> list[str]:
+    """去空、去重（保序）、截断。模型偶尔会重复或塞空白字符串。
+
+    ch06 的指代消解也复用它，所以从私有函数提成公开接口；`max_items`
+    由调用方决定（当前两处都是 8）。
+    """
     seen: set[str] = set()
     result: list[str] = []
     for value in values or []:
@@ -64,7 +71,7 @@ def _clean_keywords(values: list[str]) -> list[str]:
             continue
         seen.add(word)
         result.append(word)
-        if len(result) == MAX_KEYWORDS:
+        if len(result) >= max_items:
             break
     return result
 
@@ -109,4 +116,97 @@ async def build_query_plan(
         logger.warning("查询改写返回空 canonical，退回原话")
         return QueryPlan(question, [])
 
-    return QueryPlan(canonical, _clean_keywords(getattr(draft, "keywords", [])))
+    return QueryPlan(canonical, clean_keywords(getattr(draft, "keywords", [])))
+
+
+class QueryExpansionDraft(BaseModel):
+    """扩写的结构化输出；**只有 queries 一个字段**。"""
+
+    queries: list[str] = Field(
+        default_factory=list,
+        description="3–5 条侧重点不同的检索查询；不要整段复制用户原话",
+    )
+
+
+_ORDER_FIELDS = (
+    "order_id",
+    "product",
+    "category",
+    "status",
+    "created_at",
+    "signed_at",
+    "amount",
+)
+
+
+def _format_order(order: dict) -> str:
+    """订单摘要；只给检索需要的字段，绝不把 user_id 之类带进 Prompt。"""
+    lines = []
+    for key in _ORDER_FIELDS:
+        value = order.get(key)
+        if value is not None:
+            lines.append(f"- {key}: {value}")
+    return "\n".join(lines)
+
+
+async def build_expanded_queries(
+    question: str,
+    order: dict | None = None,
+    *,
+    model=None,
+    timeout: float | None = None,
+    max_queries: int | None = None,
+) -> list[str]:
+    """把一句退款/售后问题扩成多条检索查询；任何失败都退回原句。
+
+    返回列表保证原问题在第一位（模型没给就补），去空、去重保序，并截断到
+    `max_queries`。调用方（`retrieve_policy`）只用它做检索，不写索引。
+    """
+    question = question.strip()
+    if not question:
+        return []
+
+    model = model or get_chat_model()
+    wait = (
+        timeout
+        if timeout is not None
+        else settings.query_expansion_timeout_seconds
+    )
+    limit = (
+        max_queries
+        if max_queries is not None
+        else settings.query_expansion_max_queries
+    )
+
+    parts = [f"用户问题：{question}"]
+    if order:
+        summary = _format_order(order)
+        if summary:
+            parts.append("订单信息：\n" + summary)
+    human = "\n\n".join(parts)
+
+    try:
+        structured = model.with_structured_output(
+            QueryExpansionDraft, method="function_calling"
+        )
+        draft = await asyncio.wait_for(
+            structured.ainvoke(
+                [
+                    SystemMessage(content=QUERY_EXPANSION_SYSTEM_PROMPT),
+                    HumanMessage(content=human),
+                ]
+            ),
+            timeout=wait,
+        )
+    except Exception as exc:  # noqa: BLE001 - 扩写失败退回原句
+        logger.warning("Query 扩写失败，退回原句：%s", exc)
+        return [question]
+
+    cleaned: list[str] = []
+    for value in getattr(draft, "queries", []) or []:
+        text = str(value).strip()
+        if text and text not in cleaned:
+            cleaned.append(text)
+    if question not in cleaned:
+        cleaned.insert(0, question)
+    return cleaned[: max(1, limit)]

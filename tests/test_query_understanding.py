@@ -10,8 +10,10 @@ import asyncio
 import pytest
 
 from app.rag.query_understanding import (
+    QueryExpansionDraft,
     QueryPlan,
     QueryPlanDraft,
+    build_expanded_queries,
     build_query_plan,
 )
 
@@ -134,3 +136,71 @@ async def test_timeout_falls_back():
     plan = await build_query_plan("邮费怎么算", model=model, timeout=0.01)
 
     assert plan == QueryPlan("邮费怎么算", [])
+
+
+@pytest.mark.asyncio
+async def test_expansion_keeps_original_first_and_dedupes():
+    model = FakeModel(
+        QueryExpansionDraft(
+            queries=["退货运费谁出", "退货 运费", "退货运费谁出", "  "]
+        )
+    )
+
+    queries = await build_expanded_queries("退货运费谁出", model=model)
+
+    assert queries == ["退货运费谁出", "退货 运费"]
+
+
+@pytest.mark.asyncio
+async def test_expansion_caps_max_queries():
+    model = FakeModel(QueryExpansionDraft(queries=["a", "b", "c", "d", "e"]))
+
+    queries = await build_expanded_queries("原问题", model=model, max_queries=3)
+
+    assert queries == ["原问题", "a", "b"]
+
+
+@pytest.mark.asyncio
+async def test_expansion_failure_falls_back(caplog):
+    model = FakeModel(exc=RuntimeError("上游 500"))
+
+    with caplog.at_level("WARNING"):
+        queries = await build_expanded_queries("退货运费谁出", model=model)
+
+    assert queries == ["退货运费谁出"]
+    assert "扩写" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_expansion_timeout_falls_back():
+    model = FakeModel(QueryExpansionDraft(queries=["a"]), delay=1.0)
+
+    queries = await build_expanded_queries(
+        "退货运费谁出", model=model, timeout=0.01
+    )
+
+    assert queries == ["退货运费谁出"]
+
+
+@pytest.mark.asyncio
+async def test_expansion_passes_order_summary_without_user_id():
+    model = FakeModel(QueryExpansionDraft(queries=["a"]))
+    order = {
+        "order_id": "SO123456",
+        "status": "已签收",
+        "category": "宠物食品",
+        "product": "全价冻干猫粮",
+        "signed_at": "2026-11-20",
+        "amount": 99.0,
+        "user_id": "visitor-secret",
+    }
+
+    await build_expanded_queries("这单能退吗", order, model=model)
+
+    text = model.messages[-1].content
+    assert "SO123456" in text and "宠物食品" in text
+    assert "visitor-secret" not in text
+
+
+def test_expansion_schema_has_only_queries():
+    assert set(QueryExpansionDraft.model_fields) == {"queries"}

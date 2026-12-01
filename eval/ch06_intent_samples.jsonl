@@ -1,0 +1,42 @@
+{"text": "我的快递怎么还没到", "intent": "物流", "note": "few-shot 原句：物流"}
+{"text": "包裹显示签收但我没收到", "intent": "物流", "note": "签收异常"}
+{"text": "物流信息三天没更新了", "intent": "物流", "note": "物流 vs 订单边界"}
+{"text": "快递什么时候能送到", "intent": "物流", "note": "配送时效"}
+{"text": "帮我查一下快递单号", "intent": "物流", "note": "单号查询"}
+{"text": "订单还没发货，能取消吗", "intent": "订单", "note": "few-shot 原句：订单"}
+{"text": "我的订单金额是多少", "intent": "订单", "note": "订单信息"}
+{"text": "我想改一下收货地址", "intent": "订单", "note": "订单修改"}
+{"text": "订单是几号下的", "intent": "订单", "note": "下单时间"}
+{"text": "订单状态怎么查", "intent": "订单", "note": "订单状态"}
+{"text": "这款猫粮有 5kg 装吗", "intent": "商品咨询", "note": "few-shot 原句：商品咨询"}
+{"text": "这个型号支持快充吗", "intent": "商品咨询", "note": "型号参数"}
+{"text": "有没有大包装的", "intent": "商品咨询", "note": "规格"}
+{"text": "这个商品还有库存吗", "intent": "商品咨询", "note": "库存"}
+{"text": "邮费是多少", "intent": "商品咨询", "note": "配送与运费，不能误判成售后"}
+{"text": "我要退货，尺码不合适", "intent": "退款退货", "note": "few-shot 原句：退款退货"}
+{"text": "退款三天了还没到账", "intent": "退款退货", "note": "few-shot 原句：退款到账，不是投诉"}
+{"text": "七天无理由怎么退", "intent": "退款退货", "note": "退货政策"}
+{"text": "退货运费谁出", "intent": "退款退货", "note": "退货运费"}
+{"text": "我想换一个颜色", "intent": "退款退货", "note": "换货"}
+{"text": "退款申请在哪里提交", "intent": "退款退货", "note": "退款流程"}
+{"text": "耳机坏了能修吗", "intent": "售后", "note": "few-shot 原句：售后维修"}
+{"text": "收到商品有质量问题", "intent": "售后", "note": "质量问题，退款 vs 售后边界"}
+{"text": "发票怎么开", "intent": "售后", "note": "发票"}
+{"text": "维修寄回地址在哪", "intent": "售后", "note": "维修流程"}
+{"text": "商品用了两天就坏了", "intent": "售后", "note": "售后 vs 退款边界"}
+{"text": "你们客服态度太差了，我要投诉", "intent": "投诉", "note": "few-shot 原句：投诉"}
+{"text": "我要投诉你们虚假宣传", "intent": "投诉", "note": "投诉"}
+{"text": "退款拖了一周，我要投诉", "intent": "投诉", "note": "退款 vs 投诉边界：用户明确要投诉"}
+{"text": "商品破损没人处理，投诉", "intent": "投诉", "note": "投诉"}
+{"text": "我要找你们领导投诉", "intent": "投诉", "note": "投诉"}
+{"text": "今天天气不错", "intent": "闲聊", "note": "few-shot 原句：闲聊"}
+{"text": "你好呀", "intent": "闲聊", "note": "寒暄"}
+{"text": "你是机器人吗", "intent": "闲聊", "note": "闲聊"}
+{"text": "给我讲个笑话", "intent": "闲聊", "note": "闲聊 vs 其他边界"}
+{"text": "帮我写一首诗", "intent": "其他", "note": "few-shot 原句：其他"}
+{"text": "推荐一部电影", "intent": "其他", "note": "业务范围外"}
+{"text": "你能帮我订机票吗", "intent": "其他", "note": "业务范围外"}
+{"text": "帮我翻译一句话", "intent": "其他", "note": "业务范围外"}
+{"text": "怎么学习 Python", "intent": "其他", "note": "业务范围外"}
+{"text": "给我讲个职场故事", "intent": "其他", "note": "闲聊 vs 其他边界：讲故事不是寒暄"}
+{"text": "公司年会怎么策划", "intent": "其他", "note": "业务范围外"}

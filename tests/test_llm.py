@@ -35,6 +35,15 @@ def test_get_chat_model_assembles_from_settings(monkeypatch):
     assert model.openai_api_key.get_secret_value() == "sk-unit-test"
 
 
+def test_get_chat_model_uses_model_override(monkeypatch):
+    monkeypatch.setattr("app.llm.settings", _settings())
+
+    model = get_chat_model("intent-small")
+
+    assert model.model_name == "intent-small"
+    assert model.openai_api_base == "http://upstream.test/v1"
+
+
 def test_get_chat_model_omits_extra_body_when_blank(monkeypatch):
     """留空 = 发纯 OpenAI 协议的请求。这是「换 .env 即可换上游」的前提：
     默认请求体里不能带上任何厂商私有字段。"""

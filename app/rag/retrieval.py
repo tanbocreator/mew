@@ -225,3 +225,94 @@ async def retrieve(
     if strategy is Strategy.HYBRID_RERANK:
         return await _rerank(plan.canonical, hits, limit, reranker)
     return hits[:limit]
+
+
+async def retrieve_multi(
+    queries: Sequence[str],
+    *,
+    plan: QueryPlan,
+    top_k: int | None = None,
+    category: str | None = None,
+    embedder: EmbeddingClient | None = None,
+    store: VectorStore | None = None,
+    session_factory: async_sessionmaker[AsyncSession] | None = None,
+    reranker: Reranker | None = None,
+) -> list[RetrievedChunk]:
+    """多条查询各跑一次 hybrid，跨查询 RRF 去重，再**只回填/重排一次**。
+
+    分数不可跨查询直接比较；RRF 只看名次，所以合并用第二层 RRF。canonical
+    那条的 BM25 查询串带 `plan.keywords`，扩写查询只用自己的文本。
+    """
+    cleaned: list[str] = []
+    for value in queries:
+        text = str(value).strip()
+        if text and text not in cleaned:
+            cleaned.append(text)
+    if not cleaned:
+        return []
+
+    if len(cleaned) == 1:
+        return await retrieve(
+            cleaned[0],
+            strategy=Strategy.HYBRID_RERANK,
+            top_k=top_k,
+            category=category,
+            plan=plan,
+            embedder=embedder,
+            store=store,
+            session_factory=session_factory,
+            reranker=reranker,
+        )
+
+    embedder = embedder or get_embedder()
+    store = store or get_vector_store()
+    expr = _category_expr(category)
+
+    async def _search_once(query: str) -> list[VectorHit]:
+        vector = await embedder.embed_query(query)
+        bm25_text = _bm25_query(plan) if query == plan.canonical else query
+        return await store.hybrid_search(
+            vector,
+            bm25_text,
+            limit=settings.rag_fusion_top_k,
+            rrf_k=settings.rag_rrf_k,
+            expr=expr,
+        )
+
+    results = await asyncio.gather(
+        *(_search_once(query) for query in cleaned),
+        return_exceptions=True,
+    )
+
+    lists: list[tuple[str, Sequence[VectorHit]]] = []
+    first_error: BaseException | None = None
+    for query, result in zip(cleaned, results):
+        if isinstance(result, BaseException):
+            logger.warning("多查询检索中「%s」失败，跳过：%s", query, result)
+            if first_error is None:
+                first_error = result
+            continue
+        lists.append((query, result))
+
+    if not lists:
+        if first_error is not None:
+            raise first_error
+        return []
+
+    scores: dict[int, float] = {}
+    for _query, raw_hits in lists:
+        for rank, hit in enumerate(raw_hits):
+            scores[hit.id] = scores.get(hit.id, 0.0) + 1.0 / (
+                settings.rag_rrf_k + rank + 1
+            )
+
+    if not scores:
+        return []
+
+    ordered = sorted(scores.items(), key=lambda item: (-item[1], item[0]))
+    merged = [VectorHit(chunk_id, score) for chunk_id, score in ordered]
+    hits = await _backfill(
+        merged, session_factory or async_session_factory
+    )
+    limit = settings.rag_rerank_top_n if top_k is None else top_k
+    return await _rerank(plan.canonical, hits, limit, reranker)

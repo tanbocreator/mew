@@ -26,32 +26,39 @@ from app.prompts.intent import Intent
 
 
 class ExitRoute(str, Enum):
-    """四个出口。知识类是唯一会先检索再进 Agent 的出口。"""
+    """五个出口。知识类与退款类都会先检索再进 Agent。"""
 
     KNOWLEDGE = "knowledge"
     BUSINESS = "business"
+    REFUND = "refund"
     COMPLAINT = "complaint"
     CHITCHAT = "chitchat"
 
 
-# 用户 2026-11 明确给定的分流规则：
-#   商品咨询 / 退款退货 → 知识类（强制预检索）
-#   物流 / 订单 / 售后   → 业务数据类（Agent 自己调工具）
+# 用户 2026-11 明确给定的分流规则（ch06）：
+#   商品咨询             → 知识类（强制预检索，不扩写）
+#   退款退货 / 售后      → 退款确定性子流程（订单 + 扩写 + 强制政策检索）
+#   物流 / 订单 / 其他   → 业务数据类（Agent 自己调工具 / 澄清）
 #   投诉                 → 不进 Agent，固定安抚 + 双动作选项
 #   闲聊                 → 不进 Agent，固定话术
 EXIT_BY_INTENT: dict[str, str] = {
     Intent.PRODUCT.value: ExitRoute.KNOWLEDGE.value,
-    Intent.REFUND.value: ExitRoute.KNOWLEDGE.value,
+    Intent.REFUND.value: ExitRoute.REFUND.value,
     Intent.LOGISTICS.value: ExitRoute.BUSINESS.value,
     Intent.ORDER.value: ExitRoute.BUSINESS.value,
-    Intent.AFTER_SALES.value: ExitRoute.BUSINESS.value,
+    Intent.AFTER_SALES.value: ExitRoute.REFUND.value,
     Intent.COMPLAINT.value: ExitRoute.COMPLAINT.value,
     Intent.CHITCHAT.value: ExitRoute.CHITCHAT.value,
+    Intent.OTHER.value: ExitRoute.BUSINESS.value,
 }
 
 
 def exit_for_intent(intent: str | None) -> str:
-    """未知意图/None 一律按售后处理：业务数据类，Agent 能接手追问。"""
+    """未知意图/None 一律按业务数据类处理：Agent 能接手追问。
+
+    ch06 起「售后」走 refund，兜底仍是 business；不要再按「售后」兜底，
+    否则分类异常会把用户推进需要订单的退款子流程。
+    """
     return EXIT_BY_INTENT.get(intent or "", ExitRoute.BUSINESS.value)
 
 
@@ -75,6 +82,18 @@ class ChatState(TypedDict, total=False):
 
     # 节点产物
     resolved_query: str
+    # 以下四个来自 resolve_coreference 的指代消解结果；query_keywords 只用于
+    # 检索侧，绝不写进索引。
+    query_keywords: list[str]
+    order_id: str | None
+    needs_order: bool
+    # 退款子流程 / 槽位续跑
+    refund_order: dict[str, Any] | None
+    awaiting_slot: str | None
+    pending_intent: str | None
+    pending_query: str | None
+    resume_refund: bool
+    selected_order_id: str | None
     intent: str
     intent_confidence: float
     intent_reason: str

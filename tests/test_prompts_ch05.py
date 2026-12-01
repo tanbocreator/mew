@@ -16,8 +16,17 @@ from app.prompts.workflow import (
 )
 
 
-def test_intent_prompt_lists_all_seven():
-    for value in ("物流", "订单", "商品咨询", "退款退货", "售后", "投诉", "闲聊"):
+def test_intent_prompt_lists_all_eight():
+    for value in (
+        "物流",
+        "订单",
+        "商品咨询",
+        "退款退货",
+        "售后",
+        "投诉",
+        "闲聊",
+        "其他",
+    ):
         assert value in INTENT_SYSTEM_PROMPT
 
 

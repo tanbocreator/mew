@@ -8,10 +8,12 @@ from langgraph.checkpoint.memory import InMemorySaver
 
 from app.agent.graph import build_graph
 from app.agent.state import Intent
+from app.agent.understanding import QueryUnderstanding
 from app.prompts.intent import IntentClassification
 from app.prompts.workflow import CHITCHAT_REPLY, COMPLAINT_REPLY
 from app.rag.gate import EvidenceDecision
 from app.rag.retrieval import RetrievedChunk
+from app.tools.order import list_orders_for_user
 from tests.agent_fakes import (
     ScriptedChatModel,
     make_deps,
@@ -72,10 +74,10 @@ def _stages(chunks) -> list[str]:
 async def test_knowledge_route_visits_retrieve_and_gate_then_agent():
     model = ScriptedChatModel([text_chunks("满 99 包邮")])
 
-    async def retrieve(question: str):
+    async def retrieve(question: str, plan):
         return [_chunk()]
 
-    async def assess(question: str, hits):
+    async def assess(question: str, hits, *, context=None):
         return EvidenceDecision(status="ok", reason="够", hits=[_chunk()])
 
     graph = build_graph(
@@ -83,7 +85,7 @@ async def test_knowledge_route_visits_retrieve_and_gate_then_agent():
             model=model,
             retrieve=retrieve,
             assess=assess,
-            classify_intent=lambda q: _intent(Intent.REFUND),
+            classify_intent=lambda q: _intent(Intent.PRODUCT),
         ),
         InMemorySaver(),
     )
@@ -112,7 +114,7 @@ async def test_knowledge_route_visits_retrieve_and_gate_then_agent():
 async def test_weak_evidence_routes_to_fallback_without_agent():
     model = ScriptedChatModel([])  # 被调用就 AssertionError
 
-    async def assess(question: str, hits):
+    async def assess(question: str, hits, *, context=None):
         return EvidenceDecision(
             status="refused", reason="不够", hits=[_chunk()], source="self_check"
         )
@@ -126,7 +128,7 @@ async def test_weak_evidence_routes_to_fallback_without_agent():
     graph = build_graph(
         make_deps(
             model=model,
-            retrieve=lambda q: _hits(),
+            retrieve=lambda q, plan: _hits(),
             assess=assess,
             record_low_confidence=record,
             classify_intent=lambda q: _intent(Intent.PRODUCT),
@@ -146,7 +148,7 @@ async def test_weak_evidence_routes_to_fallback_without_agent():
 async def test_business_route_skips_retrieval():
     model = ScriptedChatModel([text_chunks("物流运输中")])
 
-    async def retrieve(question: str):
+    async def retrieve(question: str, plan):
         raise AssertionError("业务数据类不应预检索")
 
     graph = build_graph(
@@ -221,7 +223,7 @@ async def test_unknown_intent_fail_open_routes_business():
 
     chunks, final = await _collect(graph, _input("那它呢"))
 
-    assert final.values["intent"] == "售后"
+    assert final.values["intent"] == "其他"
     assert final.values["exit_route"] == "business"
     assert "agent" in _stages(chunks)
 
@@ -285,9 +287,202 @@ async def test_dangling_tail_is_removed_before_agent():
     assert final.values["reply"] == "新回答"
 
 
+@pytest.mark.asyncio
+async def test_refund_route_waits_for_order():
+    async def understand(question, history, *, selected_order_id=None):
+        return QueryUnderstanding("我要退款", [], None, True)
+
+    graph = build_graph(
+        make_deps(
+            model=ScriptedChatModel([]),
+            understand_query=understand,
+            classify_intent=lambda q: _intent(Intent.REFUND),
+        ),
+        InMemorySaver(),
+    )
+
+    chunks, final = await _collect(graph, _input("我要退款"))
+    stages = _stages(chunks)
+
+    assert "acquire_order" in stages and "agent" not in stages
+    assert any(
+        chunk["data"].get("type") == "order_select"
+        for chunk in chunks
+        if chunk.get("type") == "custom"
+    )
+    assert final.values["awaiting_slot"] == "order_id"
+
+
+@pytest.mark.asyncio
+async def test_refund_route_with_order_retrieves_policy_and_agent():
+    async def understand(question, history, *, selected_order_id=None):
+        return QueryUnderstanding("订单 1001 能退吗", [], "1001", True)
+
+    async def expand(question, order):
+        return [question]
+
+    async def retrieve_multi(queries, plan):
+        return [_chunk()]
+
+    async def assess(question, hits, *, context=None):
+        return EvidenceDecision(status="ok", reason="够", hits=[_chunk()])
+
+    graph = build_graph(
+        make_deps(
+            model=ScriptedChatModel([text_chunks("按退货政策，这一单可以退。")]),
+            understand_query=understand,
+            classify_intent=lambda q: _intent(Intent.REFUND),
+            expand_queries=expand,
+            retrieve_multi=retrieve_multi,
+            assess=assess,
+        ),
+        InMemorySaver(),
+    )
+
+    chunks, final = await _collect(graph, _input("订单 1001 能退吗"))
+    stages = _stages(chunks)
+
+    assert stages == [
+        "resolve_coreference",
+        "classify_intent",
+        "route_by_intent",
+        "acquire_order",
+        "retrieve_policy",
+        "confidence_gate",
+        "agent",
+        "offer_refund",
+        "finalize_log",
+    ]
+    assert any(
+        chunk["data"].get("type") == "refund_form"
+        for chunk in chunks
+        if chunk.get("type") == "custom"
+    )
+    assert final.values["refund_order"]["order_id"] == "1001"
+
+
+@pytest.mark.asyncio
+async def test_resume_turn_skips_classifier():
+    selected = list_orders_for_user("u1")[0]["order_id"]
+
+    async def understand(question, history, *, selected_order_id=None):
+        if selected_order_id:
+            return QueryUnderstanding(
+                f"订单 {selected_order_id} 能退吗",
+                [],
+                selected_order_id,
+                True,
+            )
+        return QueryUnderstanding(question, [], None, True)
+
+    async def expand(question, order):
+        return [question]
+
+    async def retrieve_multi(queries, plan):
+        return [_chunk()]
+
+    async def assess(question, hits, *, context=None):
+        return EvidenceDecision(status="ok", reason="够", hits=[_chunk()])
+
+    graph = build_graph(
+        make_deps(
+            model=ScriptedChatModel([text_chunks("按退货政策，这一单可以退。")]),
+            understand_query=understand,
+            classify_intent=lambda q: _intent(Intent.REFUND),
+            expand_queries=expand,
+            retrieve_multi=retrieve_multi,
+            assess=assess,
+        ),
+        InMemorySaver(),
+    )
+
+    config = {"configurable": {"thread_id": "resume"}}
+    await _collect(graph, _input("我要退款", "h1"), thread="resume")
+    second = {
+        **_input("我选择订单 X，继续申请退款", "h2"),
+        "selected_order_id": selected,
+    }
+    chunks, final = await _collect(graph, second, thread="resume")
+    stages = _stages(chunks)
+
+    assert "classify_intent" not in stages
+    assert "route_by_intent" not in stages
+    resolved = [
+        chunk["data"]
+        for chunk in chunks
+        if chunk.get("type") == "custom"
+        and chunk["data"].get("type") == "stage"
+        and chunk["data"].get("node") == "resolve_coreference"
+    ]
+    assert resolved[-1]["resume"] is True
+    assert final.values["refund_order"]["order_id"] == selected
+
+
+@pytest.mark.asyncio
+async def test_business_agent_does_not_emit_refund_form():
+    model = ScriptedChatModel([text_chunks("物流运输中")])
+
+    graph = build_graph(
+        make_deps(
+            model=model,
+            classify_intent=lambda q: _intent(Intent.LOGISTICS),
+        ),
+        InMemorySaver(),
+    )
+
+    chunks, _ = await _collect(graph, _input("订单 1001 的物流到哪了"))
+
+    assert not any(
+        chunk["data"].get("type") == "refund_form"
+        for chunk in chunks
+        if chunk.get("type") == "custom"
+    )
+
+
+@pytest.mark.asyncio
+async def test_refund_policy_without_order_skips_selector_and_form():
+    async def understand(question, history, *, selected_order_id=None):
+        return QueryUnderstanding("退货政策是什么", [], None, False)
+
+    async def expand(question, order):
+        return [question]
+
+    async def retrieve_multi(queries, plan):
+        return [_chunk()]
+
+    async def assess(question, hits, *, context=None):
+        return EvidenceDecision(status="ok", reason="够", hits=[_chunk()])
+
+    graph = build_graph(
+        make_deps(
+            model=ScriptedChatModel([text_chunks("七天无理由退货。")]),
+            understand_query=understand,
+            classify_intent=lambda q: _intent(Intent.REFUND),
+            expand_queries=expand,
+            retrieve_multi=retrieve_multi,
+            assess=assess,
+        ),
+        InMemorySaver(),
+    )
+
+    chunks, final = await _collect(graph, _input("退货政策是什么"))
+    names = [
+        chunk["data"].get("type")
+        for chunk in chunks
+        if chunk.get("type") == "custom"
+    ]
+    stages = _stages(chunks)
+
+    assert "order_select" not in names
+    assert "refund_form" not in names
+    assert "acquire_order" in stages
+    assert "retrieve_policy" in stages and "agent" in stages
+    assert final.values["refund_order"] is None
+
+
 async def _hits():
     return [_chunk()]
 
 
 async def _intent(intent: Intent) -> IntentClassification:
-    return IntentClassification(intent=intent, confidence=0.9, reason="test")
+    return IntentClassification(intent=intent, confidence=0.9)

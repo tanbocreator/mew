@@ -9,19 +9,20 @@ from app.agent.state import (
 )
 
 
-def test_exit_by_intent_covers_all_seven():
+def test_exit_by_intent_covers_all_eight():
     assert set(EXIT_BY_INTENT) == {intent.value for intent in Intent}
     assert set(EXIT_BY_INTENT.values()) == {route.value for route in ExitRoute}
 
 
-def test_mapping_matches_user_rules():
+def test_mapping_matches_ch06_rules():
     assert EXIT_BY_INTENT["商品咨询"] == "knowledge"
-    assert EXIT_BY_INTENT["退款退货"] == "knowledge"
+    assert EXIT_BY_INTENT["退款退货"] == "refund"
     assert EXIT_BY_INTENT["物流"] == "business"
     assert EXIT_BY_INTENT["订单"] == "business"
-    assert EXIT_BY_INTENT["售后"] == "business"
+    assert EXIT_BY_INTENT["售后"] == "refund"
     assert EXIT_BY_INTENT["投诉"] == "complaint"
     assert EXIT_BY_INTENT["闲聊"] == "chitchat"
+    assert EXIT_BY_INTENT["其他"] == "business"
 
 
 def test_unknown_intent_falls_back_to_business():
@@ -38,6 +39,7 @@ def test_intent_values_are_exact_chinese():
         "售后",
         "投诉",
         "闲聊",
+        "其他",
     ]
 
 
@@ -51,6 +53,15 @@ def test_chat_state_declares_the_contract_keys():
         "conversation_id",
         "user_message",
         "resolved_query",
+        "query_keywords",
+        "order_id",
+        "needs_order",
+        "refund_order",
+        "awaiting_slot",
+        "pending_intent",
+        "pending_query",
+        "resume_refund",
+        "selected_order_id",
         "intent",
         "exit_route",
         "candidates",

@@ -98,3 +98,17 @@ def test_judge_settings_are_gone():
         "rag_judge_timeout_seconds",
     ):
         assert not hasattr(s, name)
+
+
+def test_ch06_settings_defaults():
+    s = Settings(_env_file=None, llm_base_url="x", llm_api_key="y", llm_model="z")
+    assert s.coreference_history_messages == 10
+    assert s.coreference_timeout_seconds == 6.0
+    assert s.intent_model == ""
+    assert s.intent_escalation_model == ""
+    assert s.intent_escalation_threshold == 0.6
+    assert s.intent_escalation_timeout_seconds == 5.0
+    assert s.query_expansion_timeout_seconds == 3.0
+    assert s.query_expansion_max_queries == 4
+    assert s.refund_retrieval_timeout_seconds == 20.0
+    assert s.order_picker_limit == 3

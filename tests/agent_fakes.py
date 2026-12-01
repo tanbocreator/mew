@@ -10,8 +10,10 @@ from langchain_core.messages import AIMessageChunk, BaseMessage
 
 from app.agent.deps import AgentDeps
 from app.agent.state import Intent
+from app.agent.understanding import QueryUnderstanding
 from app.prompts.intent import IntentClassification
 from app.rag.gate import EvidenceDecision
+from app.rag.query_understanding import QueryPlan
 from app.rag.retrieval import RetrievedChunk
 
 
@@ -33,18 +35,37 @@ async def keyword_classifier(question: str) -> IntentClassification:
     elif "天气" in question or "你好" in question or "闲聊" in question:
         intent = Intent.CHITCHAT
     else:
-        intent = Intent.AFTER_SALES
-    return IntentClassification(
-        intent=intent, confidence=0.9, reason=f"关键词命中「{intent.value}」"
+        intent = Intent.OTHER
+    return IntentClassification(intent=intent, confidence=0.9)
+
+
+async def _passthrough_understanding(
+    question: str, history, *, selected_order_id: str | None = None
+) -> QueryUnderstanding:
+    """测试默认：原话透传；有槽位回填时把订单号带进结果。"""
+    return QueryUnderstanding(
+        question, [], selected_order_id, bool(selected_order_id)
     )
 
 
-async def _empty_retrieve(question: str) -> list[RetrievedChunk]:
+async def _single_query(question: str, order=None) -> list[str]:
+    return [question] if question.strip() else []
+
+
+async def _empty_retrieve(
+    question: str, plan: QueryPlan
+) -> list[RetrievedChunk]:
+    return []
+
+
+async def _empty_retrieve_multi(
+    queries, plan: QueryPlan
+) -> list[RetrievedChunk]:
     return []
 
 
 async def _assess_ok(
-    question: str, hits: list[RetrievedChunk]
+    question: str, hits: list[RetrievedChunk], *, context=None
 ) -> EvidenceDecision:
     return EvidenceDecision(status="ok", reason="测试放行", hits=list(hits))
 
@@ -56,8 +77,11 @@ async def _record_ok(**kwargs: Any) -> bool:
 def make_deps(
     *,
     model: Any = None,
+    understand_query: Callable[..., Awaitable[QueryUnderstanding]] | None = None,
     classify_intent: Callable[[str], Awaitable[IntentClassification]] | None = None,
-    retrieve: Callable[[str], Awaitable[list[RetrievedChunk]]] | None = None,
+    expand_queries: Callable[[str, dict | None], Awaitable[list[str]]] | None = None,
+    retrieve: Callable[[str, QueryPlan], Awaitable[list[RetrievedChunk]]] | None = None,
+    retrieve_multi: Callable[[object, QueryPlan], Awaitable[list[RetrievedChunk]]] | None = None,
     assess: Callable[[str, list[RetrievedChunk]], Awaitable[EvidenceDecision]] | None = None,
     record_low_confidence: Callable[..., Awaitable[bool]] | None = None,
 ) -> AgentDeps:
@@ -65,8 +89,11 @@ def make_deps(
 
     return AgentDeps(
         model=model,
+        understand_query=understand_query or _passthrough_understanding,
         classify_intent=classify_intent or keyword_classifier,
+        expand_queries=expand_queries or _single_query,
         retrieve=retrieve or _empty_retrieve,
+        retrieve_multi=retrieve_multi or _empty_retrieve_multi,
         assess=assess or _assess_ok,
         record_low_confidence=record_low_confidence or _record_ok,
     )

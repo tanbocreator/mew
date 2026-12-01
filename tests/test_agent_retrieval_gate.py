@@ -36,7 +36,7 @@ def _nodes(**kwargs):
 async def test_retrieve_knowledge_stores_dict_candidates():
     chunk = _chunk()
 
-    async def retrieve(question: str) -> list[RetrievedChunk]:
+    async def retrieve(question: str, plan) -> list[RetrievedChunk]:
         assert question == "邮费是多少"
         return [chunk]
 
@@ -52,7 +52,7 @@ async def test_retrieve_knowledge_stores_dict_candidates():
 
 @pytest.mark.asyncio
 async def test_retrieve_knowledge_timeout_sets_retrieval_error(monkeypatch):
-    async def slow(question: str) -> list[RetrievedChunk]:
+    async def slow(question: str, plan) -> list[RetrievedChunk]:
         await asyncio.sleep(1)
         return [_chunk()]
 
@@ -71,7 +71,7 @@ async def test_retrieve_knowledge_timeout_sets_retrieval_error(monkeypatch):
 async def test_gate_ok_builds_evidence_and_citations():
     chunk = _chunk()
 
-    async def assess(question: str, hits):
+    async def assess(question: str, hits, *, context=None):
         assert [hit.chunk_id for hit in hits] == [1]
         return EvidenceDecision(status="ok", reason="够", hits=[chunk])
 
@@ -99,7 +99,7 @@ async def test_gate_ok_builds_evidence_and_citations():
 async def test_gate_not_found_records_retrieval_low_conf():
     recorded: list[dict] = []
 
-    async def assess(question: str, hits):
+    async def assess(question: str, hits, *, context=None):
         return EvidenceDecision(status="not_found", reason=None, hits=[])
 
     async def record(**kwargs) -> bool:
@@ -129,7 +129,7 @@ async def test_gate_not_found_records_retrieval_low_conf():
 async def test_gate_refused_uses_decision_source(source):
     recorded: list[dict] = []
 
-    async def assess(question: str, hits):
+    async def assess(question: str, hits, *, context=None):
         return EvidenceDecision(
             status="refused", reason="证据不够", hits=[_chunk()], source=source
         )
@@ -154,7 +154,7 @@ async def test_gate_refused_uses_decision_source(source):
 
 @pytest.mark.asyncio
 async def test_gate_error_skips_assess_and_pool():
-    async def assess(question: str, hits):
+    async def assess(question: str, hits, *, context=None):
         raise AssertionError("故障分支不应调用 assess")
 
     async def record(**kwargs) -> bool:
@@ -178,7 +178,7 @@ async def test_gate_error_skips_assess_and_pool():
 
 @pytest.mark.asyncio
 async def test_gate_fail_open_on_assess_exception():
-    async def assess(question: str, hits):
+    async def assess(question: str, hits, *, context=None):
         raise RuntimeError("自评炸了")
 
     nodes, _ = _nodes(assess=assess)
@@ -201,3 +201,43 @@ def test_gate_route_mapping():
     assert gate_key({"gate_status": "not_found"}) == "weak"
     assert gate_key({"gate_status": "refused"}) == "weak"
     assert gate_key({}) == "weak"
+
+
+@pytest.mark.asyncio
+async def test_gate_refund_with_hits_bypasses_self_check():
+    async def assess(question: str, hits, *, context=None):
+        raise AssertionError("退款子流程有政策证据时不应调用自评")
+
+    nodes, events = _nodes(assess=assess)
+
+    update = await nodes.confidence_gate(
+        {
+            "resolved_query": "订单 1001 能退吗",
+            "candidates": [asdict(_chunk())],
+            "refund_order": {"order_id": "1001"},
+            "turn_id": "t",
+        }
+    )
+
+    assert update["gate_status"] == "ok"
+    assert update["citations"]
+    assert [event for event in events if event.get("type") == "citations"]
+
+
+@pytest.mark.asyncio
+async def test_gate_refund_without_hits_still_not_found():
+    async def assess(question: str, hits, *, context=None):
+        return EvidenceDecision(status="not_found", reason=None, hits=[])
+
+    nodes, _ = _nodes(assess=assess)
+
+    update = await nodes.confidence_gate(
+        {
+            "resolved_query": "订单 1001 能退吗",
+            "candidates": [],
+            "refund_order": {"order_id": "1001"},
+            "turn_id": "t",
+        }
+    )
+
+    assert update["gate_status"] == "not_found"

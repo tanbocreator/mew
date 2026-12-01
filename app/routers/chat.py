@@ -124,6 +124,7 @@ async def _turn_dep(
         user_message=req.message,
         turn_id=new_turn_id(),
         seed_messages=seed,
+        selected_order_id=req.selected_order_id,
     )
 
 

@@ -15,6 +15,11 @@ Message = Annotated[
     str, StringConstraints(strip_whitespace=True, min_length=1, max_length=4000)
 ]
 
+# 订单卡片回填的订单号：去空白后 1–64 字符；空串是「没选」，不是合法值。
+OrderId = Annotated[
+    str, StringConstraints(strip_whitespace=True, min_length=1, max_length=64)
+]
+
 
 class IssueType(str, Enum):
     """售后诉求类型。"""
@@ -67,6 +72,8 @@ class ChatRequest(BaseModel):
     # 必填的话，漏传当场就是 400。
     user_id: str = Field(min_length=1, max_length=64)
     message: Message
+    # 订单卡片点击时回填；普通消息不带。槽位续跑只认这个字段，不解析文本。
+    selected_order_id: OrderId | None = None
 
 
 class ExtractRequest(BaseModel):
