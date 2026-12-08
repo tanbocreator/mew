@@ -26,6 +26,7 @@ from sqlalchemy import (
     Integer,
     String,
     Text,
+    UniqueConstraint,
     func,
 )
 from sqlalchemy.orm import Mapped, mapped_column
@@ -49,10 +50,39 @@ class Conversation(Base):
         Enum("进行中", "已转人工", "已结束", name="conversation_status"),
         default="进行中",
     )
+    # ch07：摘要投影 + 两个层锚点（messages.id，BIGINT）。投影只追加，
+    # 事实源是 conversation_summaries；降级只挪 layer1_from，不搬正文。
+    summary: Mapped[str | None] = mapped_column(Text)
+    summary_upto_msg_id: Mapped[int | None] = mapped_column(BIGINT_ID)
+    layer1_from_msg_id: Mapped[int | None] = mapped_column(BIGINT_ID)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
     # ON UPDATE CURRENT_TIMESTAMP 的 ORM 对应物：每次 UPDATE 自动刷新。
     updated_at: Mapped[datetime] = mapped_column(
         DateTime, server_default=func.now(), onupdate=func.now()
+    )
+
+
+class ConversationSummary(Base):
+    """分段摘要（ch07 spec §5.4）：一段一行、只追加。
+
+    `from_msg_id`/`upto_msg_id` 是这段覆盖的 messages.id 闭区间；
+    `conversations.summary` 是给模型看的投影，可由本表按 seq 重建。
+    """
+
+    __tablename__ = "conversation_summaries"
+
+    id: Mapped[int] = mapped_column(BIGINT_ID, primary_key=True, autoincrement=True)
+    conversation_id: Mapped[int] = mapped_column(
+        BIGINT_ID, ForeignKey("conversations.id"), index=True
+    )
+    seq: Mapped[int] = mapped_column(Integer, nullable=False)
+    from_msg_id: Mapped[int] = mapped_column(BIGINT_ID, nullable=False)
+    upto_msg_id: Mapped[int] = mapped_column(BIGINT_ID, nullable=False)
+    content: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+
+    __table_args__ = (
+        UniqueConstraint("conversation_id", "seq", name="uk_conv_seq"),
     )
 
 

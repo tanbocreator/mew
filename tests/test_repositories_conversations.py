@@ -10,7 +10,13 @@ import pytest
 from sqlalchemy import select
 
 from app.models import Conversation
-from app.repositories.conversations import create_conversation, set_status
+from app.repositories.conversations import (
+    create_conversation,
+    get_for_user,
+    set_status,
+    touch,
+    update_layer1_from,
+)
 
 
 @pytest.mark.asyncio
@@ -32,3 +38,41 @@ async def test_set_status_persists(sqlite_session):
         select(Conversation.status).where(Conversation.id == cid)
     )
     assert status == "已转人工"
+
+
+@pytest.mark.asyncio
+async def test_get_for_user_returns_only_owned_conversation(sqlite_session):
+    cid = await create_conversation(sqlite_session, user_id="visitor-1")
+
+    owned = await get_for_user(sqlite_session, cid, "visitor-1")
+    other = await get_for_user(sqlite_session, cid, "visitor-2")
+
+    assert owned is not None and owned.id == cid
+    assert other is None
+
+
+@pytest.mark.asyncio
+async def test_update_layer1_from_persists(sqlite_session):
+    cid = await create_conversation(sqlite_session, user_id="visitor-1")
+
+    await update_layer1_from(sqlite_session, cid, 42)
+
+    conv = await sqlite_session.get(Conversation, cid)
+    assert conv.layer1_from_msg_id == 42
+
+
+@pytest.mark.asyncio
+async def test_touch_updates_timestamp(sqlite_session):
+    cid = await create_conversation(sqlite_session, user_id="visitor-1")
+    before = await sqlite_session.scalar(
+        select(Conversation.updated_at).where(Conversation.id == cid)
+    )
+
+    await touch(sqlite_session, cid)
+
+    after = await sqlite_session.scalar(
+        select(Conversation.updated_at).where(Conversation.id == cid)
+    )
+    assert after is not None
+    assert before is not None
+

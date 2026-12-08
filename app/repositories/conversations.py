@@ -8,6 +8,9 @@
 「这次提交了没有」不如在这里一次性兜住。
 """
 
+from datetime import datetime
+
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import Conversation
@@ -35,4 +38,36 @@ async def set_status(session: AsyncSession, conversation_id: int, status: str) -
     if conv is None:
         raise ValueError(f"会话 {conversation_id} 不存在，无法改状态")
     conv.status = status
+    await session.commit()
+
+
+async def get_for_user(
+    session: AsyncSession, conversation_id: int, user_id: str
+) -> Conversation | None:
+    """按 id + 归属查会话；不匹配一律 None（路由层翻成 404）。"""
+    return await session.scalar(
+        select(Conversation).where(
+            Conversation.id == conversation_id,
+            Conversation.user_id == user_id,
+        )
+    )
+
+
+async def update_layer1_from(
+    session: AsyncSession, conversation_id: int, msg_id: int
+) -> None:
+    """层 1 降级：只挪这一个锚点，不搬消息正文。"""
+    conv = await session.get(Conversation, conversation_id)
+    if conv is None:
+        raise ValueError(f"会话 {conversation_id} 不存在，无法更新层锚点")
+    conv.layer1_from_msg_id = msg_id
+    await session.commit()
+
+
+async def touch(session: AsyncSession, conversation_id: int) -> None:
+    """每轮 user 落库后刷 `updated_at`，侧栏按活跃时间新在前。"""
+    conv = await session.get(Conversation, conversation_id)
+    if conv is None:
+        raise ValueError(f"会话 {conversation_id} 不存在，无法 touch")
+    conv.updated_at = datetime.now()
     await session.commit()
