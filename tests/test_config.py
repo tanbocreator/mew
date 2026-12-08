@@ -33,8 +33,8 @@ def test_settings_context_defaults():
     s = Settings(_env_file=None, llm_base_url="x", llm_api_key="y", llm_model="z")
 
     assert s.llm_temperature == 0.3
-    assert s.context_token_budget == 4000
-    assert s.min_keep_turns == 2
+    assert s.model_context_window == 131072
+    assert s.context_keep_turns == 60
 
 
 def test_settings_session_caps_defaults():

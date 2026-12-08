@@ -5,9 +5,9 @@
 - **验收 2（多轮续上下文）**：连发两轮，断言第二轮发给上游的消息列表里
   同时含有第一轮的 user 与 assistant 原文。
 
-这里**复用 `rows_to_langchain` + `build_context`**（与 `app/routers/chat.py` 的
-`_turn_dep` 同一份逻辑），而不是自己拼消息列表：自己拼的话，测的是脚本的拼法，
-不是服务的拼法。
+这里复用 `rows_to_langchain` 还原消息行；ch07 起生产裁剪换成了
+`app/context/` 的三层上下文，本脚本只验证 ch01 的流式与多轮原文传递，
+不再复用已退役的 `build_context`。
 
 **本脚本不打库**（那是 `eval/run_tool_eval.py` 的活），所以消息行是就地攒的
 `MessageRow`——形状与 `recent()` 读回来的完全一致，走的还原与裁剪是生产代码。
@@ -23,9 +23,8 @@ import time
 
 from langchain_core.messages import HumanMessage
 
-from app.config import settings
 from app.llm import get_chat_model
-from app.memory import build_context, rows_to_langchain
+from app.memory import rows_to_langchain
 from app.prompts.customer_service import (
     DEFAULT_BRAND_NAME,
     DEFAULT_BUSINESS_SCOPE,
@@ -76,13 +75,9 @@ async def main() -> int:
     failures: list[str] = []
 
     def context_for(text: str):
-        return build_context(
-            rows_to_langchain(rows),
-            text,
-            system_prompt=system.content,
-            budget=settings.context_token_budget,
-            min_keep_turns=settings.min_keep_turns,
-        )
+        # ch01 验收只关心「第一轮原文有没有传给第二轮」；预算/分层由
+        # ch07 的 app/context 负责，不在这个旧脚本里重复。
+        return [system, *rows_to_langchain(rows), HumanMessage(text)]
 
     # ── 第一轮 ──
     print("=" * 56)

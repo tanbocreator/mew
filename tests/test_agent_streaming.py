@@ -82,7 +82,7 @@ async def test_stream_forwards_order_select(write_queue):
     async def understand(question, history, *, selected_order_id=None):
         return QueryUnderstanding("我要退款", [], None, True)
 
-    async def classify(question):
+    async def classify(question, history_ctx=None):
         return IntentClassification(intent=Intent.REFUND, confidence=0.9)
 
     graph = _graph(
@@ -106,7 +106,7 @@ async def test_stream_forwards_refund_form(write_queue):
     async def understand(question, history, *, selected_order_id=None):
         return QueryUnderstanding("订单 1001 能退吗", [], "1001", True)
 
-    async def classify(question):
+    async def classify(question, history_ctx=None):
         return IntentClassification(intent=Intent.REFUND, confidence=0.9)
 
     async def expand(question, order):

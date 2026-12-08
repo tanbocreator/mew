@@ -15,13 +15,15 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 | **ch04** | **混合检索与重排**：BM25 + dense + RRF + bge-reranker-v2-m3 + 引用/拒答 + 四策略评估 | ✅ **已完成**（20 个任务 + 整分支评审） |
 | **ch05** | **LangGraph Workflow + 主力 ReAct Agent**：七类意图四出口 + 强制检索/证据闸 + 多步工具循环 + AsyncSqliteSaver + 转人工/建工单 | ✅ **已完成**（12 个任务 + 真实验收） |
 | **ch06** | **正式分流器**：指代消解 + Query 改写/扩写 + 八类意图 + 退款确定性子流程 + 订单选择器/退款表单 | ✅ **已完成**（13 个任务 + 真实验收） |
-| ch07+ | Langfuse / 可观测 / 跨会话记忆 / 真实退款系统 | 未开始 |
+| **ch07** | **会话上下文管理**：三层历史（原文/截短/后台摘要）+ 窗口倒推预算 + `model_ctx`/`history_ctx` + 多会话侧栏 | ✅ **已完成**（17 个任务 + 真实验收） |
+| ch08+ | Langfuse / 可观测平台 / 跨会话记忆 / 真实退款系统 | 未开始 |
 
 ### 分支现状（远程 `origin`：`git@github.com:tanbocreator/mew.git`，2026-12-01 添加）
 
 ```
 main                     ← 真身：ch01 + ch02 + ch03 + ch04 + ch05 + ch06（已合并并推送）
-ch06-intent-routing      ← 本章历史分支（已合并；远程保留备份）
+ch07-context-management  ← 本章分支（实现完成；待合并）
+ch06-intent-routing      ← 历史分支（已合并；远程保留备份）
 ch01-pure-conversation   ← 历史台阶（ch01 实现 + 误带的 ch02 spec），不再用
 ```
 
@@ -50,7 +52,9 @@ SSH。不要设置带空格的 `GIT_SSH_COMMAND`（本机 Git 会段错误），
 | `docs/superpowers/plans/2026-11-20-ch05-langgraph-workflow.md` | 12 个任务的实施计划 |
 | `docs/superpowers/specs/2026-11-26-ch06-intent-routing-design.md` | ch06 指代消解 / 八类意图 / 退款子流程 / 槽位 spec，**ch06 冲突时以它为准** |
 | `docs/superpowers/plans/2026-11-26-ch06-intent-routing.md` | 13 个任务的实施计划 |
-| `dev-notes/ch01.md` · `ch02.md` · `ch03.md` · `ch04.md` · `ch05.md` · `ch06.md` | 逐阶段开发留痕，翻车与返工都在里面，**排查问题先看它** |
+| `docs/superpowers/specs/2026-12-05-ch07-context-management-design.md` | ch07 三层上下文 / 窗口倒推预算 / 摘要 / 多会话 spec，**ch07 冲突时以它为准** |
+| `docs/superpowers/plans/2026-12-06-ch07-context-management.md` | 17 个任务的实施计划 |
+| `dev-notes/ch01.md` · `ch02.md` · `ch03.md` · `ch04.md` · `ch05.md` · `ch06.md` · `ch07.md` | 逐阶段开发留痕，翻车与返工都在里面，**排查问题先看它** |
 
 ## 常用命令
 
@@ -58,7 +62,7 @@ SSH。不要设置带空格的 `GIT_SSH_COMMAND`（本机 Git 会段错误），
 uv sync                                  # 装依赖（Python 3.12，uv 非打包布局）
 uv run uvicorn app.main:app --reload     # 起服务；聊天页在 http://localhost:8000/
 
-uv run pytest -q                         # 全部单测，473 个，不碰真实上游、不碰真库
+uv run pytest -q                         # 全部单测，579 个，不碰真实上游、不碰真库
 uv run pytest tests/test_db.py -q        # 单个文件
 uv run pytest 'tests/test_db.py::test_name' -q   # 单条用例
 
@@ -100,9 +104,15 @@ uv run python -m eval.run_ch05_eval         # ch05 五条：强制检索/物流/
 uv run python -m eval.run_ch06_eval         # ch06 五条：标注集/多轮/指代退款/选择器/退款表单
 uv run python -m eval.run_ch06_eval --case intent   # 只跑 42 条意图标注
 uv run python -m eval.run_ch06_eval --case picker   # 只跑订单选择器 + 续跑
+uv run python -m eval.run_ch07_eval --case budget        # ch07 预算 5650/3954/1695（零上游）
+uv run python -m eval.run_ch07_eval --case default-20    # 默认窗口 24 轮，无压缩
+uv run python -m eval.run_ch07_eval --case demo-cascade  # 演示配置：降级→摘要→召回
+uv run python -m eval.run_ch07_eval --case summary-quality
+uv run python -m eval.run_ch07_eval --case sidebar-api
+uv run python -m eval.run_ch07_eval --case nonblocking
 
 # 完整验收前确保 Ollama 在跑（本机：D:\ollama-0.40.11\ollama.exe serve）
-uv run python -m <任何脚本>                 # ⚠️ 一律用 -m，见下「二十四个坑」
+uv run python -m <任何脚本>                 # ⚠️ 一律用 -m，见下「二十九个坑」
 ```
 
 **建库灌数据**（库在 Docker @192.168.172.130，口令只在本机 `.env`）：
@@ -112,6 +122,8 @@ mysql -h 192.168.172.130 -u root -p --default-character-set=utf8mb4 < sql/01_sch
 mysql -h 192.168.172.130 -u root -p --default-character-set=utf8mb4 < sql/02_seed.sql   # 7 条 FAQ
 mysql -h 192.168.172.130 -u root -p --default-character-set=utf8mb4 < sql/03_schema.sql # ch03 两张表
 mysql -h 192.168.172.130 -u root -p --default-character-set=utf8mb4 < sql/04_schema.sql # ch04 低置信度池 / 忠实度个案
+mysql -h 192.168.172.130 -u root -p --default-character-set=utf8mb4 < sql/ch07-context.sql # ch07 summary 投影 + 锚点
+mysql -h 192.168.172.130 -u root -p --default-character-set=utf8mb4 < sql/ch07-layers.sql  # ch07 层锚点 + 分段摘要表
 ```
 
 ## 硬约束
@@ -138,14 +150,17 @@ app/config.py        ← 配置唯一来源（pydantic-settings）
    ↓
 app/db.py            ← 全仓库唯一的建引擎处 + Base + get_session 依赖
    ↓
-app/models.py        ← 八张表的 ORM 映射（含 knowledge_chunks / qa_extraction_staging /
-                        low_confidence_questions / faith_cases）
+app/models.py        ← 九张表的 ORM 映射（含 knowledge_chunks / qa_extraction_staging /
+                        low_confidence_questions / faith_cases / conversation_summaries）
    ↓
-app/repositories/    ← 仓储层（conversations / messages / faq / tickets / knowledge /
-                        low_confidence / faith_cases / transcripts）
+app/repositories/    ← 仓储层（conversations / messages / summaries / faq / tickets /
+                        knowledge / low_confidence / faith_cases / transcripts）
    ↓
 app/rag/             ← 切块 / 嵌入 / Milvus / 构建 / 挖掘 / 查询理解 / 混合检索 /
                         重排 / 证据闸门 / 引用 / 低置信度池 / 生命周期
+   ↓
+app/context/         ← ch07 上下文：tokens / budget / layers / assembly /
+                        summary / observability
    ↓
 app/agent/           ← ch05/ch06 LangGraph 编排：state / graph / nodes / react / tool_exec /
                         streaming / runtime / deps / tools / understanding（指代消解）
@@ -154,11 +169,12 @@ app/tools/           ← 工具层：注册表 + runner（重试/超时/not_foun
 app/write_queue.py   ← 响应开始后的写入队列（后台 worker 落库）
 app/llm.py           ← 模型工厂，把配置翻译成一个 ChatOpenAI（支持 model 覆盖）
 app/prompts/         ← Prompt 模板（customer_service / extraction / qa_mining / rag /
-                        intent / workflow / coreference / expansion / refund）
-app/memory.py        ← 会话存储 + token 预算裁剪
+                        intent / workflow / coreference / expansion / refund / summary）
+app/memory.py        ← 会话映射 + 消息行还原（裁剪在 app/context）
 app/schemas.py       ← 请求体与提取结果模型
    ↓
-app/routers/         ← chat.py（SSE 转发）/ extract.py / actions.py（建工单）
+app/routers/         ← chat.py（SSE 转发）/ extract.py / actions.py（建工单）/
+                        conversations.py（侧栏列表 / 历史）
    ↓
 app/main.py          ← 只做装配：建 app、挂路由、异常处理器、静态页
 ```
@@ -180,8 +196,9 @@ app/main.py          ← 只做装配：建 app、挂路由、异常处理器、
 
 请求分两段，界限是「HTTP 状态码有没有发出去」：
 
-- **依赖阶段** `_turn_dep`：`session_id → conversation_id`（没有就建会话）→ 读最近
-  `HISTORY_READ_LIMIT` 条历史 → `build_context` 裁剪 → **`await` 落库本轮 user**。
+- **依赖阶段** `_turn_dep`：`session_id → conversation_id`（没有就建会话）→ 读历史/
+  预算/分层 → **`await` 落库本轮 user**。ch07 起旧的 `build_context` 与
+  `HISTORY_READ_LIMIT` 已退役，改为三层上下文 + 写队列屏障，见下文 ch07 节。
   超预算返 400，DB 失败返 503。
 - **流式阶段** `_stream_reply`：`astream` 逐 chunk 推 `event: token`；上游异常推
   `event: error`，正常结束推 `event: done`；收尾统一在 `finally` 投写队列（断连也写）。
@@ -406,9 +423,9 @@ fail-open。投诉、闲聊、弱证据三条固定出口**不调模型**，且�
 citations/actions/stage`；`tool_trace` 是内部事件，收到就 `queue.enqueue` 并
 清空可见缓冲。`thread_id = conversation_id`，`AsyncSqliteSaver` 落
 `data/checkpoints.sqlite`；首轮种子只在检查点为空时灌 MySQL 历史，尾部残轮在
-`resolve_coreference` 用 `RemoveMessage` 修掉，`finalize_log` 按
-`HISTORY_READ_LIMIT` 瘦身。lifespan 关闭顺序：
-`drain → 关 RAG → 关检查点 → dispose`。
+`resolve_coreference` 用 `RemoveMessage` 修掉。**ch07 起 `finalize_log`
+不再按条数瘦身**，State 保留完整历史；lifespan 关闭顺序改为
+`写队列 drain → 摘要 drain → 关 RAG → 关检查点 → dispose`。
 
 **27. 建工单端点与前端双按钮** —— `app/routers/actions.py`、
 `static/index.html`
@@ -478,6 +495,61 @@ Mock 订单与物流共用 `_mock.mock_order_timeline`：下单日 6–20 天前
 「这个能退吗」+ 无订单选择器续跑 + 退款表单提交；`run_ch05_eval` 用例 1
 改断言 `retrieve_policy`，`run_tool_eval` 接受 `retrieve_policy`。
 
+### ch07 · 会话上下文管理
+
+**35. 数据模型与锚点** —— `app/models.py`、`app/repositories/summaries.py`、
+`sql/ch07-context.sql`、`sql/ch07-layers.sql`
+
+`conversations` 加 `summary` 投影 + `summary_upto_msg_id` + `layer1_from_msg_id`
+（后两者是 `messages.id`，BIGINT）；新表 `conversation_summaries` 一段一行
+append-only。`summary_upto` 含头、`layer1_from` 排他：`id > layer1_from`
+才是层 1。`append_and_advance` 在一个事务里插段 + 追投影 + 推锚点。
+
+**36. 中文 token 与预算** —— `app/context/tokens.py`、`budget.py`
+
+CJK 1 token/字、其他 4 字符/token、每条消息 +3；预算从窗口倒推：
+`window − 输出预留 − 用户输入上限 − ReAct 峰值 − 静态 system/工具 − 证据 −
+梗概 − 安全余量 = 历史预算`，再取「想留轮数 × 每轮稳态」与窗口匀出的较小值；
+层 1 七成、层 2 三成。演示配置 = 5650 / 3954 / 1695。
+
+**37. 三层划分** —— `app/context/layers.py`
+
+按 `HumanMessage` 切成完整轮次，工具组整组进出；层 1 超预算时把最老完整组
+移到层 2，只改 `layer1_from`；层 2 用户原话不动、客服前 40 字、工具结果一行。
+`min_raw_turns` 保底，最后一组仍超预算记 `layer1_overflow`。
+
+**38. 后台摘要** —— `app/context/summary.py`、`app/prompts/summary.py`
+
+层 2 截短后超预算才 `trigger`；`asyncio.create_task` 立即返回，慢模型不阻塞
+聊天。摘要只提炼商品/订单号/手机号/诉求/未解决问题，不许编；成功落
+`conversation_summaries` + 投影 + 锚点，失败/超时/取消不写库。旧段不回炉。
+
+**39. 上下文装配** —— `app/context/assembly.py`、`app/agent/react.py`
+
+System 每轮静态（人设 + 红线 + `AGENT_ADDENDUM`）；层 2 截短 → 层 1 原文 →
+当前 user → 一条合并 HumanMessage（梗概 + 证据 + 订单事实 + 退款规则）。
+摘要绝不能单独占 System。每次调模型前打 `model_ctx`；工具结果按
+`TOOL_RESULT_MAX_TOKENS` 截断；`load_history` 失败走 `history_fallback`。
+
+**40. 路由、State 与写屏障** —— `app/routers/chat.py`、`app/write_queue.py`
+
+`_turn_dep`：定会话（显式 `conversation_id` 或 session 映射）→ 写队列屏障 →
+读 conversation/历史 → `history_ctx` 日志 → 预算 → 分层/降级/触发摘要 →
+检查点/种子 → 写 user（拿 id）。State 新增 `history_ctx / 锚点 / 预算 /
+current_user_msg_id`；`finalize_log` 不再瘦身。`done` 带 `conversation_id`。
+
+**41. 多会话侧栏** —— `app/routers/conversations.py`、`static/index.html`
+
+`GET /api/conversations`（新在前、preview、已摘要）与
+`GET /api/conversations/{id}/messages`（归属 404、id 正序）；前端左侧栏切换
+回载正文、新对话不丢旧会话、侧栏失败静默。引用/工具徽章/反馈不回载。
+
+**42. 评估** —— `eval/run_ch07_eval.py`、`eval/ch07_summary_samples.jsonl`
+
+`budget`（零上游）、`default-20`（默认窗口 24 轮无压缩）、`demo-cascade`
+（演示配置 38 轮：降级 → 摘要 → 召回）、`summary-quality`（4 条标注）、
+`sidebar-api`、`nonblocking`。
+
 ### 验收脚本各自验什么
 
 | 脚本 | 验什么 |
@@ -500,9 +572,15 @@ Mock 订单与物流共用 `_mock.mock_order_timeline`：下单日 6–20 天前
 | `eval.run_ch06_eval --case refund-coref` | 「这个能退吗」：指代补全 + 退款子流程 |
 | `eval.run_ch06_eval --case picker` | 无订单退款：`order_select` + 续跑跳过分类 |
 | `eval.run_ch06_eval --case refund-form` | 退款表单 + 提交端点 `tickets +1` |
-| `uv run pytest -q` | 473 个单测，不打上游、不打真库 |
+| `eval.run_ch07_eval --case budget` | 演示配置预算 5650 / 3954 / 1695（零上游） |
+| `eval.run_ch07_eval --case default-20` | 默认窗口 24 轮全 200；无降级/摘要/硬溢出 |
+| `eval.run_ch07_eval --case demo-cascade` | 演示配置 38 轮：`layer1_demote` → `summary trigger` → `summary done`；召回含订单 1001 |
+| `eval.run_ch07_eval --case summary-quality` | 4 条标注摘要：事实命中、无编造、寒暄不残留 |
+| `eval.run_ch07_eval --case sidebar-api` | 侧栏列表新在前、历史正序、越权 404 |
+| `eval.run_ch07_eval --case nonblocking` | 慢模型下 trigger 立即返回；超时不落库 |
+| `uv run pytest -q` | 579 个单测，不打上游、不打真库 |
 
-## 二十四个坑（都已踩过一次，别再踩）
+## 二十九个坑（都已踩过一次，别再踩）
 
 1. **`fastapi.sse` 的两种用法只有一种对。**
    必须用装饰器形式 `@router.post(..., response_class=EventSourceResponse)` + async generator
@@ -607,6 +685,32 @@ Mock 订单与物流共用 `_mock.mock_order_timeline`：下单日 6–20 天前
     当前会话检查点的 `refund_order`；同会话 + 同订单 + 同原因返回已有工单号。
     并发双提交仍需唯一键，本章只保证顺序重复不重复建单。
 
+25. **写队列屏障只保证「已入队」的写入。** 每轮读 `messages` 前
+    `wait_writes` 等上一轮落库；超时只 warning。它看不见还没入队的并发轮次，
+    所以同会话并发两轮不在本章保证范围。摘要任务要写库，lifespan 必须
+    「队列 drain → 摘要 drain → 关 RAG/检查点 → dispose」，不能反。
+
+26. **`layer1_from_msg_id` 是排他边界。** `id > layer1_from` 才是层 1；
+    `summary_upto < id <= layer1_from` 是层 2。锚点是 MySQL `messages.id`
+    （BIGINT），不是 LangChain UUID；新跑 `sql/ch07-*.sql` 之前，
+    `conversations` 缺列会让聊天直接 503——先 `SHOW COLUMNS` 核对。
+
+27. **预算常量与中文 token 口径是一组校准。** `CONTEXT_SYSTEM_RESERVE_TOKENS
+    =3094` 是默认 Prompt + 工具集的校准值；估算口径 CJK 1 token/字。
+    只改一边、不改另一边，净效果会反向。改 Prompt/工具集/`max_steps` 都要
+    重跑 `tests/test_context_budget.py` 与 `demo-cascade`；演示数字
+    5650/3954/1695 不许改。
+
+28. **`MAX_OUTPUT_TOKENS` 是预算预留，`AGENT_MAX_OUTPUT_TOKENS` 才是单次
+    生成硬上限。** 两者不要合并；演示配置只影响预算，不改生成上限。同理
+    `RERANK_TOP_K` 覆盖 `RAG_RERANK_TOP_N`，检索与证据预留必须用同一个
+    `effective_rerank_top_k()`。
+
+29. **demo-cascade 需要「足够长」的对话才触发级联。** 32 轮短消息层 1 都没
+    到 3954；本章用 38 轮带口语补充的剧本才触发层 1 降级、层 2 摘要。若
+    RAG/Ollama 当前不可用，知识类问题会走「知识库暂时不可用」兜底；召回
+    问题要带订单号走业务出口，否则验的是 RAG 故障而不是摘要。
+
 ## 测试约定
 
 - `pytest`，配置在 `pyproject.toml` 的 `[tool.pytest.ini_options]`，`testpaths = ["tests"]`。
@@ -629,7 +733,7 @@ Mock 订单与物流共用 `_mock.mock_order_timeline`：下单日 6–20 天前
 | 当前轮的 user 消息**不参与** token 裁剪 | 它是「请求本身」，不是可权衡的历史；裁剪只能删历史 |
 | 生成器里全程同步、`await` 只在 `astream` 上 | 客户端断连时 `finally` 里的 `await` 会被立刻再次取消，写不进东西 |
 | 断连也要把 user + 已生成的部分写回历史 | 否则用户重发时看到自己的上一条出现了两次 |
-| 会话**两道**上限（`MAX_SESSIONS` / `SESSION_TTL_SECONDS`） | ch01 的 `SESSION_MAX_TURNS` 随落库退场，历史读取由 `HISTORY_READ_LIMIT` 在 SQL 侧限死；剩下两道管「不停换 session」与「建了不回来」 |
+| 会话**两道**上限（`MAX_SESSIONS` / `SESSION_TTL_SECONDS`） | ch01 的 `SESSION_MAX_TURNS` 随落库退场，历史读取由 `CONVERSATION_HISTORY_LIMIT` 在 SQL 侧限死；剩下两道管「不停换 session」与「建了不回来」 |
 | **查不到 ≠ 失败**：`ok=False` 是没跑成，`not_found=True` 是跑了没查到 | 后者不重试、不标红，且**这一对工具轨迹不落库**；故障照写，因为故障有诊断价值（用户 2026-10-19 的规矩） |
 | `LLM_EXTRA_BODY` 这个 JSON 逃生口 | 厂商私有参数（如 DeepSeek 的 `thinking`）必须能关掉；留空则请求体是纯 OpenAI 协议 |
 | 参数校验失败返 **400** 而不是 FastAPI 默认的 422 | spec §10 把「参数错误」和「上下文超预算」都定为 400——对客户端它们是同一件事：没打到上游，改请求再试 |
@@ -682,6 +786,14 @@ Mock 订单与物流共用 `_mock.mock_order_timeline`：下单日 6–20 天前
 | **Mock 订单补 `signed_at/category/product`** | 政策是「签收 7 天内」「例外商品」；没有签收时间和品类，Agent 只能猜 |
 | **订单/物流共用 mock 时间线** | 各自播种会造出「11-26 下单、11-23 已签收」的矛盾；共用时间线让订单日期、状态、签收日与轨迹一致 |
 | **退款端点校验订单归属 + 同会话幂等** | 防止表单提交别人的订单/重复建单；并发唯一键留给正式退款系统 |
+| **ch07 锚点用 MySQL `messages.id`，模型视图历史从 `messages` 读** | 新消息在调模型时没有自增 id；每轮写队列屏障等上一轮落库，State 仍保留完整历史/检查点 |
+| **ch07 停止 `finalize_log` 检查点瘦身** | 需求要 State 保留完整历史；代价是 SQLite 随会话增长，本章接受 |
+| **摘要 append-only、不合并旧段** | 一段一行追加；旧段只作 `conversations.summary` 背景，不参与新摘要，避免同一事实被反复有损压缩 |
+| **System 静态，摘要+证据+订单合成一条 HumanMessage 挂在当前 user 之后** | 上游模板会上提所有 system；System 每轮变化会让工具定义落到可变内容后，前缀缓存整段作废 |
+| **预算常量与中文 token 口径一起校准** | `CONTEXT_SYSTEM_RESERVE_TOKENS=3094` 是默认 Prompt/工具集的校准值；只改一边净效果反向 |
+| **工具结果执行时截断，State/MySQL/视图一致** | 防止单条工具结果撑爆层 1；代价是审计也看不到尾部 |
+| **侧栏历史只还原 user/assistant 正文** | 引用/工具徽章/反馈是当轮瞬时 UI，未落库；不伪造历史 |
+| **多会话续聊用显式 `conversation_id`** | SessionStore 重启就丢；显式 id 让刷新/重启后仍能接旧会话，归属校验防越权 |
 
 ## 工作方式
 

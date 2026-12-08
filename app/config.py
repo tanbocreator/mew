@@ -110,17 +110,13 @@ class Settings(BaseSettings):
     # 单个会话拼成转写文本的字符上限，超了截断——防止一次塞爆上下文。
     qa_transcript_max_chars: int = 4000
 
-    # ── 多轮上下文 ──
-    context_token_budget: int = 4000
-    min_keep_turns: int = 2
-
     # 会话内存的两道上限，缺一不可（spec §6.4）：前者挡"调用方不停传新的
     # session_id"，后者挡"会话建了就再也不回来"。按 50KB/会话估算，
     # 1000 个会话 ≈ 50MB，是单进程能稳住的量级。
     #
     # ch01 还有第三道 SESSION_MAX_TURNS（单会话历史在内存里的条数上限），
     # ch02 起历史搬进了 messages 表、内存里只留一个 conversation_id，
-    # 那道上限改由 history_read_limit 在 SQL 侧管——同一个攻击面，换了地方设防。
+    # 那道上限改由 SQL 侧的 CONVERSATION_HISTORY_LIMIT 管（ch07）。
     max_sessions: int = 1000
     session_ttl_seconds: int = 3600
 
@@ -138,11 +134,6 @@ class Settings(BaseSettings):
     # 这条是给将来接真实系统 API 留的位置——真实接口才是会抖的那个。
     tool_timeout_seconds: float = 5
     tool_max_retries: int = 1
-
-    # ── 会话历史 ──
-    # 从库里读回多少条参与裁剪（spec §7.5）。条数必须在 SQL 侧限死：
-    # 内存版的历史本来就有上限，全量读回等于把这个上限搬到了 DB 侧。
-    history_read_limit: int = 40
 
     # ── ch05 LangGraph 编排 ──
     # 检查点落本地 SQLite；MySQL 仍是消息审计与业务事实源。目录不可写

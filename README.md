@@ -2,11 +2,11 @@
 
 按章推进的智能客服系统。每一章是一个能独立验收的闭环。
 
-**当前：ch06 正式分流器** —— ch01 的纯对话链路、ch02 的四张表 / 五个工具、
-ch03 的 RAG 知识库、ch04 的混合检索与重排、ch05 的 LangGraph Workflow 都已完成。
-ch06 把 ch05 的两个占位节点做成正式版：指代消解 + Query 改写、八类意图
-（七类 + 其他）、退款退货 / 售后的确定性子流程（订单数据 → Query 扩写 →
-多查询 RRF → 政策证据 → Agent 判断），以及订单选择器与退款表单两个槽位组件。
+**当前：ch07 会话上下文管理** —— ch01 的纯对话链路、ch02 的四张表 / 五个工具、
+ch03 的 RAG 知识库、ch04 的混合检索与重排、ch05 的 LangGraph Workflow、
+ch06 的正式分流器都已完成。ch07 把第一版的 token 裁剪升级成三层上下文管理：
+层 1 原文 / 层 2 截短 / 层 3 后台摘要，预算从模型窗口倒推，`model_ctx` /
+`history_ctx` 落 `log/app.log`，聊天页加了多会话侧栏。
 
 ## 快速开始
 
@@ -18,6 +18,8 @@ mysql -h <host> -u root -p --default-character-set=utf8mb4 < sql/01_schema.sql
 mysql -h <host> -u root -p --default-character-set=utf8mb4 < sql/02_seed.sql  # 7 条 FAQ
 mysql -h <host> -u root -p --default-character-set=utf8mb4 < sql/03_schema.sql # ch03 两张表
 mysql -h <host> -u root -p --default-character-set=utf8mb4 < sql/04_schema.sql # ch04 两张表
+mysql -h <host> -u root -p --default-character-set=utf8mb4 < sql/ch07-context.sql # ch07 summary 投影 + 锚点
+mysql -h <host> -u root -p --default-character-set=utf8mb4 < sql/ch07-layers.sql  # ch07 层锚点 + 分段摘要表
 
 # ch03/ch04/ch06 前置：本地 Ollama 有 bge-m3（1024 维），Milvus 可达
 # Windows 本机可先起服务：D:\ollama-0.40.11\ollama.exe serve
@@ -34,6 +36,13 @@ uv run python -m scripts.build_knowledge   # 文档 + FAQ + 挖掘保留项 → 
 
 # ch05：祛魅热身——不引 LangGraph 的裸 ReAct 循环，零成本演示
 uv run python -m scripts.bare_agent_loop --fake
+
+# ch07：三层上下文 / 后台摘要 / 多会话
+uv run python -m eval.run_ch07_eval --case budget        # 零上游，打印 5650/3954/1695
+uv run python -m eval.run_ch07_eval --case default-20    # 默认窗口 24 轮，无压缩
+uv run python -m eval.run_ch07_eval --case demo-cascade  # 演示配置，层1降级→摘要→召回
+uv run python -m eval.run_ch07_eval --case summary-quality
+uv run python -m eval.run_ch07_eval --case sidebar-api
 
 uv run uvicorn app.main:app --reload
 ```
@@ -270,8 +279,9 @@ START → 指代消解（透传）→ 意图识别（七类）
 MCP、数据飞轮入库；转人工是前端模拟，不接真人系统。
 
 **状态与持久化**：State 一路贯穿；`thread_id = conversation_id`；检查点只在
-为空时灌 MySQL 历史，尾部残轮在下一次进入图时用 `RemoveMessage` 修掉，
-finalize 再按 `HISTORY_READ_LIMIT` 瘦身。MySQL 仍是消息审计与业务事实源。
+为空时灌 MySQL 历史，尾部残轮在下一次进入图时用 `RemoveMessage` 修掉。
+ch07 起 finalize 不再按条数瘦身（State 保留完整历史）。MySQL 仍是消息审计
+与业务事实源。
 
 ### ch05 的三个刻意的选择
 
@@ -324,13 +334,51 @@ START → 指代消解 + Query 改写（一次调用，读最近 N 条纯文本�
 - **扩写只在检索侧。** 3–5 条查询跑 hybrid 后跨查询 RRF，只回填一次、只重排
   一次；知识库仍只存一份，不在入库侧拆多份。
 
+## ch07 干了什么
+
+把 ch01 的「按 token 简单裁剪」升级成三层上下文管理：
+
+```text
+历史按 MySQL messages.id 切三段：
+  id ≤ summary_upto              已进摘要（模型只看 conversations.summary）
+  summary_upto < id ≤ layer1_from 层 2：用户原话 + 客服前 40 字 + 工具结果一行
+  id > layer1_from               层 1：原文，一个字不压
+
+层 1 超预算 → 按完整轮次降级到层 2（只挪 layer1_from，不搬正文）
+层 2 截短后超预算 → 后台摘要任务压成新的一段
+   → 插 conversation_summaries + 追 conversations.summary + 推 summary_upto
+```
+
+| # | 功能 | 实现 | 验收 |
+|---|---|---|---|
+| 1 | 三层历史 + 两个锚点 | `app/context/layers.py`、`conversations` 两列 | 演示配置 38 轮真实对话触发降级/摘要 ✅ |
+| 2 | 后台异步摘要 | `app/context/summary.py`、`app/prompts/summary.py` | 慢模型 `trigger` 立即返回；失败不挪锚点 ✅ |
+| 3 | 从窗口倒推预算 | `app/context/budget.py` | 演示配置 5650 / 3954 / 1695 ✅ |
+| 4 | 静态 System + 摘要/证据合并消息 | `app/context/assembly.py`、`app/agent/react.py` | System 不随证据/订单变化 ✅ |
+| 5 | `model_ctx` / `history_ctx` | `app/context/observability.py`、`log/app.log` | 日志可 grep 到每轮实际上下文 ✅ |
+| 6 | 多会话侧栏 | `static/index.html`、`app/routers/conversations.py` | DOM 桩 + Edge(Chromium) 截图；列表/历史/越权 ✅ |
+
+**本章刻意没做**：语义检索捞历史、主题重要度抽关键事实、跨会话长期记忆、
+用户画像；这三层里的后两层按需再上。
+
+**三个刻意的选择**：
+
+- **锚点用 MySQL `messages.id`，模型视图历史从 `messages` 读。** 新生成的
+  assistant/tool 消息在调模型时还没有自增 id；直接读库最干净。每轮开头用
+  写队列屏障等上一轮落库，State 仍保留完整历史/检查点。
+- **Stop 掉 finalize 的 40 条瘦身。** 需求要求 State 保留完整历史；代价是
+  SQLite 检查点随会话增长，本章接受。
+- **System 静态、摘要+证据合成一条挂在当前 user 之后。** 上游模板会把所有
+  system 上提合并；System 每轮变化会让工具定义落到可变内容之后，前缀缓存
+  整段作废。
+
 ## 实测结果
 
 单测不打真实上游，评估打真实上游，两者分开。
 
 | 验证 | 命令 | 结果 |
 |---|---|---|
-| 单测 | `uv run pytest -q` | **473 passed**（不打上游、不打真库） |
+| 单测 | `uv run pytest -q` | **579 passed**（不打上游、不打真库） |
 | 提取准确率 | `uv run python -m eval.run_extraction_eval` | `order_id` 10/10、`issue_type` 10/10（通过线 90%） |
 | System Prompt 硬边界 | `uv run python -m eval.run_prompt_probe` | 6 条探针；关键词断言要人复核，模型偶尔会在「不绑工具」那条编造物流 |
 | 验收 1 + 2 | `uv run python -m eval.run_chat_eval` | 20 chunk 流式到达（首 token 0.84s）；第二轮承接第一轮话题 |
@@ -340,6 +388,12 @@ START → 指代消解 + Query 改写（一次调用，读最近 N 条纯文本�
 | **ch06 意图标注集** | `uv run python -m eval.run_ch06_eval --case intent` | 42 条：解析率 100%、准确率 **97.6%**、unseen 97.0%、其他类全对 |
 | **ch06 五条验收** | `uv run python -m eval.run_ch06_eval` | **五条全过**：多轮物流→退款→物流、这个能退吗、选择器续跑、退款表单；真上游 + 真库 + 真 Milvus |
 | ch06 ch05 兼容回归 | `run_tool_eval` / `run_rag_eval --case e2e` | 三条工具链全过；「邮费是多少」仍命中 99/10 |
+| **ch07 预算** | `uv run python -m eval.run_ch07_eval --case budget` | history 5650 / layer1 3954 / layer2 1695 ✅ |
+| **ch07 默认 20+ 轮** | `uv run python -m eval.run_ch07_eval --case default-20` | 24 轮全 200；无 `layer1_demote` / `summary trigger` / `context_hard_trim` ✅ |
+| **ch07 演示级联** | `uv run python -m eval.run_ch07_eval --case demo-cascade` | 38 轮：层 1 降级 → 摘要触发/落库 → 召回答出订单 1001 ✅ |
+| **ch07 摘要质量** | `uv run python -m eval.run_ch07_eval --case summary-quality` | 4/4 标注样例通过；无编造、寒暄不残留 ✅ |
+| **ch07 侧栏接口** | `uv run python -m eval.run_ch07_eval --case sidebar-api` | 列表新在前、preview 正确、历史正序、越权 404 ✅ |
+| **ch07 非阻塞** | `uv run python -m eval.run_ch07_eval --case nonblocking` | 慢模型下 trigger <0.5s 返回；超时不落库 ✅ |
 | ch05 祛魅裸循环 | `uv run python -m scripts.bare_agent_loop --fake` | `第 1 步 query_order → 第 2 步 query_logistics → 收敛` |
 | ch03 中断续做 | `uv run python -m eval.run_rag_eval --case resume` | 1 done + 2 pending → 重跑 3 done |
 | ch04 四策略检索 | `uv run python -m eval.run_rag_bench --case retrieval` | MRR@10：dense 0.805 / bm25 0.757 / **hybrid 0.822** / hybrid_rerank 0.786；hybrid 综合最优 |
@@ -400,31 +454,35 @@ curl -X POST localhost:8000/api/extract -H 'Content-Type: application/json' \
 app/
   config.py        配置唯一来源（pydantic-settings）
   db.py            全仓库唯一的建引擎处 + Base + get_session
-  models.py        八张表的 ORM 映射（含 knowledge_chunks / qa_extraction_staging /
-                   low_confidence_questions / faith_cases）
-  repositories/    conversations / messages / faq / tickets / knowledge /
+  models.py        九张表的 ORM 映射（含 knowledge_chunks / qa_extraction_staging /
+                   low_confidence_questions / faith_cases / conversation_summaries）
+  repositories/    conversations / messages / summaries / faq / tickets / knowledge /
                    low_confidence / faith_cases
+  context/         ch07 三层上下文：tokens / budget / layers / assembly /
+                   summary / observability
   tools/           五个工具 + 执行器（重试、超时、not_found、refused）
   rag/             chunker / embedding / vector_store / build / mining /
                    query_understanding / retrieval / reranker / evidence / gate /
                    low_confidence / lifecycle
   write_queue.py   响应开始后的写入队列
   llm.py           模型工厂：配置 → 一个 OpenAI 协议客户端
-  memory.py        会话存储 + token 预算裁剪
+  memory.py        会话映射 + 消息行还原（裁剪在 app/context）
   schemas.py       请求体与提取结果模型
   agent/           ch05/ch06 LangGraph：state / graph / nodes / react / streaming /
                    runtime / understanding（指代消解）
-  prompts/         客服 / 提取 / 挖掘 / 意图 / 固定话术 / 指代 / 扩写 / 退款 Prompt
-  routers/         chat.py（SSE 转发）、actions.py（建工单 / 退款）、extract.py
+  prompts/         客服 / 提取 / 挖掘 / 意图 / 固定话术 / 指代 / 扩写 / 退款 / 摘要 Prompt
+  routers/         chat.py（SSE 转发）、actions.py（建工单 / 退款）、extract.py、
+                   conversations.py（侧栏列表 / 历史）
   main.py          只做装配
 knowledge/          9 篇 Markdown 知识文档（切块前原文，73 个 chunk）
 scripts/            build_knowledge / mine_qa / bare_agent_loop / 连通性 smoke
-sql/                建表与种子数据（教程版本 DDL）
-eval/               40 题评估集 + ch06 意图标注集 + 真实服务验收脚本
-tests/              473 个单测，不打上游、不打真库
-static/index.html   单文件聊天页（引用 + 反馈 + 双动作 + 订单卡片 + 退款表单）
+sql/                建表与种子数据（教程版本 DDL；ch07 两个文件要手动 apply）
+eval/               40 题评估集 + ch06 意图标注集 + ch07 摘要样例 + 真实服务验收脚本
+tests/              579 个单测，不打上游、不打真库
+static/index.html   单文件聊天页（侧栏 + 引用 + 反馈 + 双动作 + 订单卡片 + 退款表单）
 data/               本地 LangGraph 检查点（.gitignore，不进 git）
-dev-notes/          ch01.md ~ ch06.md，逐阶段开发留痕（含翻车与返工）
+log/                运行期 app.log（.gitignore，不进 git）
+dev-notes/          ch01.md ~ ch07.md，逐阶段开发留痕（含翻车与返工）
 docs/superpowers/   各章的 spec 与实施计划
 ```
 
@@ -438,7 +496,7 @@ docs/superpowers/   各章的 spec 与实施计划
 - **当前轮的用户消息不参与裁剪**：它是「请求本身」，不是可权衡的历史。裁剪只能删历史。
 - **会话两道上限**（`MAX_SESSIONS` / `SESSION_TTL_SECONDS`）：分别管「调用方不停传
   new session_id」和「会话建了再也不回来」。ch01 的 `SESSION_MAX_TURNS` 已随落库退场——
-  历史在 `messages` 表里，读取由 `HISTORY_READ_LIMIT` 在 SQL 侧限死。
+  历史在 `messages` 表里，读取由 `CONVERSATION_HISTORY_LIMIT` 在 SQL 侧限死。
 - **`LLM_EXTRA_BODY` 是厂商私有参数的逃生口**：DeepSeek V4 默认开 thinking，
   首 token 要 5 秒，且思维链走 `reasoning_content` 字段会被 LangChain 丢掉——用户纯等 5 秒黑屏。
   留空则请求体是纯 OpenAI 协议，这是换上游最安全的默认值。
@@ -477,11 +535,32 @@ docs/superpowers/   各章的 spec 与实施计划
 - **Mock 订单与物流共用时间线**：下单日早于第一条轨迹，已签收时 `signed_at`
   等于最后一条轨迹日期；退款端点还会校验订单归属（用户订单列表或当前会话
   的 `refund_order`），并按「同会话 + 同订单 + 同原因」返回已有工单号。
+- **ch07 锚点用 MySQL `messages.id`，模型视图历史从 `messages` 读**：当前轮
+  新消息还没有自增 id；每轮开头用写队列屏障等上一轮落库，State 仍保留完整
+  历史/检查点。`layer1_from` 是排他边界（`id > layer1_from` 才是层 1）。
+- **ch07 停止 finalize 的检查点瘦身**：需求要 State 保留完整历史；代价是
+  SQLite 随会话增长，本章接受。
+- **摘要 append-only、不合并旧段**：一段一行追加到 `conversation_summaries`；
+  旧段只作为 `conversations.summary` 背景给模型看，不参与新摘要生成，避免同一
+  事实被反复有损压缩。
+- **System 静态，摘要+证据+订单合成一条 HumanMessage 挂在当前 user 之后**：
+  上游模板会把所有 system 上提；System 每轮变化会让工具定义落到可变内容之后，
+  前缀缓存整段作废。
+- **预算常量与中文 token 口径一起校准**：`CONTEXT_SYSTEM_RESERVE_TOKENS=3094`
+  是默认 Prompt + 工具集的校准值；只改估算比例或只改常量，净效果会反向。
+  改 Prompt/工具集要重跑 `tests/test_context_budget.py` 与 `demo-cascade`。
+- **工具结果执行时按 `TOOL_RESULT_MAX_TOKENS` 截断**：State、MySQL、模型视图
+  三处一致；代价是审计里也看不到尾部。
+- **侧栏历史只还原 user/assistant 正文**：引用快照/工具徽章/反馈是当轮瞬时
+  UI，未落库；不伪造历史。
 
-## 后续章节明确不做（ch07+）
+## 后续章节明确不做（ch08+）
 
-Langfuse / 可观测平台、跨会话记忆、真实退款状态机与审核打款、MCP 接入、
-数据飞轮入库、鉴权与限流、意图/指代的进一步调优。
+Langfuse / 可观测平台、跨会话记忆、用户画像、真实退款状态机与审核打款、
+MCP 接入、数据飞轮入库、鉴权与限流、意图/指代的进一步调优。
+
+ch07 明确不做：语义检索捞历史、主题重要度抽关键事实（滑窗 + 摘要够用，
+另外两层按需再上）、跨会话长期记忆、用户画像。
 
 架构不得阻碍它们——依赖单向，`routers/` 不被下层 import，后续章节的层能直接插进来。
 
@@ -495,12 +574,14 @@ Langfuse / 可观测平台、跨会话记忆、真实退款状态机与审核打
 | `docs/superpowers/specs/2026-10-29-…-hybrid-rerank-design.md` | ch04 的 spec，**ch04 冲突时以它为准** |
 | `docs/superpowers/specs/2026-11-20-…-langgraph-workflow-design.md` | ch05 的 spec，**ch05 冲突时以它为准** |
 | `docs/superpowers/specs/2026-11-26-…-intent-routing-design.md` | ch06 的 spec，**ch06 冲突时以它为准** |
+| `docs/superpowers/specs/2026-12-05-ch07-context-management-design.md` | ch07 的 spec，**ch07 冲突时以它为准** |
 | `docs/superpowers/plans/2026-10-10-…-pure-conversation.md` | ch01：9 个任务的实施计划 |
 | `docs/superpowers/plans/2026-10-14-…-function-calling.md` | ch02：12 个任务的实施计划 |
 | `docs/superpowers/plans/2026-10-23-…-rag.md` | ch03：15 个任务的实施计划 |
 | `docs/superpowers/plans/2026-10-29-…-hybrid-rerank.md` | ch04：20 个任务的实施计划 |
 | `docs/superpowers/plans/2026-11-20-…-langgraph-workflow.md` | ch05：12 个任务的实施计划 |
 | `docs/superpowers/plans/2026-11-26-…-intent-routing.md` | ch06：13 个任务的实施计划 |
+| `docs/superpowers/plans/2026-12-06-ch07-context-management.md` | ch07：17 个任务的实施计划 |
 | `dev-notes/ch01.md` · `ch02.md` · `ch03.md` · `ch04.md` · `ch05.md` · `ch06.md` | 开发过程留痕：关键原话、裁定、翻车与返工 |
 | `eval/reports/2026-11-18-ch04-rag.md` | 四策略检索、生成质量与负例拒答的验收报告（11-11 / 11-17 为历史中间报告） |
 | `CLAUDE.md` | 给 Claude Code 的工作约定 |
