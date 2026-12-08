@@ -26,15 +26,15 @@ from sqlalchemy.ext.asyncio import (
     async_sessionmaker,
     create_async_engine,
 )
-from sqlalchemy.pool import StaticPool
 
 from app.agent.graph import build_graph
 from app.db import Base, get_session
 from app.llm import get_chat_model
+from app.config import settings
 from app.main import app
 from app.memory import SessionStore, get_session_store, rows_to_langchain
 from app.models import Conversation, Message
-from app.repositories.messages import list_after
+from app.repositories.messages import list_recent_after
 from app.routers.chat import get_write_queue
 from app.write_queue import WriteQueue
 from tests.agent_fakes import AlwaysAnswerModel, make_deps
@@ -203,15 +203,20 @@ def store():
     return SessionStore(max_sessions=1000, ttl_seconds=3600)
 
 
-# ── SQLite 内存库（只用于单测，真库的表由 sql/01_schema.sql 建好）──
-# :memory: 必须配 StaticPool：默认池子每开一条新连接就是一个全新的空库，
-# 建完表换条连接就找不到表。StaticPool 让所有 session 共享同一条连接、
-# 同一个内存库。生产代码永不建表——create_all 只出现在这个夹具里。
+# ── SQLite 测试库（只用于单测，真库的表由 sql/01_schema.sql 建好）──
+# 用**每用例一个文件**而不是 :memory:+StaticPool：ch07 的写队列 worker 和
+# 请求 session 会并发写/读，共享同一条 SQLite 连接时事务会互相踩，生产
+# MySQL 是分开的连接。文件库让它们各拿各的连接，行为更接近生产。
+# 生产代码永不建表——create_all 只出现在这个夹具里。
 
 
 @pytest_asyncio.fixture
-async def sqlite_engine() -> AsyncEngine:
-    engine = create_async_engine("sqlite+aiosqlite:///:memory:", poolclass=StaticPool)
+async def sqlite_engine(tmp_path) -> AsyncEngine:
+    db_path = (tmp_path / "test.sqlite").as_posix()
+    engine = create_async_engine(
+        f"sqlite+aiosqlite:///{db_path}",
+        connect_args={"timeout": 10},
+    )
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
     yield engine
@@ -310,11 +315,12 @@ async def _wired_client(store, sqlite_session_factory, write_queue):
             conversation_id, summary_upto, layer1_from, before_id
         ):
             async with sqlite_session_factory() as history_session:
-                rows = await list_after(
+                rows = await list_recent_after(
                     history_session,
                     conversation_id,
                     after_id=summary_upto,
                     before_id=before_id,
+                    limit=settings.conversation_history_limit,
                 )
             return rows_to_langchain(rows)
 

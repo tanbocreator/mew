@@ -36,8 +36,8 @@ from app.repositories.conversations import (
 from app.repositories.messages import (
     MessageRow,
     append_many,
-    list_after,
     list_for_conversation,
+    list_recent_after,
 )
 from app.schemas import ChatRequest
 from app.write_queue import WriteQueue
@@ -104,6 +104,15 @@ async def _turn_dep(
             logger.warning(
                 "写队列屏障未完成：conversation=%s", conversation_id
             )
+            # 继续写本轮 user 会让上一轮的行拿到更大的 id，历史按 id 分组
+            # 会把旧答案错配到新问题；宁可让客户端稍后重试。
+            raise HTTPException(
+                status_code=503, detail="消息写入繁忙，请稍后重试"
+            )
+
+        # 结束屏障前的读事务：MySQL REPEATABLE READ 下，不 commit 就看不到
+        # 屏障期间摘要任务提交的投影/锚点。
+        await session.commit()
 
         # 屏障后重读：摘要任务可能刚推进了锚点/投影。
         conv = await get_for_user(session, conversation_id, req.user_id)
@@ -111,10 +120,11 @@ async def _turn_dep(
             raise HTTPException(status_code=404, detail="会话不存在")
         summary_text = conv.summary or ""
 
-        rows = await list_after(
+        rows = await list_recent_after(
             session,
             conversation_id,
             after_id=conv.summary_upto_msg_id,
+            limit=settings.conversation_history_limit,
         )
         history_messages = rows_to_langchain(rows)
         history_text, history_count = render_history_window(

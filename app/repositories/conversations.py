@@ -58,10 +58,14 @@ async def get_for_user(
 ) -> Conversation | None:
     """按 id + 归属查会话；不匹配一律 None（路由层翻成 404）。"""
     return await session.scalar(
-        select(Conversation).where(
+        select(Conversation)
+        .where(
             Conversation.id == conversation_id,
             Conversation.user_id == user_id,
         )
+        # 路由会在写队列屏障后重读，期待看到屏障期间摘要任务提交的投影/
+        # 锚点；SQLAlchemy 默认不刷新身份映射里的旧对象，必须显式覆盖。
+        .execution_options(populate_existing=True)
     )
 
 

@@ -77,6 +77,38 @@ def _ai_message(calls: list[tuple[str, str]]) -> AIMessage:
 
 
 @pytest.mark.asyncio
+async def test_large_initial_context_does_not_consume_loop_budget():
+    """ch07 默认历史预算 60k；12k 的 AGENT_TOKEN_BUDGET 只能算循环增量。"""
+    history = []
+    for index in range(120):
+        history.append(
+            HumanMessage("长" * 50, additional_kwargs={"db_id": index * 2 + 1})
+        )
+        history.append(
+            AIMessage("答" * 50, additional_kwargs={"db_id": index * 2 + 2})
+        )
+
+    async def load_history(*args):
+        return history
+
+    model = ScriptedChatModel(
+        [
+            call_chunks(("query_order", '{"order_id": "1001"}', "c1")),
+            text_chunks("工具查到的答案"),
+        ]
+    )
+
+    result = await run_react_loop(
+        make_deps(model=model, load_history=load_history),
+        _state(),
+        lambda event: None,
+    )
+
+    assert result["reply"] == "工具查到的答案"
+    assert result["agent_steps"] == 2
+
+
+@pytest.mark.asyncio
 async def test_agent_uses_assembly_order_and_logs_model_ctx(caplog):
     async def load_history(*args):
         return [

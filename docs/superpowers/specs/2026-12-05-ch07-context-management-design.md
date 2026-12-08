@@ -114,7 +114,8 @@ _turn_dep（响应开始前）
   1 定会话：显式 conversation_id（校验归属）或 session→conversation 映射
   2 await write_queue.wait_writes(timeout=WRITE_BARRIER_TIMEOUT_SECONDS)
   3 读 conversations：summary / summary_upto_msg_id / layer1_from_msg_id
-  4 读 messages：id > summary_upto 的行（限制 CONVERSATION_HISTORY_LIMIT）
+  4 读 messages：id > summary_upto 的**最近 N 条**（尾部，
+    N=CONVERSATION_HISTORY_LIMIT）
   5 算预算；预算不足 / 当前 user 超 MAX_USER_INPUT_TOKENS → 400
   6 分层规划：层 1 超预算 → 降级一批；层 2 超预算 → 触发后台摘要
   7 打 history_ctx 日志
@@ -425,6 +426,8 @@ layer2     = int(5650 × 0.3) = 1695
 
 `app/repositories/summaries.py::append_and_advance`：
 
+- 若现有 `summary_upto_msg_id` 已 ≥ 本次 `upto_msg_id`，说明区间已被覆盖：
+  直接拒绝（ValueError），不追加重复段；
 - 事务内取 `max(seq)+1`；
 - 插 `conversation_summaries(conversation_id, seq, from_msg_id, upto_msg_id, content)`；
 - 读 `conversations` 行，`summary = 旧投影 + "\n第{seq}段：{content}"`
@@ -460,9 +463,14 @@ render_system_message().content + "\n\n" + AGENT_ADDENDUM.format(max_steps=...)
 由 `deps.load_history(conversation_id, summary_upto, layer1_from, before_id=current_user_msg_id)`
 从 `messages` 读行并转消息：
 
+- `load_history` 取 `after_id < id < before_id` 的**最近 N 条**
+  （N=`CONVERSATION_HISTORY_LIMIT`），避免摘要长期失败时把整段历史读进内存。
 - 层 2：按 §7.3 截短。
 - 层 1：原文；工具结果已在执行时按 `TOOL_RESULT_MAX_TOKENS` 截断。
 - 当前 user：`state["messages"][-1]`（本轮输入的 HumanMessage）。
+- `AGENT_TOKEN_BUDGET` 比较的是 `used - initial_used`（ReAct 循环新增量），
+  不是整个上下文的绝对值——ch07 的历史预算远大于 12k，拿绝对值和 12k 比
+  会把所有用工具的业务轮打成预算兜底。
 - 历史加载失败：降级为「State 历史尾部 + 新估算器从尾部裁剪」并打
   `history_fallback` warning，不让整轮直接失败。
 
@@ -558,8 +566,12 @@ current_user_msg_id: int | None
 - 队列元素增加内部 `_Barrier(asyncio.Event)`；worker 遇到它只 `set()`。
 - `async def wait_writes(timeout: float) -> bool`：同步 `put_nowait` 一个
   barrier，等 event；超时/队列满返回 False 并 warning。
-- `_turn_dep` 在读历史前调用；失败只 warning 继续（读到的历史可能缺上一轮
-  最后一条，State 仍完整）。
+- `_turn_dep` 在读历史前调用；**失败返 503**（收尾评审修正：继续写本轮
+  user 会让上一轮迟到的行拿到更大 id，按 id 分组会把旧答案错配到新问题；
+  宁可让客户端稍后重试）。
+- 屏障成功后 `await session.commit()` 结束屏障前的读事务，再以
+  `populate_existing=True` 重读 conversation，保证看到屏障期间摘要任务
+  提交的投影/锚点。
 - 注释写明：保证的是**已入队**的写入；同会话并发两轮不在保证范围。
 
 ## 11. 早期节点：history_ctx、指代消解、意图
@@ -790,7 +802,7 @@ messages:
 | `WRITE_BARRIER_TIMEOUT_SECONDS` | `2` | 写队列屏障超时 |
 | `LOG_FILE` | `log/app.log` | 空 = 不写文件 |
 | `CONVERSATION_LIST_LIMIT` | `50` | 侧栏最多返回多少会话 |
-| `CONVERSATION_HISTORY_LIMIT` | `500` | 历史接口/种子最多读多少条 |
+| `CONVERSATION_HISTORY_LIMIT` | `500` | 在线上下文/历史接口/种子最多读多少条（尾部） |
 
 配置命名说明：
 
@@ -864,7 +876,7 @@ models；`routers/` 不被下层 import；`main.py` 只装配。
 | 当前 user 超 `MAX_USER_INPUT_TOKENS` | 400，提示缩短后重试 |
 | 检查点读取失败 | 503（沿用 ch05） |
 | DB 故障（读历史/写 user/更新锚点） | 503 |
-| 写队列屏障超时 | warning 继续；历史可能缺上一轮最后一条，State 仍完整 |
+| 写队列屏障超时/队列满 | 503「消息写入繁忙」；不写本轮 user（收尾评审修正，防旧行错配新问题） |
 | 历史加载失败（Agent） | 降级到 State 尾部 + 新估算器裁剪；打 `history_fallback` |
 | 摘要模型失败/超时/空 | `summary fail`，不插行、不挪锚点；下轮重试 |
 | 摘要任务在飞 | `summary skip reason=inflight` |
@@ -887,18 +899,24 @@ models；`routers/` 不被下层 import；`main.py` 只装配。
 - **assembly**：顺序固定；System 不随证据/订单变化；摘要/证据合并消息是
   HumanMessage 且在 user 之后；层 2 规则；硬溢出兜底。
 - **summary**：慢假模型下非阻塞；成功原子更新行/投影/锚点；失败不挪锚点；
-  inflight skip；长度截断；`caplog` 断言生命周期关键词。
+  inflight skip；长度截断；`append_and_advance` 拒绝已覆盖区间；
+  `caplog` 断言生命周期关键词。
 - **repositories**：`append_and_advance` 原子性；`list_for_user` 的
-  preview/summarized/排序；`get_for_user`；`list_after` 边界。
+  preview/summarized/排序；`get_for_user` 在另一 session 提交后能刷新；
+  `list_after` / `list_recent_after` 边界与尾部语义；`touch` 时间递增。
 - **router**：`conversation_id` 续聊/越权 404；预算 400；用户输入 400；
+  屏障失败 503 且不写 user；屏障期间提交的摘要能在重读中看到；
   `done` 带 conversation_id；首个 user 落库 id 传给 State。
+- **agent**：大初始上下文（>12k）不会把 `AGENT_TOKEN_BUDGET` 提前耗尽；
+  `used - initial_used` 只算循环增量；工具截断。
 - **early nodes**：coref 吃摘要+滑窗、grounding 含摘要；intent 吃同一份
   历史、schema 不变、失败 fail-open。
 - **logging**：`history_ctx` / `model_ctx` 内容与条数；启动预算日志。
 - **frontend DOM**：侧栏加载、切换回载、新对话、加载失败静默。
 
-现有 473 条单测中涉及 `build_context`、`finalize_log` 瘦身、Agent 裁剪、
-`classify_intent` 签名、`done` payload 的用例要同步改；不保留旧行为。
+现有单测（收尾后 587 条）中涉及 `build_context`、`finalize_log` 瘦身、
+Agent 裁剪、`classify_intent` 签名、`done` payload 的用例已同步改；
+不保留旧行为。
 
 ### 16.2 真实评估（真上游 + 真库 + 真 HTTP）
 

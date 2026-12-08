@@ -248,6 +248,10 @@ async def run_react_loop(
     steps = 0
     tool_calls = 0
     used = estimate_messages_tokens(work)
+    # AGENT_TOKEN_BUDGET 是「这一轮循环新增多少」的预算，不是整个上下文
+    # 的绝对上限。ch07 把历史预算提到 60k 后，拿绝对 used 比 12k 会把所有
+    # 用工具的轮直接打成预算兜底；增量才是循环真正的消耗。
+    initial_used = used
 
     for step in range(1, steps_limit + 1):
         steps = step
@@ -338,7 +342,7 @@ async def run_react_loop(
                     emit({"type": "tool_trace", "rows": rows})
 
                 used = estimate_messages_tokens(work)
-                if used > budget:
+                if used - initial_used > budget:
                     return _budget_result(
                         produced, actions, steps, tool_calls, used, emit
                     )
@@ -429,7 +433,7 @@ async def run_react_loop(
             artifacts.citations = []
 
         used = estimate_messages_tokens(work)
-        if used > budget:
+        if used - initial_used > budget:
             return _budget_result(
                 produced, actions, steps, tool_calls, used, emit
             )

@@ -17,7 +17,11 @@ from fastapi.staticfiles import StaticFiles
 
 from app.agent.runtime import agent_runtime
 from app.config import settings
-from app.context.budget import ContextBudgetError, compute_budget
+from app.context.budget import (
+    ContextBudgetError,
+    compute_budget,
+    estimate_static_prompt_tokens,
+)
 from app.context.observability import log_budget
 from app.context.summary import SummaryTaskManager
 from app.db import async_session_factory, engine
@@ -52,6 +56,21 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         logger.error("上下文预算不足：%s", exc)
     else:
         log_budget(base_budget)
+        actual_static = estimate_static_prompt_tokens(
+            settings.agent_max_steps
+        )
+        logger.info(
+            "context_budget.actual static_estimate=%d reserve=%d",
+            actual_static,
+            settings.context_system_reserve_tokens,
+        )
+        if actual_static > settings.context_system_reserve_tokens:
+            logger.warning(
+                "静态 System + 工具定义估算 %d 超过预留 %d；"
+                "请重跑预算校准",
+                actual_static,
+                settings.context_system_reserve_tokens,
+            )
         if base_budget.layer1_budget < settings.context_turn_tokens:
             logger.warning(
                 "上下文预算不足：层1 连一轮稳态（%d token）都装不下",

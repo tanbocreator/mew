@@ -44,6 +44,15 @@ async def append_and_advance(
     conv = await session.get(Conversation, conversation_id)
     if conv is None:
         raise ValueError(f"会话 {conversation_id} 不存在，无法追加摘要")
+    if (
+        conv.summary_upto_msg_id is not None
+        and upto_msg_id <= conv.summary_upto_msg_id
+    ):
+        # 迟到的重复触发：这段区间已经被覆盖，再追加会重复事实。
+        raise ValueError(
+            f"摘要区间 {from_msg_id}..{upto_msg_id} 已被覆盖"
+            f"（当前到 {conv.summary_upto_msg_id}）"
+        )
 
     try:
         current_max = await session.scalar(

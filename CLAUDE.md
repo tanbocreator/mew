@@ -62,7 +62,7 @@ SSH。不要设置带空格的 `GIT_SSH_COMMAND`（本机 Git 会段错误），
 uv sync                                  # 装依赖（Python 3.12，uv 非打包布局）
 uv run uvicorn app.main:app --reload     # 起服务；聊天页在 http://localhost:8000/
 
-uv run pytest -q                         # 全部单测，579 个，不碰真实上游、不碰真库
+uv run pytest -q                         # 全部单测，587 个，不碰真实上游、不碰真库
 uv run pytest tests/test_db.py -q        # 单个文件
 uv run pytest 'tests/test_db.py::test_name' -q   # 单条用例
 
@@ -112,7 +112,7 @@ uv run python -m eval.run_ch07_eval --case sidebar-api
 uv run python -m eval.run_ch07_eval --case nonblocking
 
 # 完整验收前确保 Ollama 在跑（本机：D:\ollama-0.40.11\ollama.exe serve）
-uv run python -m <任何脚本>                 # ⚠️ 一律用 -m，见下「二十九个坑」
+uv run python -m <任何脚本>                 # ⚠️ 一律用 -m，见下「三十个坑」
 ```
 
 **建库灌数据**（库在 Docker @192.168.172.130，口令只在本机 `.env`）：
@@ -578,9 +578,9 @@ current_user_msg_id`；`finalize_log` 不再瘦身。`done` 带 `conversation_id
 | `eval.run_ch07_eval --case summary-quality` | 4 条标注摘要：事实命中、无编造、寒暄不残留 |
 | `eval.run_ch07_eval --case sidebar-api` | 侧栏列表新在前、历史正序、越权 404 |
 | `eval.run_ch07_eval --case nonblocking` | 慢模型下 trigger 立即返回；超时不落库 |
-| `uv run pytest -q` | 579 个单测，不打上游、不打真库 |
+| `uv run pytest -q` | 587 个单测，不打上游、不打真库 |
 
-## 二十九个坑（都已踩过一次，别再踩）
+## 三十个坑（都已踩过一次，别再踩）
 
 1. **`fastapi.sse` 的两种用法只有一种对。**
    必须用装饰器形式 `@router.post(..., response_class=EventSourceResponse)` + async generator
@@ -647,7 +647,9 @@ current_user_msg_id`；`finalize_log` 不再瘦身。`done` 带 `conversation_id
     的 chunk 是 `{"type": "...", "data": ...}`。** `custom` 的 `data` 是节点
     `get_stream_writer()` 推的事件；`updates` 的 `data` 是 `{node: update}`。
     非图环境里 `get_stream_writer()` 不能假设可用，必须 no-op 兜底。
-16. **检查点三条铁律：空才灌历史、尾部残轮先修、按条数瘦身。**
+16. **检查点三条铁律：空才灌历史、尾部残轮先修、ch07 起不再按条数瘦身。**
+    State 保留完整历史；旧的 `HISTORY_READ_LIMIT=40` 瘦身已退役。代价是
+    SQLite 随会话增长，本章接受。
     每轮都灌 MySQL 历史会让消息翻倍；进程死在工具执行后会留下悬空
     `tool_call`，下一轮喂上游是协议违规；不瘦身则 SQLite 文件随会话无限长。
     `thread_id` 用 `conversation_id`，不要用 `session_id`（重启即换）。
@@ -686,9 +688,12 @@ current_user_msg_id`；`finalize_log` 不再瘦身。`done` 带 `conversation_id
     并发双提交仍需唯一键，本章只保证顺序重复不重复建单。
 
 25. **写队列屏障只保证「已入队」的写入。** 每轮读 `messages` 前
-    `wait_writes` 等上一轮落库；超时只 warning。它看不见还没入队的并发轮次，
-    所以同会话并发两轮不在本章保证范围。摘要任务要写库，lifespan 必须
-    「队列 drain → 摘要 drain → 关 RAG/检查点 → dispose」，不能反。
+    `wait_writes` 等上一轮落库；**超时/队列满返 503**，不再 warning 继续
+    （继续会让上一轮迟到的行拿到更大 id，历史按 id 分组把旧答案错配到新
+    问题）。屏障成功后要 `session.commit()` + `populate_existing` 重读
+    conversation，否则看不到屏障期间摘要任务提交的投影/锚点。它看不见还
+    没入队的并发轮次，所以同会话并发两轮不在本章保证范围。摘要任务要写库，
+    lifespan 必须「队列 drain → 摘要 drain → 关 RAG/检查点 → dispose」，不能反。
 
 26. **`layer1_from_msg_id` 是排他边界。** `id > layer1_from` 才是层 1；
     `summary_upto < id <= layer1_from` 是层 2。锚点是 MySQL `messages.id`
@@ -710,6 +715,11 @@ current_user_msg_id`；`finalize_log` 不再瘦身。`done` 带 `conversation_id
     到 3954；本章用 38 轮带口语补充的剧本才触发层 1 降级、层 2 摘要。若
     RAG/Ollama 当前不可用，知识类问题会走「知识库暂时不可用」兜底；召回
     问题要带订单号走业务出口，否则验的是 RAG 故障而不是摘要。
+
+30. **`AGENT_TOKEN_BUDGET` 只算 ReAct 循环增量，不算初始上下文。**
+    ch07 默认历史预算 60k；拿整个 `work` 的绝对 token 和 12k 比，会让所有
+    用工具的订单/物流/退款轮直接走 `AGENT_BUDGET_REPLY`（转人工兜底）。
+    比较 `used - initial_used`；评估要断言回复不是该兜底话术。
 
 ## 测试约定
 
@@ -794,6 +804,10 @@ current_user_msg_id`；`finalize_log` 不再瘦身。`done` 带 `conversation_id
 | **工具结果执行时截断，State/MySQL/视图一致** | 防止单条工具结果撑爆层 1；代价是审计也看不到尾部 |
 | **侧栏历史只还原 user/assistant 正文** | 引用/工具徽章/反馈是当轮瞬时 UI，未落库；不伪造历史 |
 | **多会话续聊用显式 `conversation_id`** | SessionStore 重启就丢；显式 id 让刷新/重启后仍能接旧会话，归属校验防越权 |
+| **屏障超时/队列满返 503，不 warning 继续** | 继续会让上一轮迟到的行拿到更大 id，历史按 id 分组把旧答案错配到新问题 |
+| **`AGENT_TOKEN_BUDGET` 只算循环增量** | ch07 历史预算 60k；拿整个上下文绝对值和 12k 比会误杀所有用工具的业务轮 |
+| **在线历史只读最近 `CONVERSATION_HISTORY_LIMIT` 条** | 摘要长期失败/在飞时防止层 2 无限增长；尾部读取不把整段历史搬进内存 |
+| **摘要区间已覆盖则拒绝追加** | 迟到的重复触发不能追加重叠段；否则投影重复事实、白耗预算 |
 
 ## 工作方式
 

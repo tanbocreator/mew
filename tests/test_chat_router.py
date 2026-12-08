@@ -98,7 +98,7 @@ async def test_db_failure_returns_503(client, monkeypatch):
     async def broken(*args, **kwargs):
         raise SQLAlchemyError("库挂了")
 
-    monkeypatch.setattr("app.routers.chat.list_after", broken)
+    monkeypatch.setattr("app.routers.chat.list_recent_after", broken)
 
     resp = await client.post("/api/chat", json=_body())
 
@@ -234,6 +234,22 @@ async def test_wait_writes_is_called(client, write_queue, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_barrier_failure_returns_503_and_writes_no_user(
+    client, write_queue, sqlite_session_factory, monkeypatch
+):
+    async def fail_wait(timeout):
+        return False
+
+    monkeypatch.setattr(write_queue, "wait_writes", fail_wait)
+
+    resp = await client.post("/api/chat", json=_body())
+
+    assert resp.status_code == 503
+    await flush(write_queue)
+    assert await message_rows(sqlite_session_factory) == []
+
+
+@pytest.mark.asyncio
 async def test_history_ctx_logs_summary_when_checkpoint_empty_but_db_has_one(
     client, sqlite_session_factory, caplog
 ):
@@ -269,6 +285,55 @@ async def test_history_ctx_is_logged_for_chitchat_turn(client, caplog):
 
     assert resp.status_code == 200
     assert "history_ctx" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_turn_dep_sees_summary_committed_during_barrier(
+    sqlite_session, sqlite_session_factory
+):
+    """屏障期间别的 session 提交了摘要，重读必须看见新投影/锚点。"""
+    async with sqlite_session_factory() as session:
+        cid = await create_conversation(session, user_id="u1")
+
+    class FakeGraph:
+        async def aget_state(self, config):
+            return SimpleNamespace(values={})
+
+    class CommitDuringBarrier:
+        async def wait_writes(self, timeout):
+            async with sqlite_session_factory() as other:
+                await append_and_advance(
+                    other,
+                    conversation_id=cid,
+                    content="屏障期间摘要",
+                    from_msg_id=1,
+                    upto_msg_id=2,
+                )
+            return True
+
+    class FakeSummary:
+        def trigger(self, **kwargs):
+            return False
+
+    store = SessionStore(max_sessions=10, ttl_seconds=60)
+    req = ChatRequest(
+        session_id="s",
+        user_id="u1",
+        message="那物流呢",
+        conversation_id=cid,
+    )
+
+    turn = await _turn_dep(
+        req,
+        session=sqlite_session,
+        store=store,
+        graph=FakeGraph(),
+        write_queue=CommitDuringBarrier(),
+        summary_manager=FakeSummary(),
+    )
+
+    assert "屏障期间摘要" in turn.history_ctx["summary"]
+    assert turn.summary_upto_msg_id == 2
 
 
 @pytest.mark.asyncio

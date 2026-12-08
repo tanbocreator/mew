@@ -152,7 +152,7 @@ def default_deps(model: BaseChatModel) -> AgentDeps:
         retrieve as rag_retrieve,
         retrieve_multi as rag_retrieve_multi,
     )
-    from app.repositories.messages import list_after
+    from app.repositories.messages import list_recent_after
 
     async def understand(
         question: str, history_ctx, *, selected_order_id: str | None = None
@@ -207,11 +207,12 @@ def default_deps(model: BaseChatModel) -> AgentDeps:
         `build_agent_context`，这里只负责把候选历史读全。
         """
         async with async_session_factory() as session:
-            rows = await list_after(
+            rows = await list_recent_after(
                 session,
                 conversation_id,
                 after_id=summary_upto_msg_id,
                 before_id=before_id,
+                limit=settings.conversation_history_limit,
             )
         return rows_to_langchain(rows)
 

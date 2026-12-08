@@ -72,6 +72,15 @@ def test_effective_rerank_top_k_falls_back(monkeypatch):
     assert effective_rerank_top_k() == 5
 
 
+def test_static_prompt_estimate_is_below_default_reserve():
+    from app.context.budget import estimate_static_prompt_tokens
+
+    actual = estimate_static_prompt_tokens(3)
+
+    assert actual > 0
+    assert actual <= settings.context_system_reserve_tokens
+
+
 def test_default_history_budget_uses_want_turns(monkeypatch):
     monkeypatch.setattr(settings, "model_context_window", 131072)
     monkeypatch.setattr(settings, "max_output_tokens", 2000)

@@ -101,6 +101,23 @@ def compute_budget(summary_text: str = "") -> ContextBudget:
     return budget
 
 
+def estimate_static_prompt_tokens(max_steps: int) -> int:
+    """估算静态 System + 工具定义的 token，供启动自检对比预留。"""
+    import json
+
+    from langchain_core.utils.function_calling import convert_to_openai_tool
+
+    from app.agent.tools import AGENT_TOOLS
+    from app.context.assembly import build_static_system
+
+    total = estimate_text_tokens(build_static_system(max_steps).content)
+    for tool in AGENT_TOOLS:
+        total += estimate_text_tokens(
+            json.dumps(convert_to_openai_tool(tool), ensure_ascii=False)
+        )
+    return total
+
+
 def format_budget_breakdown(budget: ContextBudget) -> str:
     """一行可 grep 的分解；启动日志与 400 文案共用。"""
     return (

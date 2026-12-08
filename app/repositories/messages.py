@@ -141,6 +141,32 @@ async def list_after(
     return [_to_row(m) for m in result]
 
 
+async def list_recent_after(
+    session: AsyncSession,
+    conversation_id: int,
+    *,
+    after_id: int | None,
+    before_id: int | None = None,
+    limit: int,
+) -> list[MessageRow]:
+    """返回 `after_id < id < before_id` 里**最近**的 limit 条（正序）。
+
+    在线上下文只要尾部：`ORDER BY id DESC LIMIT n` 再反转，避免摘要长期
+    在飞/失败时把整段未摘要历史读进内存。`limit<=0` 返回空。
+    """
+    if limit <= 0:
+        return []
+    stmt = select(Message).where(Message.conversation_id == conversation_id)
+    if after_id is not None:
+        stmt = stmt.where(Message.id > after_id)
+    if before_id is not None:
+        stmt = stmt.where(Message.id < before_id)
+    result = await session.scalars(
+        stmt.order_by(Message.id.desc()).limit(limit)
+    )
+    return [_to_row(m) for m in reversed(list(result))]
+
+
 async def first_user_content(
     session: AsyncSession, conversation_id: int
 ) -> str | None:

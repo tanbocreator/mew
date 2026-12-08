@@ -35,6 +35,7 @@ from app.llm import get_chat_model
 from app.main import app
 from app.models import Conversation, ConversationSummary
 from app.prompts.summary import SUMMARY_SYSTEM_PROMPT, render_summary_transcript
+from app.prompts.workflow import AGENT_BUDGET_REPLY
 from app.repositories.conversations import create_conversation
 from app.repositories.messages import list_for_conversation
 
@@ -288,6 +289,10 @@ async def case_default_20() -> None:
                         f"第 {index} 轮 200 + token + done",
                         "token" in names and names[-1] == "done",
                     )
+                    check(
+                        f"第 {index} 轮不是预算兜底",
+                        answer != AGENT_BUDGET_REPLY,
+                    )
                     if index <= 3 or index == len(DEFAULT_SCRIPT):
                         print(f"  第 {index} 轮客服：{answer[:80] or '（空）'}")
 
@@ -489,12 +494,16 @@ async def case_demo_cascade() -> None:
                     )
                     if result is None:
                         return
-                    events, _answer, new_cid = result
+                    events, answer, new_cid = result
                     cid = cid or new_cid
                     names = [name for name, _ in events]
                     check(
                         f"演示第 {index} 轮 200 + token + done",
                         "token" in names and names[-1] == "done",
+                    )
+                    check(
+                        f"演示第 {index} 轮不是预算兜底",
+                        answer != AGENT_BUDGET_REPLY,
                     )
 
                 await app.state.write_queue.wait_writes(5)

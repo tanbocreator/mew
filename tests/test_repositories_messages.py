@@ -14,6 +14,7 @@ from app.repositories.messages import (
     first_user_content,
     list_after,
     list_for_conversation,
+    list_recent_after,
     recent,
 )
 
@@ -84,6 +85,35 @@ async def test_list_for_conversation_returns_chronological_and_limited(sqlite_se
 @pytest.mark.asyncio
 async def test_list_after_unknown_conversation_returns_empty(sqlite_session):
     assert await list_after(sqlite_session, 9999, after_id=None) == []
+
+
+@pytest.mark.asyncio
+async def test_list_recent_after_returns_tail_in_chronological_order(sqlite_session):
+    cid = await create_conversation(sqlite_session, user_id="u1")
+    ids = await append_many(sqlite_session, [
+        MessageRow(cid, "user", f"第{i}条", None, None) for i in range(5)
+    ])
+
+    rows = await list_recent_after(
+        sqlite_session, cid, after_id=ids[0], limit=2
+    )
+
+    assert [row.content for row in rows] == ["第3条", "第4条"]
+    assert [row.id for row in rows] == ids[3:5]
+
+
+@pytest.mark.asyncio
+async def test_list_recent_after_respects_before_id(sqlite_session):
+    cid = await create_conversation(sqlite_session, user_id="u1")
+    ids = await append_many(sqlite_session, [
+        MessageRow(cid, "user", f"第{i}条", None, None) for i in range(5)
+    ])
+
+    rows = await list_recent_after(
+        sqlite_session, cid, after_id=None, before_id=ids[4], limit=2
+    )
+
+    assert [row.content for row in rows] == ["第2条", "第3条"]
 
 
 @pytest.mark.asyncio

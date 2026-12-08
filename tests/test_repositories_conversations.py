@@ -78,6 +78,32 @@ async def test_touch_updates_timestamp(sqlite_session):
     )
     assert after is not None
     assert before is not None
+    assert after > before
+
+
+@pytest.mark.asyncio
+async def test_get_for_user_refreshes_after_other_session_commit(
+    sqlite_session, sqlite_session_factory
+):
+    """路由在屏障后重读；身份映射不能把旧 summary/锚点又端回来。"""
+    cid = await create_conversation(sqlite_session, user_id="u1")
+    first = await get_for_user(sqlite_session, cid, "u1")
+    assert first.summary is None
+
+    async with sqlite_session_factory() as other:
+        await append_and_advance(
+            other,
+            conversation_id=cid,
+            content="屏障期间写入的摘要",
+            from_msg_id=1,
+            upto_msg_id=2,
+        )
+
+    await sqlite_session.commit()  # 模拟路由：结束屏障前的读事务
+    second = await get_for_user(sqlite_session, cid, "u1")
+
+    assert second.summary_upto_msg_id == 2
+    assert "屏障期间写入的摘要" in (second.summary or "")
 
 
 @pytest.mark.asyncio

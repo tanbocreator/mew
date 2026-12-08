@@ -139,8 +139,9 @@ class Settings(BaseSettings):
     # 检查点落本地 SQLite；MySQL 仍是消息审计与业务事实源。目录不可写
     # 直接报错，不静默退回内存——那会让「重启后状态没了」变成线上偶发。
     checkpoint_db_path: str = "data/checkpoints.sqlite"
-    # Agent 的三层停止/预算：步数、循环内累计 token（近似值）、单次输出。
-    # 单步工具数上限防止模型一次吐一长串调用把一轮拖成很多次 IO。
+    # Agent 的三层停止/预算：步数、循环内**新增** token（近似值，不含初始
+    # 上下文）、单次输出。单步工具数上限防止模型一次吐一长串调用把一轮拖成
+    # 很多次 IO。
     agent_max_steps: int = 5
     agent_token_budget: int = 12000
     agent_max_output_tokens: int = 1024

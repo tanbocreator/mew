@@ -57,6 +57,31 @@ async def test_second_append_appends_projection(sqlite_session):
 
 
 @pytest.mark.asyncio
+async def test_append_rejects_already_covered_range(sqlite_session):
+    """迟到的重复触发不能追加一段覆盖同一区间的摘要。"""
+    cid = await create_conversation(sqlite_session, user_id="u1")
+    await append_and_advance(
+        sqlite_session,
+        conversation_id=cid,
+        content="第一段",
+        from_msg_id=1,
+        upto_msg_id=20,
+    )
+
+    with pytest.raises(ValueError, match="覆盖"):
+        await append_and_advance(
+            sqlite_session,
+            conversation_id=cid,
+            content="重复段",
+            from_msg_id=1,
+            upto_msg_id=20,
+        )
+
+    rows = await list_for_conversation(sqlite_session, cid)
+    assert [row.content for row in rows] == ["第一段"]
+
+
+@pytest.mark.asyncio
 async def test_append_unknown_conversation_raises(sqlite_session):
     with pytest.raises(ValueError, match="不存在"):
         await append_and_advance(
