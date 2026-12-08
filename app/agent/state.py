@@ -79,6 +79,14 @@ class ChatState(TypedDict, total=False):
 
     # 会话
     messages: Annotated[list[AnyMessage], add_messages]
+    # ch07：路由依赖算好的上下文材料；早节点吃 history_ctx，Agent 吃锚点/预算。
+    history_ctx: dict[str, Any]
+    summary_upto_msg_id: int | None
+    layer1_from_msg_id: int | None
+    history_budget: int
+    layer1_budget: int
+    layer2_budget: int
+    current_user_msg_id: int | None
 
     # 节点产物
     resolved_query: str

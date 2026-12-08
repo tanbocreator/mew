@@ -76,6 +76,29 @@ async def test_history_is_rendered_and_sent():
 
 
 @pytest.mark.asyncio
+async def test_history_text_and_summary_are_rendered():
+    model = FakeModel(
+        QueryUnderstandingDraft(
+            resolved_query="订单 1001 能退吗",
+            order_id="1001",
+            needs_order=True,
+        )
+    )
+
+    result = await resolve_query(
+        "这个能退吗",
+        history_text="用户：订单 1001 到哪了",
+        summary="第1段：用户报过订单 1001，要求退款",
+        model=model,
+    )
+
+    text = model.messages[-1].content
+    assert "第1段：用户报过订单 1001，要求退款" in text
+    assert "用户：订单 1001 到哪了" in text
+    assert result.order_id == "1001" and result.needs_order is True
+
+
+@pytest.mark.asyncio
 async def test_history_filters_tool_messages_and_tool_calls():
     model = FakeModel(QueryUnderstandingDraft(resolved_query="能退吗"))
     history = [

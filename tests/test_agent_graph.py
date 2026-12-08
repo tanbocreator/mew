@@ -7,6 +7,7 @@ from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 from langgraph.checkpoint.memory import InMemorySaver
 
 from app.agent.graph import build_graph
+from app.agent.nodes import Nodes
 from app.agent.state import Intent
 from app.agent.understanding import QueryUnderstanding
 from app.prompts.intent import IntentClassification
@@ -85,7 +86,7 @@ async def test_knowledge_route_visits_retrieve_and_gate_then_agent():
             model=model,
             retrieve=retrieve,
             assess=assess,
-            classify_intent=lambda q: _intent(Intent.PRODUCT),
+            classify_intent=lambda q, history_ctx=None: _intent(Intent.PRODUCT),
         ),
         InMemorySaver(),
     )
@@ -131,7 +132,7 @@ async def test_weak_evidence_routes_to_fallback_without_agent():
             retrieve=lambda q, plan: _hits(),
             assess=assess,
             record_low_confidence=record,
-            classify_intent=lambda q: _intent(Intent.PRODUCT),
+            classify_intent=lambda q, history_ctx=None: _intent(Intent.PRODUCT),
         ),
         InMemorySaver(),
     )
@@ -155,7 +156,7 @@ async def test_business_route_skips_retrieval():
         make_deps(
             model=model,
             retrieve=retrieve,
-            classify_intent=lambda q: _intent(Intent.LOGISTICS),
+            classify_intent=lambda q, history_ctx=None: _intent(Intent.LOGISTICS),
         ),
         InMemorySaver(),
     )
@@ -175,7 +176,7 @@ async def test_complaint_route_returns_two_actions_without_model():
     graph = build_graph(
         make_deps(
             model=model,
-            classify_intent=lambda q: _intent(Intent.COMPLAINT),
+            classify_intent=lambda q, history_ctx=None: _intent(Intent.COMPLAINT),
         ),
         InMemorySaver(),
     )
@@ -197,7 +198,7 @@ async def test_chitchat_route_returns_fixed_reply_without_model():
     graph = build_graph(
         make_deps(
             model=model,
-            classify_intent=lambda q: _intent(Intent.CHITCHAT),
+            classify_intent=lambda q, history_ctx=None: _intent(Intent.CHITCHAT),
         ),
         InMemorySaver(),
     )
@@ -213,7 +214,7 @@ async def test_chitchat_route_returns_fixed_reply_without_model():
 async def test_unknown_intent_fail_open_routes_business():
     model = ScriptedChatModel([text_chunks("我帮您看看")])
 
-    async def broken(question: str):
+    async def broken(question: str, history_ctx=None):
         raise RuntimeError("分类器挂了")
 
     graph = build_graph(
@@ -232,7 +233,7 @@ async def test_unknown_intent_fail_open_routes_business():
 async def test_checkpoint_accumulates_two_turns():
     model = ScriptedChatModel([])
     graph = build_graph(
-        make_deps(model=model, classify_intent=lambda q: _intent(Intent.CHITCHAT)),
+        make_deps(model=model, classify_intent=lambda q, history_ctx=None: _intent(Intent.CHITCHAT)),
         InMemorySaver(),
     )
 
@@ -249,12 +250,23 @@ async def test_checkpoint_accumulates_two_turns():
 
 
 @pytest.mark.asyncio
+async def test_finalize_log_keeps_full_checkpoint():
+    """ch07：State 保留完整历史，finalize_log 不再 RemoveMessage 瘦身。"""
+    nodes = Nodes(make_deps())
+    messages = [HumanMessage(f"m{i}", id=f"m{i}") for i in range(50)]
+
+    update = await nodes.finalize_log({"messages": messages, "reply": "答"})
+
+    assert update == {"reply": "答"}
+
+
+@pytest.mark.asyncio
 async def test_dangling_tail_is_removed_before_agent():
     model = ScriptedChatModel([text_chunks("新回答")])
     graph = build_graph(
         make_deps(
             model=model,
-            classify_intent=lambda q: _intent(Intent.LOGISTICS),
+            classify_intent=lambda q, history_ctx=None: _intent(Intent.LOGISTICS),
         ),
         InMemorySaver(),
     )
@@ -296,7 +308,7 @@ async def test_refund_route_waits_for_order():
         make_deps(
             model=ScriptedChatModel([]),
             understand_query=understand,
-            classify_intent=lambda q: _intent(Intent.REFUND),
+            classify_intent=lambda q, history_ctx=None: _intent(Intent.REFUND),
         ),
         InMemorySaver(),
     )
@@ -331,7 +343,7 @@ async def test_refund_route_with_order_retrieves_policy_and_agent():
         make_deps(
             model=ScriptedChatModel([text_chunks("按退货政策，这一单可以退。")]),
             understand_query=understand,
-            classify_intent=lambda q: _intent(Intent.REFUND),
+            classify_intent=lambda q, history_ctx=None: _intent(Intent.REFUND),
             expand_queries=expand,
             retrieve_multi=retrieve_multi,
             assess=assess,
@@ -388,7 +400,7 @@ async def test_resume_turn_skips_classifier():
         make_deps(
             model=ScriptedChatModel([text_chunks("按退货政策，这一单可以退。")]),
             understand_query=understand,
-            classify_intent=lambda q: _intent(Intent.REFUND),
+            classify_intent=lambda q, history_ctx=None: _intent(Intent.REFUND),
             expand_queries=expand,
             retrieve_multi=retrieve_multi,
             assess=assess,
@@ -425,7 +437,7 @@ async def test_business_agent_does_not_emit_refund_form():
     graph = build_graph(
         make_deps(
             model=model,
-            classify_intent=lambda q: _intent(Intent.LOGISTICS),
+            classify_intent=lambda q, history_ctx=None: _intent(Intent.LOGISTICS),
         ),
         InMemorySaver(),
     )
@@ -457,7 +469,7 @@ async def test_refund_policy_without_order_skips_selector_and_form():
         make_deps(
             model=ScriptedChatModel([text_chunks("七天无理由退货。")]),
             understand_query=understand,
-            classify_intent=lambda q: _intent(Intent.REFUND),
+            classify_intent=lambda q, history_ctx=None: _intent(Intent.REFUND),
             expand_queries=expand,
             retrieve_multi=retrieve_multi,
             assess=assess,

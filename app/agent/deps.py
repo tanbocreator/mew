@@ -11,12 +11,16 @@ from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 
 from langchain_core.language_models import BaseChatModel
-from langchain_core.messages import HumanMessage, SystemMessage
+from langchain_core.messages import BaseMessage, HumanMessage, SystemMessage
 from langgraph.config import get_stream_writer
 
 from app.agent.understanding import QueryUnderstanding
 from app.config import settings
-from app.prompts.intent import INTENT_SYSTEM_PROMPT, IntentClassification
+from app.prompts.intent import (
+    INTENT_SYSTEM_PROMPT,
+    IntentClassification,
+    render_intent_input,
+)
 from app.rag.gate import EvidenceDecision
 from app.rag.query_understanding import QueryPlan
 from app.rag.retrieval import RetrievedChunk
@@ -33,7 +37,7 @@ class AgentDeps:
 
     model: BaseChatModel
     understand_query: Callable[..., Awaitable[QueryUnderstanding]]
-    classify_intent: Callable[[str], Awaitable[IntentClassification]]
+    classify_intent: Callable[[str, dict], Awaitable[IntentClassification]]
     expand_queries: Callable[
         [str, dict | None], Awaitable[list[str]]
     ]
@@ -45,6 +49,8 @@ class AgentDeps:
         [str, Sequence[RetrievedChunk]], Awaitable[EvidenceDecision]
     ]
     record_low_confidence: Callable[..., Awaitable[bool]]
+    # ch07：Agent 从 MySQL 读层 2/层 1 历史；None = 没有历史（单测默认）。
+    load_history: Callable[..., Awaitable[list[BaseMessage]]] | None = None
 
 
 def default_classify_intent(
@@ -81,10 +87,12 @@ def default_classify_intent(
         else settings.intent_escalation_timeout_seconds
     )
 
-    async def classify(question: str) -> IntentClassification:
+    async def classify(
+        question: str, history_ctx: dict | None = None
+    ) -> IntentClassification:
         request = [
             SystemMessage(content=INTENT_SYSTEM_PROMPT),
-            HumanMessage(content=question),
+            HumanMessage(content=render_intent_input(question, history_ctx)),
         ]
         first = await asyncio.wait_for(
             primary.ainvoke(request), timeout=primary_wait
@@ -143,11 +151,13 @@ def default_deps(model: BaseChatModel) -> AgentDeps:
     )
 
     async def understand(
-        question: str, history, *, selected_order_id: str | None = None
+        question: str, history_ctx, *, selected_order_id: str | None = None
     ) -> QueryUnderstanding:
+        ctx = history_ctx or {}
         return await resolve_query(
             question,
-            history,
+            history_text=ctx.get("text", ""),
+            summary=ctx.get("summary", ""),
             timeout=settings.coreference_timeout_seconds,
             selected_order_id=selected_order_id,
         )

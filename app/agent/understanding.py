@@ -110,21 +110,34 @@ def _fallback(
 
 async def resolve_query(
     question: str,
-    history: Sequence[BaseMessage],
+    history: Sequence[BaseMessage] | None = None,
     *,
+    history_text: str | None = None,
+    summary: str | None = None,
     model=None,
     timeout: float | None = None,
     selected_order_id: str | None = None,
 ) -> QueryUnderstanding:
-    """把当前问题补全成 `QueryUnderstanding`；任何失败都退回原话。"""
+    """把当前问题补全成 `QueryUnderstanding`；任何失败都退回原话。
+
+    ch07 起允许直接传 `history_text`（路由用 MySQL 历史渲染好的滑窗）和
+    `summary`（`conversations.summary` 投影）；旧 `history` 参数保留，
+    给单测/兼容调用方用。
+    """
     question = question.strip()
     if not question:
         hint = (selected_order_id or "").strip() or None
         return QueryUnderstanding("", [], hint, bool(hint))
 
-    history_text = _render_history(history, settings.coreference_history_messages)
+    if history_text is None:
+        history_text = _render_history(
+            history or [], settings.coreference_history_messages
+        )
+    summary_text = (summary or "").strip()
 
     parts: list[str] = []
+    if summary_text:
+        parts.append("早期对话梗概：\n" + summary_text)
     if history_text:
         parts.append("对话历史：\n" + history_text)
     parts.append("当前问题：" + question)
@@ -157,7 +170,7 @@ async def resolve_query(
         logger.warning("指代消解失败，退回原话：%s", exc)
         return _fallback(question, selected_order_id)
 
-    haystack = question + "\n" + history_text
+    haystack = question + "\n" + history_text + "\n" + summary_text
     order_id = (draft.order_id or "").strip() or None
     if order_id and order_id not in haystack:
         logger.warning(

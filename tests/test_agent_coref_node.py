@@ -22,15 +22,28 @@ def _state(**overrides):
 
 @pytest.mark.asyncio
 async def test_resolve_coreference_writes_understanding_fields():
-    async def understand(question, history, *, selected_order_id=None):
+    seen: dict = {}
+
+    async def understand(question, history_ctx, *, selected_order_id=None):
+        seen["history_ctx"] = history_ctx
         return QueryUnderstanding("订单 1001 能退吗", ["退货"], "1001", True)
 
     nodes, events = _nodes(understand_query=understand)
+    ctx = {
+        "summary": "第1段：用户报过订单 1001",
+        "text": "用户：订单 1001 到哪了",
+        "count": 1,
+        "tokens": 10,
+    }
 
     update = await nodes.resolve_coreference(
-        _state(messages=[HumanMessage("这个能退吗", id="h1")])
+        _state(
+            messages=[HumanMessage("这个能退吗", id="h1")],
+            history_ctx=ctx,
+        )
     )
 
+    assert seen["history_ctx"] == ctx
     assert update["resolved_query"] == "订单 1001 能退吗"
     assert update["query_keywords"] == ["退货"]
     assert update["order_id"] == "1001" and update["needs_order"] is True

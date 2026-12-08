@@ -17,7 +17,9 @@ from app.rag.query_understanding import QueryPlan
 from app.rag.retrieval import RetrievedChunk
 
 
-async def keyword_classifier(question: str) -> IntentClassification:
+async def keyword_classifier(
+    question: str, history_ctx: dict | None = None
+) -> IntentClassification:
     """按关键词判意图；只用于测试，规则与线上 prompt 无关。"""
 
     if "投诉" in question:
@@ -40,12 +42,17 @@ async def keyword_classifier(question: str) -> IntentClassification:
 
 
 async def _passthrough_understanding(
-    question: str, history, *, selected_order_id: str | None = None
+    question: str, history_ctx, *, selected_order_id: str | None = None
 ) -> QueryUnderstanding:
     """测试默认：原话透传；有槽位回填时把订单号带进结果。"""
     return QueryUnderstanding(
         question, [], selected_order_id, bool(selected_order_id)
     )
+
+
+async def _empty_history(*args) -> list:
+    """默认没有 MySQL 历史；集成用例会注入读 SQLite 的版本。"""
+    return []
 
 
 async def _single_query(question: str, order=None) -> list[str]:
@@ -78,12 +85,13 @@ def make_deps(
     *,
     model: Any = None,
     understand_query: Callable[..., Awaitable[QueryUnderstanding]] | None = None,
-    classify_intent: Callable[[str], Awaitable[IntentClassification]] | None = None,
+    classify_intent: Callable[[str, dict], Awaitable[IntentClassification]] | None = None,
     expand_queries: Callable[[str, dict | None], Awaitable[list[str]]] | None = None,
     retrieve: Callable[[str, QueryPlan], Awaitable[list[RetrievedChunk]]] | None = None,
     retrieve_multi: Callable[[object, QueryPlan], Awaitable[list[RetrievedChunk]]] | None = None,
     assess: Callable[[str, list[RetrievedChunk]], Awaitable[EvidenceDecision]] | None = None,
     record_low_confidence: Callable[..., Awaitable[bool]] | None = None,
+    load_history: Callable[..., Awaitable[list]] | None = None,
 ) -> AgentDeps:
     """构造一份可直接传给 `Nodes` / `build_graph` 的依赖。"""
 
@@ -96,6 +104,7 @@ def make_deps(
         retrieve_multi=retrieve_multi or _empty_retrieve_multi,
         assess=assess or _assess_ok,
         record_low_confidence=record_low_confidence or _record_ok,
+        load_history=load_history or _empty_history,
     )
 
 

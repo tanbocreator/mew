@@ -17,6 +17,27 @@ from enum import Enum
 from pydantic import BaseModel, Field
 
 
+def render_intent_input(question: str, history_ctx: dict | None = None) -> str:
+    """把共享的摘要 + 滑窗拼进意图分类的 Human 消息。
+
+    无历史时只返回当前问题——与 ch06 的单问题输入等价，42 条标注集
+    不受影响。
+    """
+    ctx = history_ctx or {}
+    summary = (ctx.get("summary") or "").strip()
+    text = (ctx.get("text") or "").strip()
+    if not summary and not text:
+        return question
+
+    parts: list[str] = []
+    if summary:
+        parts.append("早期对话梗概：\n" + summary)
+    if text:
+        parts.append("最近对话：\n" + text)
+    parts.append("当前问题：" + question)
+    return "\n\n".join(parts)
+
+
 class Intent(str, Enum):
     """八类意图。值就是送给模型/日志的字面量，成员名只服务 Python。"""
 

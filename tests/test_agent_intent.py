@@ -48,7 +48,7 @@ def _tool_call(message_id: str = "a1") -> AIMessage:
 
 @pytest.mark.asyncio
 async def test_classify_intent_returns_structured_output():
-    async def classify(question: str) -> IntentClassification:
+    async def classify(question: str, history_ctx: dict) -> IntentClassification:
         return IntentClassification(intent=Intent.LOGISTICS, confidence=0.88)
 
     nodes, events = _nodes(classify_intent=classify)
@@ -66,8 +66,29 @@ async def test_classify_intent_returns_structured_output():
 
 
 @pytest.mark.asyncio
+async def test_classify_intent_passes_history_ctx():
+    seen: dict = {}
+
+    async def classify(question: str, history_ctx: dict) -> IntentClassification:
+        seen["history_ctx"] = history_ctx
+        return IntentClassification(intent=Intent.ORDER, confidence=0.9)
+
+    nodes, _ = _nodes(classify_intent=classify)
+    ctx = {
+        "summary": "第1段：用户报过订单 1001",
+        "text": "用户：订单 1001 到哪了",
+        "count": 1,
+        "tokens": 10,
+    }
+
+    await nodes.classify_intent(_state(history_ctx=ctx))
+
+    assert seen["history_ctx"] == ctx
+
+
+@pytest.mark.asyncio
 async def test_classify_intent_fail_open_on_exception():
-    async def broken(question: str) -> IntentClassification:
+    async def broken(question: str, history_ctx: dict) -> IntentClassification:
         raise RuntimeError("上游挂了")
 
     nodes, events = _nodes(classify_intent=broken)
@@ -84,7 +105,7 @@ async def test_classify_intent_fail_open_on_exception():
 
 @pytest.mark.asyncio
 async def test_classify_intent_fail_open_on_timeout(monkeypatch):
-    async def slow(question: str) -> IntentClassification:
+    async def slow(question: str, history_ctx: dict) -> IntentClassification:
         await asyncio.sleep(1)
         return IntentClassification(intent=Intent.ORDER, confidence=1.0)
 
@@ -313,8 +334,8 @@ async def test_fallback_reply_error_uses_retrieval_error_text_and_appends_ai_mes
 
 
 @pytest.mark.asyncio
-async def test_finalize_log_prunes_messages_beyond_limit(monkeypatch):
-    monkeypatch.setattr(settings, "history_read_limit", 2)
+async def test_finalize_log_keeps_full_history():
+    """ch07：State 保留完整历史，finalize 不再按 HISTORY_READ_LIMIT 瘦身。"""
     nodes, events = _nodes()
     messages = [
         HumanMessage("一", id="m1"),
@@ -333,6 +354,6 @@ async def test_finalize_log_prunes_messages_beyond_limit(monkeypatch):
         }
     )
 
-    assert [message.id for message in update["messages"]] == ["m1", "m2"]
+    assert "messages" not in update
     assert update["reply"] == "二答"
     assert any(event["node"] == "finalize_log" for event in events)

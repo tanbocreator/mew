@@ -76,5 +76,12 @@ def test_chat_state_declares_the_contract_keys():
         "agent_tool_calls",
         "approximate_tokens",
         "error",
+        "history_ctx",
+        "summary_upto_msg_id",
+        "layer1_from_msg_id",
+        "history_budget",
+        "layer1_budget",
+        "layer2_budget",
+        "current_user_msg_id",
     ):
         assert key in keys

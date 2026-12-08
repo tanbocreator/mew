@@ -18,7 +18,6 @@ from app.agent.state import (
     ChatState,
     ExitRoute,
     Intent,
-    ensure_message_id,
     exit_for_intent,
     sanitize_messages,
 )
@@ -66,6 +65,7 @@ class Nodes:
         """
         turn = state.get("turn_id")
         messages = state.get("messages", [])
+        history_ctx = state.get("history_ctx", {})
         _, removed = sanitize_messages(messages[:-1])
 
         selected = (state.get("selected_order_id") or "").strip() or None
@@ -83,7 +83,7 @@ class Nodes:
                 "user_message", ""
             )
             understanding = await self._deps.understand_query(
-                question, messages[:-1], selected_order_id=selected
+                question, history_ctx, selected_order_id=selected
             )
             resolved = understanding.resolved_query
             if selected not in resolved:
@@ -118,7 +118,7 @@ class Nodes:
             return update
 
         understanding = await self._deps.understand_query(
-            state.get("user_message", ""), messages[:-1]
+            state.get("user_message", ""), history_ctx
         )
 
         update = {
@@ -158,6 +158,7 @@ class Nodes:
         """
         turn = state.get("turn_id")
         question = state.get("resolved_query") or state.get("user_message", "")
+        history_ctx = state.get("history_ctx", {})
 
         # 没配小模型时预算只算主调用；配了才把升级重判的预算加上。
         budget = settings.intent_timeout_seconds + (
@@ -167,7 +168,7 @@ class Nodes:
         )
         try:
             result = await asyncio.wait_for(
-                self._deps.classify_intent(question),
+                self._deps.classify_intent(question, history_ctx),
                 timeout=budget,
             )
         except Exception as exc:  # noqa: BLE001 - 分类失败必须 fail-open
@@ -564,12 +565,6 @@ class Nodes:
                     reply = message.text
                     break
 
-        removes: list[RemoveMessage] = []
-        limit = settings.history_read_limit
-        if limit > 0 and len(messages) > limit:
-            for message in messages[:-limit]:
-                removes.append(RemoveMessage(id=ensure_message_id(message)))
-
         steps = state.get("agent_steps", 0)
         tool_calls = state.get("agent_tool_calls", 0)
         tokens = state.get("approximate_tokens", 0)
@@ -600,7 +595,8 @@ class Nodes:
             tokens,
             reply_chars,
         )
-        return {"messages": removes, "reply": reply}
+        # ch07：State 保留完整历史，不再按 HISTORY_READ_LIMIT 瘦身。
+        return {"reply": reply}
 
 
 def _citation_payload(citations) -> list[dict]:
