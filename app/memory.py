@@ -141,8 +141,12 @@ def rows_to_langchain(rows: Sequence[MessageRow]) -> list[BaseMessage]:
     """
     messages: list[BaseMessage] = []
     for row in rows:
+        # ch07 的层锚点是 MySQL id；随消息带过去，日志/测试都能直接看到。
+        extra = {"db_id": row.id} if row.id is not None else {}
         if row.role == "user":
-            messages.append(HumanMessage(row.content or ""))
+            messages.append(
+                HumanMessage(row.content or "", additional_kwargs=extra)
+            )
         elif row.role == "assistant":
             messages.append(
                 AIMessage(
@@ -156,11 +160,16 @@ def rows_to_langchain(rows: Sequence[MessageRow]) -> list[BaseMessage]:
                         }
                         for call in row.tool_calls or []
                     ],
+                    additional_kwargs=extra,
                 )
             )
         elif row.role == "tool":
             messages.append(
-                ToolMessage(row.content or "", tool_call_id=row.tool_call_id)
+                ToolMessage(
+                    row.content or "",
+                    tool_call_id=row.tool_call_id,
+                    additional_kwargs=extra,
+                )
             )
         else:
             raise ValueError(

@@ -13,10 +13,13 @@ from app.models import Conversation
 from app.repositories.conversations import (
     create_conversation,
     get_for_user,
+    list_for_user,
     set_status,
     touch,
     update_layer1_from,
 )
+from app.repositories.messages import MessageRow, append_many
+from app.repositories.summaries import append_and_advance
 
 
 @pytest.mark.asyncio
@@ -75,4 +78,40 @@ async def test_touch_updates_timestamp(sqlite_session):
     )
     assert after is not None
     assert before is not None
+
+
+@pytest.mark.asyncio
+async def test_list_for_user_orders_preview_and_summarized(sqlite_session):
+    older = await create_conversation(sqlite_session, user_id="u1")
+    newer = await create_conversation(sqlite_session, user_id="u1")
+    await append_many(sqlite_session, [
+        MessageRow(older, "assistant", "欢迎", None, None),
+        MessageRow(older, "user", "问题A", None, None),
+        MessageRow(newer, "user", "问题B", None, None),
+    ])
+    await append_and_advance(
+        sqlite_session,
+        conversation_id=newer,
+        content="摘要B",
+        from_msg_id=1,
+        upto_msg_id=2,
+    )
+    await touch(sqlite_session, older)  # 活跃时间更新，应排到第一
+
+    items = await list_for_user(sqlite_session, "u1", limit=10)
+
+    assert [item.id for item in items] == [older, newer]
+    assert items[0].preview == "问题A"
+    assert items[0].summarized is False
+    assert items[1].summarized is True
+
+
+@pytest.mark.asyncio
+async def test_list_for_user_excludes_other_users_and_respects_limit(sqlite_session):
+    mine = await create_conversation(sqlite_session, user_id="u1")
+    await create_conversation(sqlite_session, user_id="u2")
+
+    items = await list_for_user(sqlite_session, "u1", limit=1)
+
+    assert [item.id for item in items] == [mine]
 

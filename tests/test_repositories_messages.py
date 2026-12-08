@@ -8,7 +8,14 @@ tool_calls 存原样 OpenAI 线格式（function.arguments 是 JSON 字符串）
 import pytest
 
 from app.repositories.conversations import create_conversation
-from app.repositories.messages import MessageRow, append_many, recent
+from app.repositories.messages import (
+    MessageRow,
+    append_many,
+    first_user_content,
+    list_after,
+    list_for_conversation,
+    recent,
+)
 
 
 @pytest.mark.asyncio
@@ -43,3 +50,49 @@ async def test_append_many_persists_tool_calls_json(
     async with sqlite_session_factory() as fresh:
         rows = await recent(fresh, cid, limit=10)
     assert rows[0].tool_calls == tool_calls
+
+
+@pytest.mark.asyncio
+async def test_append_many_returns_ids_and_list_after_respects_bounds(sqlite_session):
+    cid = await create_conversation(sqlite_session, user_id="u1")
+
+    ids = await append_many(sqlite_session, [
+        MessageRow(cid, "user", f"第{i}条", None, None) for i in range(5)
+    ])
+
+    assert len(ids) == 5 and ids == sorted(ids)
+    rows = await list_after(
+        sqlite_session, cid, after_id=ids[1], before_id=ids[4]
+    )
+    assert [r.content for r in rows] == ["第2条", "第3条"]
+    assert [r.id for r in rows] == ids[2:4]
+
+
+@pytest.mark.asyncio
+async def test_list_for_conversation_returns_chronological_and_limited(sqlite_session):
+    cid = await create_conversation(sqlite_session, user_id="u1")
+    await append_many(sqlite_session, [
+        MessageRow(cid, "user", f"第{i}条", None, None) for i in range(5)
+    ])
+
+    rows = await list_for_conversation(sqlite_session, cid, limit=3)
+
+    assert [r.content for r in rows] == ["第2条", "第3条", "第4条"]
+    assert all(r.id is not None for r in rows)
+
+
+@pytest.mark.asyncio
+async def test_list_after_unknown_conversation_returns_empty(sqlite_session):
+    assert await list_after(sqlite_session, 9999, after_id=None) == []
+
+
+@pytest.mark.asyncio
+async def test_first_user_content_skips_assistant(sqlite_session):
+    cid = await create_conversation(sqlite_session, user_id="u1")
+    await append_many(sqlite_session, [
+        MessageRow(cid, "assistant", "欢迎", None, None),
+        MessageRow(cid, "user", "第一个问题", None, None),
+        MessageRow(cid, "user", "第二个问题", None, None),
+    ])
+
+    assert await first_user_content(sqlite_session, cid) == "第一个问题"

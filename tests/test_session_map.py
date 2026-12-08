@@ -215,3 +215,15 @@ class TestRowsToLangchain:
         """静默丢掉一行，等于让模型拿到一段缺了口的历史，而没人知道。"""
         with pytest.raises(ValueError, match="role"):
             rows_to_langchain([MessageRow(1, "system", "越权", None, None)])
+
+    def test_db_id_is_kept_in_additional_kwargs(self):
+        """ch07 的层锚点是 MySQL id；还原时必须随消息带过去。"""
+        rows = [
+            MessageRow(1, "user", "你好", None, None, id=101),
+            MessageRow(1, "tool", "已发货", None, "call_1", id=102),
+        ]
+
+        msgs = rows_to_langchain(rows)
+
+        assert msgs[0].additional_kwargs["db_id"] == 101
+        assert msgs[1].additional_kwargs["db_id"] == 102
