@@ -21,8 +21,9 @@ from app.agent.runtime import get_agent_graph
 from app.agent.streaming import TurnInput, new_turn_id, stream_turn
 from app.config import settings
 from app.context.budget import ContextBudgetError, compute_budget
-from app.context.layers import render_history_window
+from app.context.layers import plan_layers, render_history_window
 from app.context.observability import log_history_ctx
+from app.context.summary import SummaryTaskManager
 from app.context.tokens import estimate_text_tokens
 from app.db import get_session
 from app.memory import SessionStore, get_session_store, rows_to_langchain
@@ -30,6 +31,7 @@ from app.repositories.conversations import (
     create_conversation,
     get_for_user,
     touch,
+    update_layer1_from,
 )
 from app.repositories.messages import (
     MessageRow,
@@ -50,12 +52,18 @@ def get_write_queue(request: Request) -> WriteQueue:
     return request.app.state.write_queue
 
 
+def get_summary_manager(request: Request) -> SummaryTaskManager:
+    """摘要调度器的依赖。实例由 lifespan 建好挂在 `app.state` 上。"""
+    return request.app.state.summary_manager
+
+
 async def _turn_dep(
     req: ChatRequest,
     session: AsyncSession = Depends(get_session),
     store: SessionStore = Depends(get_session_store),
     graph: CompiledStateGraph = Depends(get_agent_graph),
     write_queue: WriteQueue = Depends(get_write_queue),
+    summary_manager: SummaryTaskManager = Depends(get_summary_manager),
 ) -> TurnInput:
     """定会话 → 屏障 → 读历史/预算 → 读检查点/种子 → 写 user。
 
@@ -139,6 +147,47 @@ async def _turn_dep(
                 ),
             )
 
+        plan = plan_layers(
+            history_messages,
+            summary_upto_msg_id=conv.summary_upto_msg_id,
+            layer1_from_msg_id=conv.layer1_from_msg_id,
+            layer1_budget=budget.layer1_budget,
+            layer2_budget=budget.layer2_budget,
+            min_raw_turns=settings.context_min_raw_turns,
+            assistant_prefix_chars=settings.context_assistant_prefix_chars,
+        )
+        if plan.demoted and plan.layer1_from_msg_id is not None:
+            await update_layer1_from(
+                session, conversation_id, plan.layer1_from_msg_id
+            )
+            logger.info(
+                "layer1_demote conversation=%s 层1 降级 %d→%d "
+                "turns_moved=%d layer1_from=%s",
+                conversation_id,
+                plan.layer1_tokens_before,
+                plan.layer1_tokens,
+                plan.turns_moved,
+                plan.layer1_from_msg_id,
+            )
+        if plan.overflow:
+            logger.warning(
+                "layer1_overflow conversation=%s 最后一组仍超预算",
+                conversation_id,
+            )
+        if (
+            plan.trigger_summary
+            and plan.summary_from_msg_id is not None
+            and plan.summary_upto_target is not None
+        ):
+            summary_manager.trigger(
+                conversation_id=conversation_id,
+                messages=plan.layer2_raw_messages,
+                from_msg_id=plan.summary_from_msg_id,
+                upto_msg_id=plan.summary_upto_target,
+                layer2_tokens=plan.layer2_tokens,
+                layer2_budget=budget.layer2_budget,
+            )
+
         config = {"configurable": {"thread_id": str(conversation_id)}}
         try:
             snapshot = await graph.aget_state(config)
@@ -194,7 +243,7 @@ async def _turn_dep(
         selected_order_id=req.selected_order_id,
         history_ctx=history_ctx,
         summary_upto_msg_id=conv.summary_upto_msg_id,
-        layer1_from_msg_id=conv.layer1_from_msg_id,
+        layer1_from_msg_id=plan.layer1_from_msg_id,
         history_budget=budget.history_budget,
         layer1_budget=budget.layer1_budget,
         layer2_budget=budget.layer2_budget,

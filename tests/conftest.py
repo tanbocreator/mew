@@ -273,6 +273,20 @@ async def conversation_count(factory) -> int:
         return await session.scalar(select(func.count()).select_from(Conversation))
 
 
+class FakeSummaryManager:
+    """路由依赖默认值：不落库、不起任务，测试要断言时再覆盖。"""
+
+    def __init__(self) -> None:
+        self.calls: list[dict] = []
+
+    def trigger(self, **kwargs) -> bool:
+        self.calls.append(kwargs)
+        return False
+
+    async def drain(self) -> None:
+        return None
+
+
 @pytest_asyncio.fixture
 async def _wired_client(store, sqlite_session_factory, write_queue):
     """给 `client` 夹具的接线：真应用 + 真 SQLite + 假模型 + InMemorySaver。
@@ -308,11 +322,16 @@ async def _wired_client(store, sqlite_session_factory, write_queue):
             make_deps(model=model, load_history=load_history),
             InMemorySaver(),
         )
+        from app.routers.chat import get_summary_manager
+
         app.dependency_overrides[get_chat_model] = lambda: model
         app.dependency_overrides[get_session_store] = lambda: store
         app.dependency_overrides[get_session] = session_override
         app.dependency_overrides[get_write_queue] = lambda: write_queue
         app.dependency_overrides[get_agent_graph] = lambda: graph
+        app.dependency_overrides[get_summary_manager] = (
+            lambda: FakeSummaryManager()
+        )
         try:
             transport = httpx.ASGITransport(app=app)
             async with httpx.AsyncClient(

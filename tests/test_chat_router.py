@@ -285,6 +285,10 @@ async def test_turn_dep_passes_current_user_msg_id(
         async def wait_writes(self, timeout):
             return True
 
+    class FakeSummary:
+        def trigger(self, **kwargs):
+            return False
+
     req = ChatRequest(session_id="s", user_id="u", message="你好")
     turn = await _turn_dep(
         req,
@@ -292,6 +296,7 @@ async def test_turn_dep_passes_current_user_msg_id(
         store=store,
         graph=FakeGraph(),
         write_queue=FakeQueue(),
+        summary_manager=FakeSummary(),
     )
 
     async with sqlite_session_factory() as fresh:

@@ -103,6 +103,49 @@ async def test_shutdown_disposes_engine_even_if_drain_fails(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_shutdown_drains_summary_before_engine(
+    monkeypatch, sqlite_session_factory
+):
+    """ch07：摘要任务写完摘要前不能 dispose 引擎。"""
+    order: list[str] = []
+
+    class FakeSummaryManager:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def drain(self):
+            order.append("summary")
+
+    class FakeQueue:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def start(self):
+            pass
+
+        async def drain(self):
+            order.append("queue")
+
+    class FakeEngine:
+        async def dispose(self):
+            order.append("engine")
+
+    async def noop():
+        return None
+
+    monkeypatch.setattr("app.main.SummaryTaskManager", FakeSummaryManager)
+    monkeypatch.setattr("app.main.WriteQueue", FakeQueue)
+    monkeypatch.setattr("app.main.engine", FakeEngine())
+    monkeypatch.setattr("app.main.async_session_factory", sqlite_session_factory)
+    monkeypatch.setattr("app.main.close_rag_clients", noop)
+
+    async with app.router.lifespan_context(app):
+        pass
+
+    assert order.index("queue") < order.index("summary") < order.index("engine")
+
+
+@pytest.mark.asyncio
 async def test_lifespan_calls_warmup_and_close(monkeypatch, sqlite_session_factory):
     monkeypatch.setattr("app.main.async_session_factory", sqlite_session_factory)
     calls = []

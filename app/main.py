@@ -4,6 +4,7 @@
 （写队列与数据库引擎）的起停。业务逻辑都在 `app/routers/` 下面。
 """
 
+import logging
 from collections.abc import AsyncIterator
 from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
@@ -15,10 +16,18 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from app.agent.runtime import agent_runtime
+from app.config import settings
+from app.context.budget import ContextBudgetError, compute_budget
+from app.context.observability import log_budget
+from app.context.summary import SummaryTaskManager
 from app.db import async_session_factory, engine
+from app.llm import get_chat_model
+from app.logging_setup import configure_logging
 from app.rag.lifecycle import close_rag_clients, warmup_rag
 from app.routers import actions, chat, extract
 from app.write_queue import WriteQueue
+
+logger = logging.getLogger(__name__)
 
 # 用 __file__ 定位而不是相对路径：相对路径依赖启动时的工作目录，
 # 从别的目录起 uvicorn 就会 404，而那个错很难一眼看出来。
@@ -36,9 +45,30 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     用 `try/finally` 而不是把清理直接写在 `yield` 后面：lifespan 里抛异常时，
     yield 之后的代码会被跳过，而那种时候恰恰最需要把已入队的东西落下去。
     """
+    configure_logging(settings.log_file)
+    try:
+        base_budget = compute_budget()
+    except ContextBudgetError as exc:
+        logger.error("上下文预算不足：%s", exc)
+    else:
+        log_budget(base_budget)
+        if base_budget.layer1_budget < settings.context_turn_tokens:
+            logger.warning(
+                "上下文预算不足：层1 连一轮稳态（%d token）都装不下",
+                settings.context_turn_tokens,
+            )
+
     queue = WriteQueue(async_session_factory)
     queue.start()
     app.state.write_queue = queue
+    summary_manager = SummaryTaskManager(
+        async_session_factory,
+        get_chat_model,
+        timeout=settings.summary_timeout_seconds,
+        max_output_tokens=settings.summary_max_output_tokens,
+        max_chars=settings.summary_max_chars,
+    )
+    app.state.summary_manager = summary_manager
 
     checkpointer_stack = AsyncExitStack()
     try:
@@ -52,18 +82,22 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         await warmup_rag()
         yield
     finally:
-        # 关闭顺序：drain → 关 Milvus/嵌入 → 关检查点 → dispose。
-        # 四层 finally 保证任何一步抛异常，后面几步都照跑。
+        # 关闭顺序：写队列 → 摘要任务 → 关 Milvus/嵌入 → 关检查点 →
+        # dispose。摘要任务要写库，必须赶在引擎 dispose 之前收尾；多层
+        # finally 保证任何一步抛异常，后面几步都照跑。
         try:
             await queue.drain()
         finally:
             try:
-                await close_rag_clients()
+                await summary_manager.drain()
             finally:
                 try:
-                    await checkpointer_stack.aclose()
+                    await close_rag_clients()
                 finally:
-                    await engine.dispose()
+                    try:
+                        await checkpointer_stack.aclose()
+                    finally:
+                        await engine.dispose()
 
 
 app = FastAPI(title="Mew help 智能客服", version="0.1.0", lifespan=lifespan)
