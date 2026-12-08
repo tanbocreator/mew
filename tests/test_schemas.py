@@ -33,6 +33,26 @@ def test_chat_request_rejects_overlong_message():
         ChatRequest(session_id="s1", message="x" * 4001)
 
 
+def test_chat_request_accepts_conversation_id():
+    req = ChatRequest(
+        session_id="s",
+        user_id="u",
+        message="hi",
+        conversation_id=3,
+    )
+    assert req.conversation_id == 3
+
+
+def test_chat_request_rejects_non_positive_conversation_id():
+    with pytest.raises(ValidationError):
+        ChatRequest(
+            session_id="s",
+            user_id="u",
+            message="hi",
+            conversation_id=0,
+        )
+
+
 def test_chat_request_accepts_selected_order_id():
     req = ChatRequest(
         session_id="s",

@@ -32,8 +32,9 @@ from app.agent.graph import build_graph
 from app.db import Base, get_session
 from app.llm import get_chat_model
 from app.main import app
-from app.memory import SessionStore, get_session_store
+from app.memory import SessionStore, get_session_store, rows_to_langchain
 from app.models import Conversation, Message
+from app.repositories.messages import list_after
 from app.routers.chat import get_write_queue
 from app.write_queue import WriteQueue
 from tests.agent_fakes import AlwaysAnswerModel, make_deps
@@ -291,7 +292,22 @@ async def _wired_client(store, sqlite_session_factory, write_queue):
         # ImportError 才是这一阶段的 red。
         from app.agent.runtime import get_agent_graph
 
-        graph = build_graph(make_deps(model=model), InMemorySaver())
+        async def load_history(
+            conversation_id, summary_upto, layer1_from, before_id
+        ):
+            async with sqlite_session_factory() as history_session:
+                rows = await list_after(
+                    history_session,
+                    conversation_id,
+                    after_id=summary_upto,
+                    before_id=before_id,
+                )
+            return rows_to_langchain(rows)
+
+        graph = build_graph(
+            make_deps(model=model, load_history=load_history),
+            InMemorySaver(),
+        )
         app.dependency_overrides[get_chat_model] = lambda: model
         app.dependency_overrides[get_session_store] = lambda: store
         app.dependency_overrides[get_session] = session_override

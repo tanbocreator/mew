@@ -1,18 +1,18 @@
-"""`POST /api/chat`：依赖阶段定会话/种子，流式阶段交给图。
+"""`POST /api/chat`：依赖阶段定会话/上下文/种子，流式阶段交给图。
 
 依赖阶段仍然在**响应体开始发送之前**完成所有可能返回真 400/503 的事：
-会话解析、历史读取、预算检查、检查点状态读取、本轮 user 落库。生成器
-一旦开始 yield，HTTP 状态码就改不了了。
+会话解析、写队列屏障、历史读取、预算检查、检查点状态读取、本轮 user
+落库。生成器一旦开始 yield，HTTP 状态码就改不了了。
 
-生成器本身只剩一行转发：`stream_turn` 负责把图事件翻译成 SSE，路由不再
-认识工具、不再写编排分支。
+ch07 起模型视图的历史不从 State 拼：锚点是 MySQL `messages.id`，历史行
+直接从 `messages` 读；State 只负责完整历史/检查点与当前轮。
 """
 
 import logging
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.sse import EventSourceResponse
-from langchain_core.messages import HumanMessage
+from langchain_core.messages import BaseMessage, HumanMessage
 from langgraph.graph.state import CompiledStateGraph
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -20,21 +20,23 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.agent.runtime import get_agent_graph
 from app.agent.streaming import TurnInput, new_turn_id, stream_turn
 from app.config import settings
+from app.context.budget import ContextBudgetError, compute_budget
+from app.context.layers import render_history_window
+from app.context.observability import log_history_ctx
+from app.context.tokens import estimate_text_tokens
 from app.db import get_session
-from app.memory import (
-    ContextOverflowError,
-    SessionStore,
-    build_context,
-    get_session_store,
-    rows_to_langchain,
+from app.memory import SessionStore, get_session_store, rows_to_langchain
+from app.repositories.conversations import (
+    create_conversation,
+    get_for_user,
+    touch,
 )
-from app.prompts.customer_service import (
-    DEFAULT_BRAND_NAME,
-    DEFAULT_BUSINESS_SCOPE,
-    render_system_message,
+from app.repositories.messages import (
+    MessageRow,
+    append_many,
+    list_after,
+    list_for_conversation,
 )
-from app.repositories.conversations import create_conversation
-from app.repositories.messages import MessageRow, append_many, recent
 from app.schemas import ChatRequest
 from app.write_queue import WriteQueue
 
@@ -53,37 +55,89 @@ async def _turn_dep(
     session: AsyncSession = Depends(get_session),
     store: SessionStore = Depends(get_session_store),
     graph: CompiledStateGraph = Depends(get_agent_graph),
+    write_queue: WriteQueue = Depends(get_write_queue),
 ) -> TurnInput:
-    """定会话 → 读历史/裁剪 → 读检查点 → 写 user → 决定种子。
+    """定会话 → 屏障 → 读历史/预算 → 读检查点/种子 → 写 user。
 
     **顺序不能挪**：
 
-    - 先 `build_context` 再写 user：否则刚写的 user 会被 `recent` 读回来，
-      上下文里出现两遍；
+    - 先读历史/检查点再写 user：否则刚写的 user 会被读回来，上下文里
+      出现两遍；
     - 先 `aget_state` 再写 user：检查点故障要返 503，且不能留下一条没打到
       图里的孤儿 user。
     """
-    system_prompt = render_system_message(
-        brand_name=DEFAULT_BRAND_NAME, business_scope=DEFAULT_BUSINESS_SCOPE
-    )
+    turn_id = new_turn_id()
     try:
-        conversation_id = store.get(req.session_id)
-        if conversation_id is None:
-            conversation_id = await create_conversation(
-                session, user_id=req.user_id
+        if req.conversation_id is not None:
+            conv = await get_for_user(
+                session, req.conversation_id, req.user_id
             )
+            if conv is None:
+                raise HTTPException(status_code=404, detail="会话不存在")
+            conversation_id = conv.id
             store.set(req.session_id, conversation_id)
+        else:
+            conversation_id = store.get(req.session_id)
+            if conversation_id is None:
+                conversation_id = await create_conversation(
+                    session, user_id=req.user_id
+                )
+                store.set(req.session_id, conversation_id)
+            conv = await get_for_user(
+                session, conversation_id, req.user_id
+            )
+            if conv is None:
+                raise HTTPException(status_code=404, detail="会话不存在")
 
-        rows = await recent(
-            session, conversation_id, settings.history_read_limit
+        # 上一轮的最终 assistant 经写队列异步落库；不屏障会读到缺一条的历史。
+        if not await write_queue.wait_writes(
+            settings.write_barrier_timeout_seconds
+        ):
+            logger.warning(
+                "写队列屏障未完成：conversation=%s", conversation_id
+            )
+
+        # 屏障后重读：摘要任务可能刚推进了锚点/投影。
+        conv = await get_for_user(session, conversation_id, req.user_id)
+        if conv is None:
+            raise HTTPException(status_code=404, detail="会话不存在")
+        summary_text = conv.summary or ""
+
+        rows = await list_after(
+            session,
+            conversation_id,
+            after_id=conv.summary_upto_msg_id,
         )
-        context = build_context(
-            rows_to_langchain(rows),
-            req.message,
-            system_prompt=system_prompt.content,
-            budget=settings.context_token_budget,
-            min_keep_turns=settings.min_keep_turns,
+        history_messages = rows_to_langchain(rows)
+        history_text, history_count = render_history_window(
+            history_messages,
+            limit=settings.coreference_history_messages,
         )
+        history_ctx = {
+            "summary": summary_text,
+            "text": history_text,
+            "count": history_count,
+            "tokens": estimate_text_tokens(
+                summary_text + "\n" + history_text
+            ),
+        }
+        # 闲聊/投诉/兜底轮也要有：日志发生在路由之前。
+        log_history_ctx(
+            conversation_id=conversation_id,
+            turn_id=turn_id,
+            history_ctx=history_ctx,
+        )
+
+        budget = compute_budget(summary_text=summary_text)
+        input_tokens = estimate_text_tokens(req.message)
+        if input_tokens > settings.max_user_input_tokens:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"输入过长：当前约 {input_tokens} tokens，"
+                    f"上限 {settings.max_user_input_tokens}。请缩短后重试。"
+                ),
+            )
 
         config = {"configurable": {"thread_id": str(conversation_id)}}
         try:
@@ -99,18 +153,31 @@ async def _turn_dep(
             if snapshot and snapshot.values
             else False
         )
-        # 检查点为空才灌 MySQL 历史；已有状态只传本轮 user，避免历史翻倍。
-        seed = (
-            [HumanMessage(req.message)]
-            if has_messages
-            else context[1:]
-        )
+        # 检查点为空才灌 MySQL 历史；写 user 之前读，避免把本轮 user 读两遍。
+        seed_history: list[BaseMessage] = []
+        if not has_messages:
+            seed_rows = await list_for_conversation(
+                session,
+                conversation_id,
+                settings.conversation_history_limit,
+            )
+            seed_history = rows_to_langchain(seed_rows)
 
-        await append_many(
+        ids = await append_many(
             session,
             [MessageRow(conversation_id, "user", req.message, None, None)],
         )
-    except ContextOverflowError as exc:
+        current_user_msg_id = ids[0] if ids else None
+        await touch(session, conversation_id)
+
+        seed = (
+            [*seed_history, HumanMessage(req.message)]
+            if not has_messages
+            else [HumanMessage(req.message)]
+        )
+    except HTTPException:
+        raise
+    except ContextBudgetError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except SQLAlchemyError as exc:
         raise HTTPException(
@@ -122,9 +189,16 @@ async def _turn_dep(
         session_id=req.session_id,
         user_id=req.user_id,
         user_message=req.message,
-        turn_id=new_turn_id(),
+        turn_id=turn_id,
         seed_messages=seed,
         selected_order_id=req.selected_order_id,
+        history_ctx=history_ctx,
+        summary_upto_msg_id=conv.summary_upto_msg_id,
+        layer1_from_msg_id=conv.layer1_from_msg_id,
+        history_budget=budget.history_budget,
+        layer1_budget=budget.layer1_budget,
+        layer2_budget=budget.layer2_budget,
+        current_user_msg_id=current_user_msg_id,
     )
 
 

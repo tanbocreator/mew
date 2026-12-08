@@ -14,7 +14,7 @@
 import logging
 import uuid
 from collections.abc import AsyncIterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from fastapi.sse import ServerSentEvent
 from langchain_core.messages import BaseMessage
@@ -50,6 +50,14 @@ class TurnInput:
     turn_id: str
     seed_messages: list[BaseMessage]
     selected_order_id: str | None = None
+    # ch07：路由依赖算好的上下文材料；旧构造点靠默认值继续可用。
+    history_ctx: dict = field(default_factory=dict)
+    summary_upto_msg_id: int | None = None
+    layer1_from_msg_id: int | None = None
+    history_budget: int = 0
+    layer1_budget: int = 0
+    layer2_budget: int = 0
+    current_user_msg_id: int | None = None
 
 
 def _graph_input(turn: TurnInput) -> dict:
@@ -62,6 +70,13 @@ def _graph_input(turn: TurnInput) -> dict:
         "turn_id": turn.turn_id,
         # 每轮显式传（没有就是 None），防止上一轮的隐藏回填值残留。
         "selected_order_id": turn.selected_order_id,
+        "history_ctx": turn.history_ctx,
+        "summary_upto_msg_id": turn.summary_upto_msg_id,
+        "layer1_from_msg_id": turn.layer1_from_msg_id,
+        "history_budget": turn.history_budget,
+        "layer1_budget": turn.layer1_budget,
+        "layer2_budget": turn.layer2_budget,
+        "current_user_msg_id": turn.current_user_msg_id,
     }
 
 
@@ -173,7 +188,11 @@ async def stream_turn(
 
     if finished:
         yield ServerSentEvent(
-            event="done", data={"session_id": turn.session_id}
+            event="done",
+            data={
+                "session_id": turn.session_id,
+                "conversation_id": turn.conversation_id,
+            },
         )
 
 

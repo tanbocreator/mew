@@ -72,6 +72,8 @@ class ChatRequest(BaseModel):
     # 必填的话，漏传当场就是 400。
     user_id: str = Field(min_length=1, max_length=64)
     message: Message
+    # 侧栏切回旧会话时显式带上；普通新会话不传，仍走 session 映射。
+    conversation_id: int | None = Field(default=None, ge=1)
     # 订单卡片点击时回填；普通消息不带。槽位续跑只认这个字段，不解析文本。
     selected_order_id: OrderId | None = None
 
