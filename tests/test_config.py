@@ -112,3 +112,32 @@ def test_ch06_settings_defaults():
     assert s.query_expansion_max_queries == 4
     assert s.refund_retrieval_timeout_seconds == 20.0
     assert s.order_picker_limit == 3
+
+
+def test_ch07_context_settings_defaults():
+    s = Settings(_env_file=None, llm_base_url="x", llm_api_key="y", llm_model="z")
+
+    expected = {
+        "model_context_window": 131072,
+        "max_output_tokens": 2000,
+        "max_user_input_tokens": 2000,
+        "tool_result_max_tokens": 1200,
+        "rerank_top_k": 0,
+        "context_keep_turns": 60,
+        "context_turn_tokens": 1000,
+        "context_system_reserve_tokens": 3094,
+        "context_evidence_tokens_per_chunk": 200,
+        "context_summary_reserve_tokens": 400,
+        "context_safety_margin_tokens": 256,
+        "context_min_raw_turns": 2,
+        "context_assistant_prefix_chars": 40,
+        "summary_timeout_seconds": 20.0,
+        "summary_max_output_tokens": 300,
+        "summary_max_chars": 400,
+        "write_barrier_timeout_seconds": 2.0,
+        "log_file": "log/app.log",
+        "conversation_list_limit": 50,
+        "conversation_history_limit": 500,
+    }
+    for name, value in expected.items():
+        assert getattr(s, name) == value, name

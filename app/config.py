@@ -176,5 +176,38 @@ class Settings(BaseSettings):
     # 订单选择器最多展示几张。
     order_picker_limit: int = 3
 
+    # ── ch07 上下文管理 ──
+    # 预算从模型窗口倒推，不写死历史 token 数。演示配置（18000/2000/2000/
+    # 3/1200/5）会得到 history=5650、layer1=3954、layer2=1695。
+    # 默认窗口按 131072 给；实际模型窗口更大/更小时按真实值改。
+    model_context_window: int = 131072
+    # 这是预算里的「输出预留」，不是单次生成硬上限；生成上限仍是
+    # AGENT_MAX_OUTPUT_TOKENS（见上面的 ch05 段）。
+    max_output_tokens: int = 2000
+    max_user_input_tokens: int = 2000
+    tool_result_max_tokens: int = 1200
+    # 0 = 回退到 RAG_RERANK_TOP_N；>0 时检索条数与证据预留都改用它。
+    rerank_top_k: int = 0
+    # 「想留住的轮数 × 每轮稳态占用」；与窗口实际匀出的取较小值。
+    context_keep_turns: int = 60
+    context_turn_tokens: int = 1000
+    # 静态 system + 工具定义的固定预留（校准值）。改 Prompt/工具集要重跑
+    # tests/test_context_budget.py 与 demo-cascade 评估。
+    context_system_reserve_tokens: int = 3094
+    context_evidence_tokens_per_chunk: int = 200
+    context_summary_reserve_tokens: int = 400
+    context_safety_margin_tokens: int = 256
+    # 层 1 至少保留几个完整轮次；最后一组仍超预算时保留并 log overflow。
+    context_min_raw_turns: int = 2
+    # 层 2 客服答复保留前多少字（用户原话不压）。
+    context_assistant_prefix_chars: int = 40
+    summary_timeout_seconds: float = 20
+    summary_max_output_tokens: int = 300
+    summary_max_chars: int = 400
+    write_barrier_timeout_seconds: float = 2
+    log_file: str = "log/app.log"
+    conversation_list_limit: int = 50
+    conversation_history_limit: int = 500
+
 
 settings = Settings()
