@@ -117,3 +117,53 @@ async def test_drain_flushes_pending_before_returning(sqlite_session_factory):
     await q.drain()
 
     assert await count_messages(sqlite_session_factory, cid) == 20
+
+
+@pytest.mark.asyncio
+async def test_wait_writes_returns_after_prior_rows_persisted(
+    sqlite_session_factory,
+):
+    """屏障返回时，之前入队的行必须已在库里（ch07 每轮读历史前用）。"""
+    cid = await make_conversation(sqlite_session_factory)
+    q = WriteQueue(sqlite_session_factory, maxsize=10)
+    q.start()
+    q.enqueue([MessageRow(cid, "assistant", "前一条", None, None)])
+
+    assert await q.wait_writes(timeout=1) is True
+    assert await count_messages(sqlite_session_factory, cid) == 1
+
+    await q.drain()
+
+
+@pytest.mark.asyncio
+async def test_wait_writes_times_out_when_queue_not_consumed(
+    sqlite_session_factory,
+):
+    """没有 worker 消费时必须超时返回 False，不能挂死请求。"""
+    q = WriteQueue(sqlite_session_factory, maxsize=1)
+
+    assert await q.wait_writes(timeout=0.01) is False
+
+
+@pytest.mark.asyncio
+async def test_wait_writes_returns_false_when_queue_full(sqlite_session_factory):
+    """队列满时投不进屏障，返回 False；调用方只 warning 继续。"""
+    cid = await make_conversation(sqlite_session_factory)
+    q = WriteQueue(sqlite_session_factory, maxsize=1)
+    q.enqueue([MessageRow(cid, "user", "占满", None, None)])
+
+    assert await q.wait_writes(timeout=0.01) is False
+
+
+@pytest.mark.asyncio
+async def test_barrier_does_not_block_drain(sqlite_session_factory):
+    """屏障只是队列里的一件特殊包裹，不能拦住关停时的 drain。"""
+    cid = await make_conversation(sqlite_session_factory)
+    q = WriteQueue(sqlite_session_factory, maxsize=10)
+    q.start()
+    q.enqueue([MessageRow(cid, "user", "一条", None, None)])
+    assert await q.wait_writes(timeout=1) is True
+
+    await q.drain()
+
+    assert await count_messages(sqlite_session_factory, cid) == 1

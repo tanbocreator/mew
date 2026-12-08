@@ -35,6 +35,18 @@ class _Stop:
 _STOP = _Stop()
 
 
+class _Barrier:
+    """队列里的「等一等」包裹（ch07）。
+
+    worker 处理到它时只 `event.set()`，不落库。`wait_writes` 把屏障投进
+    FIFO 队列，event 被 set 就说明**之前已入队**的写入都处理完了。它保证
+    不了还没入队的东西——同一会话并发两轮不在保证范围。
+    """
+
+    def __init__(self) -> None:
+        self.event = asyncio.Event()
+
+
 class WriteQueue:
     """把一批批消息从「不能 await 的地方」搬到数据库。
 
@@ -52,8 +64,8 @@ class WriteQueue:
         maxsize: int = 1000,
     ) -> None:
         self._session_factory = session_factory
-        self._queue: asyncio.Queue[list[MessageRow] | _Stop] = asyncio.Queue(
-            maxsize=maxsize
+        self._queue: asyncio.Queue[list[MessageRow] | _Stop | _Barrier] = (
+            asyncio.Queue(maxsize=maxsize)
         )
         self._task: asyncio.Task[None] | None = None
         self._dropped = 0
@@ -80,6 +92,29 @@ class WriteQueue:
             logger.warning(
                 "写队列已满，丢弃 %d 条消息（累计 %d 条）", len(batch), self._dropped
             )
+
+    async def wait_writes(self, timeout: float) -> bool:
+        """等「已入队」的写入落库；超时或队列满返回 False。
+
+        ch07 每轮读 `messages` 前调用：上一轮的最终 assistant 是经队列
+        异步落库的，不屏障就可能读到缺一条的历史。调用方拿到 False 只记
+        warning 继续——聊天不能被一次落库慢拖死。
+        """
+        barrier = _Barrier()
+        try:
+            self._queue.put_nowait(barrier)
+        except asyncio.QueueFull:
+            logger.warning("写队列已满，屏障无法入队，本轮历史可能缺尾部")
+            return False
+
+        try:
+            await asyncio.wait_for(barrier.event.wait(), timeout)
+        except TimeoutError:
+            logger.warning(
+                "写队列屏障超时（%.2fs），本轮历史可能缺尾部", timeout
+            )
+            return False
+        return True
 
     @property
     def dropped(self) -> int:
@@ -118,6 +153,9 @@ class WriteQueue:
             batch = await self._queue.get()
             if isinstance(batch, _Stop):
                 return
+            if isinstance(batch, _Barrier):
+                batch.event.set()
+                continue
             try:
                 async with self._session_factory() as session:
                     await append_many(session, batch)
