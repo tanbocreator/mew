@@ -13,18 +13,26 @@
 
 import logging
 
-from langchain_core.messages import AIMessage, SystemMessage, ToolMessage
-from langchain_core.messages.utils import count_tokens_approximately, trim_messages
+from langchain_core.messages import (
+    AIMessage,
+    BaseMessage,
+    HumanMessage,
+    ToolMessage,
+)
 
 from app.agent.deps import AgentDeps, Emit
 from app.agent.state import ChatState
 from app.agent.tool_exec import build_trace_rows, execute_tool
 from app.agent.tools import AGENT_TOOLS
 from app.config import settings
-from app.prompts.customer_service import render_system_message
-from app.prompts.refund import REFUND_ADDENDUM, format_order_facts
+from app.context.assembly import (
+    build_agent_context,
+    build_dynamic_message,
+    build_static_system,
+)
+from app.context.observability import log_model_ctx
+from app.context.tokens import estimate_messages_tokens
 from app.prompts.workflow import (
-    AGENT_ADDENDUM,
     AGENT_BUDGET_REPLY,
     EMPTY_REPLY_FAIL,
     EMPTY_REPLY_OK,
@@ -39,26 +47,6 @@ logger = logging.getLogger(__name__)
 
 _ACTION_ORDER = ("transfer_human", "create_ticket")
 _ACTION_LABELS = {"transfer_human": "转人工", "create_ticket": "建工单"}
-
-
-def _system_prompt(state: ChatState, max_steps: int) -> str:
-    """主 Prompt + 本章附加规则 + 订单信息 + 证据 + 退款判断规则。"""
-    parts = [
-        render_system_message().content,
-        AGENT_ADDENDUM.format(max_steps=max_steps),
-    ]
-    order = state.get("refund_order")
-    if order:
-        parts.append(
-            "# 本轮订单信息（系统查询结果，权威数据，不要改写）\n"
-            + format_order_facts(order)
-        )
-    evidence = state.get("evidence")
-    if evidence:
-        parts.append("# 本轮知识库检索结果\n" + evidence)
-    if state.get("exit_route") == "refund":
-        parts.append(REFUND_ADDENDUM)
-    return "\n\n".join(parts)
 
 
 def _merge_actions(existing: list[dict], args: dict) -> list[dict]:
@@ -97,6 +85,48 @@ def _citation_payload(citations) -> list[dict]:
         }
         for citation in citations
     ]
+
+
+def _fallback_work(
+    static_system: BaseMessage,
+    state: ChatState,
+    current_user: BaseMessage,
+    *,
+    summary_text: str,
+    evidence: str | None,
+    order: dict | None,
+    refund: bool,
+) -> list[BaseMessage]:
+    """历史读失败时的降级视图：State 尾部 + 当前 user + 合并背景。
+
+    不再走 `build_agent_context`——State 消息没有 `db_id`，层规划会抛。
+    尾部按 `layer1_budget` 从后往前保留，最后把起点推到 HumanMessage，
+    不把半轮工具组发给上游。
+    """
+    budget = state.get("layer1_budget") or settings.context_turn_tokens
+    prior = list(state.get("messages", []))[:-1]
+    tail: list[BaseMessage] = []
+    used = 0
+    for message in reversed(prior):
+        cost = estimate_messages_tokens([message])
+        if tail and used + cost > budget:
+            break
+        tail.append(message)
+        used += cost
+    tail.reverse()
+    while tail and not isinstance(tail[0], HumanMessage):
+        tail.pop(0)
+
+    dynamic = build_dynamic_message(
+        summary=summary_text,
+        evidence=evidence,
+        order=order,
+        refund=refund,
+    )
+    work = [static_system, *tail, current_user]
+    if dynamic is not None:
+        work.append(dynamic)
+    return work
 
 
 def _budget_result(
@@ -147,36 +177,91 @@ async def run_react_loop(
         else max_tool_calls_per_step
     )
 
-    system_text = _system_prompt(state, steps_limit)
-    available = max(
-        256,
-        settings.context_token_budget
-        - count_tokens_approximately([SystemMessage(system_text)]),
+    static_system = build_static_system(steps_limit)
+    messages = list(state.get("messages", []))
+    current_user = (
+        messages[-1]
+        if messages and isinstance(messages[-1], HumanMessage)
+        else HumanMessage(state.get("user_message", ""))
     )
-    trimmed = trim_messages(
-        list(state.get("messages", [])),
-        max_tokens=available,
-        token_counter="approximate",
-        strategy="last",
-        start_on="human",
-        allow_partial=False,
-    )
-    work = [SystemMessage(system_text), *trimmed]
+    history_ctx = state.get("history_ctx", {}) or {}
+    summary_text = history_ctx.get("summary", "")
+    evidence = state.get("evidence")
+    order = state.get("refund_order")
+    refund = state.get("exit_route") == "refund"
+    conversation_id = state.get("conversation_id")
+
+    def _context(history: list[BaseMessage]):
+        return build_agent_context(
+            static_system=static_system,
+            history=history,
+            current_user=current_user,
+            summary_upto_msg_id=state.get("summary_upto_msg_id"),
+            layer1_from_msg_id=state.get("layer1_from_msg_id"),
+            summary_text=summary_text,
+            evidence=evidence,
+            order=order,
+            refund=refund,
+            assistant_prefix_chars=settings.context_assistant_prefix_chars,
+            model_window=settings.model_context_window,
+            max_output_tokens=settings.max_output_tokens,
+        )
+
+    if deps.load_history is None:
+        work = _context([]).messages
+    else:
+        try:
+            history = await deps.load_history(
+                conversation_id,
+                state.get("summary_upto_msg_id"),
+                state.get("layer1_from_msg_id"),
+                state.get("current_user_msg_id"),
+            )
+        except Exception as exc:  # noqa: BLE001 - 历史读失败不能让整轮失败
+            logger.warning(
+                "history_fallback conversation=%s error=%s",
+                conversation_id,
+                exc,
+            )
+            work = _fallback_work(
+                static_system,
+                state,
+                current_user,
+                summary_text=summary_text,
+                evidence=evidence,
+                order=order,
+                refund=refund,
+            )
+        else:
+            context = _context(history)
+            work = context.messages
+            if context.hard_trimmed:
+                logger.warning(
+                    "context_hard_trim conversation=%s dropped oldest layer1 groups",
+                    conversation_id,
+                )
 
     produced: list = []
     artifacts = TurnArtifacts()
     actions: list[dict] = []
     outcomes: list[ToolOutcome] = []
-    conversation_id = state.get("conversation_id")
     steps = 0
     tool_calls = 0
-    used = count_tokens_approximately(work)
+    used = estimate_messages_tokens(work)
 
     for step in range(1, steps_limit + 1):
         steps = step
         accumulated = None
         preamble_parts: list[str] = []
 
+        log_model_ctx(
+            conversation_id=conversation_id or 0,
+            turn_id=state.get("turn_id") or "",
+            step=step,
+            messages=work,
+            summary=summary_text,
+            tokens=estimate_messages_tokens(work),
+        )
         bound = deps.model.bind_tools(
             AGENT_TOOLS, max_tokens=settings.agent_max_output_tokens
         )
@@ -252,7 +337,7 @@ async def run_react_loop(
                 if rows:
                     emit({"type": "tool_trace", "rows": rows})
 
-                used = count_tokens_approximately(work)
+                used = estimate_messages_tokens(work)
                 if used > budget:
                     return _budget_result(
                         produced, actions, steps, tool_calls, used, emit
@@ -265,7 +350,7 @@ async def run_react_loop(
             if not preamble_parts:
                 emit({"type": "token", "text": final_text})
 
-            used = count_tokens_approximately(work)
+            used = estimate_messages_tokens(work)
             return {
                 "messages": produced,
                 "reply": final_text,
@@ -343,7 +428,7 @@ async def run_react_loop(
             )
             artifacts.citations = []
 
-        used = count_tokens_approximately(work)
+        used = estimate_messages_tokens(work)
         if used > budget:
             return _budget_result(
                 produced, actions, steps, tool_calls, used, emit

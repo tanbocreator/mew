@@ -8,6 +8,7 @@ from langchain_core.messages import AIMessage, HumanMessage
 from app.agent.react import run_react_loop
 from app.agent.tool_exec import build_trace_rows, execute_tool, wire_tool_call
 from app.config import settings
+from app.context.tokens import estimate_text_tokens
 from app.prompts.workflow import (
     AGENT_BUDGET_REPLY,
     EMPTY_REPLY_FAIL,
@@ -73,6 +74,97 @@ def _ai_message(calls: list[tuple[str, str]]) -> AIMessage:
             for name, call_id in calls
         ],
     )
+
+
+@pytest.mark.asyncio
+async def test_agent_uses_assembly_order_and_logs_model_ctx(caplog):
+    async def load_history(*args):
+        return [
+            HumanMessage("旧问题", additional_kwargs={"db_id": 1}),
+            AIMessage("旧回答", additional_kwargs={"db_id": 2}),
+        ]
+
+    model = ScriptedChatModel([text_chunks("新回答")])
+
+    with caplog.at_level("INFO", logger="app.context"):
+        result = await run_react_loop(
+            make_deps(model=model, load_history=load_history),
+            _state(),
+            lambda event: None,
+        )
+
+    sent = model.received[0]
+    assert sent[0].type == "system"
+    assert [message.content for message in sent[1:3]] == ["旧问题", "旧回答"]
+    assert sent[-1].content == "查一下订单 1001"
+    assert result["reply"] == "新回答"
+    assert "model_ctx" in caplog.text
+    assert "旧问题" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_evidence_goes_to_dynamic_message_not_system(caplog):
+    model = ScriptedChatModel([text_chunks("有依据的回答")])
+    state = {
+        **_state("这单能退吗"),
+        "evidence": "[1] 政策：签收 7 天内可退",
+        "exit_route": "business",
+    }
+
+    with caplog.at_level("INFO", logger="app.context"):
+        await run_react_loop(
+            make_deps(model=model), state, lambda event: None
+        )
+
+    sent = model.received[0]
+    assert "本轮知识库检索结果" not in sent[0].content
+    assert "[1] 政策：签收 7 天内可退" in sent[-1].content
+    assert sent[-1].type == "human"
+
+
+@pytest.mark.asyncio
+async def test_history_load_failure_falls_back_without_crashing(caplog):
+    async def broken(*args):
+        raise RuntimeError("库挂了")
+
+    model = ScriptedChatModel([text_chunks("仍然回答")])
+
+    with caplog.at_level("WARNING", logger="app.agent.react"):
+        result = await run_react_loop(
+            make_deps(model=model, load_history=broken),
+            _state(),
+            lambda event: None,
+        )
+
+    assert result["reply"] == "仍然回答"
+    assert model.received[0][0].type == "system"
+    assert model.received[0][-1].content == "查一下订单 1001"
+    assert "history_fallback" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_tool_result_is_capped(monkeypatch):
+    async def fake_run_tool(tool, call, **kwargs):
+        return ToolOutcome(
+            tool_call_id=call["id"],
+            name=tool.name,
+            ok=True,
+            content="长" * 5000,
+            elapsed_ms=0,
+        )
+
+    monkeypatch.setattr("app.agent.tool_exec.run_tool", fake_run_tool)
+    call = {
+        "name": "query_order",
+        "args": {"order_id": "1001"},
+        "id": "c1",
+        "type": "tool_call",
+    }
+
+    outcome = await execute_tool(call, 1, TurnArtifacts())
+
+    assert estimate_text_tokens(outcome.content) <= settings.tool_result_max_tokens
+    assert "工具结果过长" in outcome.content
 
 
 @pytest.mark.asyncio

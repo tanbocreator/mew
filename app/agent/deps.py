@@ -140,7 +140,10 @@ def default_deps(model: BaseChatModel) -> AgentDeps:
     客户端，单测只想要 `AgentDeps` 时不该被迫加载它们。
     """
     from app.agent.understanding import resolve_query
+    from app.context.budget import effective_rerank_top_k
+    from app.db import async_session_factory
     from app.llm import get_chat_model
+    from app.memory import rows_to_langchain
     from app.rag.gate import assess_evidence
     from app.rag.low_confidence import record_low_confidence
     from app.rag.query_understanding import build_expanded_queries
@@ -149,6 +152,7 @@ def default_deps(model: BaseChatModel) -> AgentDeps:
         retrieve as rag_retrieve,
         retrieve_multi as rag_retrieve_multi,
     )
+    from app.repositories.messages import list_after
 
     async def understand(
         question: str, history_ctx, *, selected_order_id: str | None = None
@@ -178,7 +182,7 @@ def default_deps(model: BaseChatModel) -> AgentDeps:
         return await rag_retrieve(
             question,
             strategy=Strategy.HYBRID_RERANK,
-            top_k=settings.rag_rerank_top_n,
+            top_k=effective_rerank_top_k(),
             plan=plan,
         )
 
@@ -188,8 +192,28 @@ def default_deps(model: BaseChatModel) -> AgentDeps:
         return await rag_retrieve_multi(
             queries,
             plan=plan,
-            top_k=settings.rag_rerank_top_n,
+            top_k=effective_rerank_top_k(),
         )
+
+    async def load_history(
+        conversation_id: int,
+        summary_upto_msg_id: int | None,
+        layer1_from_msg_id: int | None,
+        before_id: int | None,
+    ) -> list[BaseMessage]:
+        """从 MySQL 读 `id > summary_upto` 且 `id < before_id` 的消息。
+
+        `layer1_from_msg_id` 不在 SQL 里用：层 1/层 2 的切分交给
+        `build_agent_context`，这里只负责把候选历史读全。
+        """
+        async with async_session_factory() as session:
+            rows = await list_after(
+                session,
+                conversation_id,
+                after_id=summary_upto_msg_id,
+                before_id=before_id,
+            )
+        return rows_to_langchain(rows)
 
     async def assess(
         question: str, hits: Sequence[RetrievedChunk]
@@ -218,4 +242,5 @@ def default_deps(model: BaseChatModel) -> AgentDeps:
         retrieve_multi=retrieve_multi,
         assess=assess,
         record_low_confidence=record_low_confidence,
+        load_history=load_history,
     )

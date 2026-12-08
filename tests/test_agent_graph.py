@@ -108,7 +108,8 @@ async def test_knowledge_route_visits_retrieve_and_gate_then_agent():
     assert final.values["reply"] == "满 99 包邮"
     system = model.received[0][0]
     assert isinstance(system, SystemMessage)
-    assert "满 99 包邮" in system.content
+    assert "满 99 包邮" not in system.content
+    assert "满 99 包邮" in model.received[0][-1].content
 
 
 @pytest.mark.asyncio

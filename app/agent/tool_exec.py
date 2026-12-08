@@ -12,11 +12,13 @@ assistant 行的 `tool_calls` 只保留真正落地的调用，保证 tool_call_
 import json
 import logging
 from collections.abc import Sequence
+from dataclasses import replace
 
 from langchain_core.messages import AIMessage
 
 from app.agent.tools import AGENT_TOOLS_BY_NAME
 from app.config import settings
+from app.context.tokens import estimate_text_tokens, truncate_to_tokens
 from app.repositories.messages import MessageRow
 from app.tools.runner import (
     ToolOutcome,
@@ -63,16 +65,37 @@ async def execute_tool(
     artifacts_token = current_turn_artifacts.set(artifacts)
     try:
         if tool_call["name"] == "query_faq":
-            return await run_tool(
+            outcome = await run_tool(
                 tool,
                 tool_call,
                 timeout_seconds=settings.rag_tool_timeout_seconds,
                 max_retries=0,
             )
-        return await run_tool(tool, tool_call)
+        else:
+            outcome = await run_tool(tool, tool_call)
     finally:
         current_turn_artifacts.reset(artifacts_token)
         current_conversation_id.reset(conversation_token)
+    return _cap_outcome(outcome)
+
+
+def _cap_outcome(outcome: ToolOutcome) -> ToolOutcome:
+    """工具结果按 `TOOL_RESULT_MAX_TOKENS` 截断，State/MySQL/模型视图一致。
+
+    大工具结果会直接撑爆层 1 的原文预算；截断是上下文策略，代价是审计里
+    也看不到尾部。所有工具（含失败文案）都过这一道。
+    """
+    limit = settings.tool_result_max_tokens
+    if estimate_text_tokens(outcome.content) <= limit:
+        return outcome
+    return replace(
+        outcome,
+        content=truncate_to_tokens(
+            outcome.content,
+            limit,
+            marker="\n[工具结果过长，已截断]",
+        ),
+    )
 
 
 def build_trace_rows(
