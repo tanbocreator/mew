@@ -24,7 +24,7 @@ from app.db import async_session_factory, engine
 from app.llm import get_chat_model
 from app.logging_setup import configure_logging
 from app.rag.lifecycle import close_rag_clients, warmup_rag
-from app.routers import actions, chat, extract
+from app.routers import actions, chat, conversations, extract
 from app.write_queue import WriteQueue
 
 logger = logging.getLogger(__name__)
@@ -104,6 +104,7 @@ app = FastAPI(title="Mew help 智能客服", version="0.1.0", lifespan=lifespan)
 app.include_router(chat.router)
 app.include_router(extract.router)
 app.include_router(actions.router)
+app.include_router(conversations.router)
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
 
