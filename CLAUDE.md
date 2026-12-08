@@ -21,16 +21,16 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ### 分支现状（远程 `origin`：`git@github.com:tanbocreator/mew.git`，2026-12-01 添加）
 
 ```
-main                     ← 真身：ch01 + ch02 + ch03 + ch04 + ch05 + ch06（已合并并推送）
-ch07-context-management  ← 本章分支（实现完成；待合并）
+main                     ← 真身：ch01 + ch02 + ch03 + ch04 + ch05 + ch06 + ch07
+                           （2026-12-08 本地合并；远程 origin/main 尚未推送）
 ch06-intent-routing      ← 历史分支（已合并；远程保留备份）
 ch01-pure-conversation   ← 历史台阶（ch01 实现 + 误带的 ch02 spec），不再用
 ```
 
 `ch02-function-calling`、`ch03-rag`、`ch04-hybrid-rerank`、
 `ch05-langgraph-workflow` 都已合并进 main 后删除；`ch06-intent-routing`
-已合并，远程分支保留作历史备份。**不要直接改 main**；后续章节从 `main`
-开新分支。`origin` 用 SSH。本机 Git 的 HTTPS transport 已从官方
+已合并，远程分支保留作历史备份；`ch07-context-management` 本地合并后已删除。
+**不要直接改 main**；后续章节从 `main` 开新分支。`origin` 用 SSH。本机 Git 的 HTTPS transport 已从官方
 PortableGit 2.56.0.2 补回 `git-remote-http/https/ftps`（2026-12-01，
 安装位置不变）；但本机到 `github.com:443` 的网络当前不稳定，仓库统一走
 SSH。不要设置带空格的 `GIT_SSH_COMMAND`（本机 Git 会段错误），需要 SSH
