@@ -49,6 +49,51 @@
     font: 15px/1.7 "Yuanti SC", "PingFang SC", "Microsoft YaHei UI", "微软雅黑", system-ui, sans-serif;
   }
 
+  /* ch07 会话侧栏：左侧列出该用户全部会话，右侧仍是原来的聊天主区。 */
+  .app { flex: 1; display: flex; min-height: 0; width: 100%; }
+  #sidebar {
+    width: 240px; flex: none; display: flex; flex-direction: column;
+    background: var(--panel); border-right: 2px solid var(--line);
+    min-height: 0;
+  }
+  .sidebar-head {
+    padding: 14px 14px 10px; border-bottom: 2px solid var(--line);
+    display: flex; flex-direction: column; gap: 8px;
+  }
+  .sidebar-title { font-size: 14px; font-weight: 700; letter-spacing: .3px; }
+  .sidebar-head .new-chat { width: 100%; height: 34px; padding: 0 12px; font-size: 13px; }
+  #conv-list {
+    flex: 1; overflow-y: auto; padding: 8px;
+    display: flex; flex-direction: column; gap: 6px;
+  }
+  .conv-item {
+    width: 100%; height: auto; padding: 8px 10px; border-radius: 12px;
+    display: flex; flex-direction: column; align-items: flex-start; gap: 3px;
+    text-align: left; font-size: 12px; font-weight: 400;
+    background: var(--bg); color: var(--text);
+    border: 1.5px solid var(--line); box-shadow: none;
+  }
+  .conv-item:hover:not(:disabled) {
+    transform: none; box-shadow: none; border-color: var(--accent);
+  }
+  .conv-item:active:not(:disabled) { transform: none; box-shadow: none; }
+  .conv-item.active { border-color: var(--accent); background: var(--bg-deep); }
+  .conv-preview {
+    max-width: 100%; overflow: hidden; text-overflow: ellipsis;
+    white-space: nowrap; font-weight: 600;
+  }
+  .conv-meta {
+    width: 100%; display: flex; justify-content: space-between;
+    align-items: center; gap: 6px; color: var(--muted); font-size: 11px;
+  }
+  .conv-badge {
+    padding: 0 7px; border-radius: 999px; background: var(--bg-deep);
+    border: 1px solid var(--line); color: var(--accent-deep); font-size: 10px;
+  }
+  .conv-empty { padding: 12px 8px; color: var(--muted); font-size: 12px; text-align: center; }
+  #chat { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; }
+  @media (max-width: 700px) { #sidebar { width: 190px; } }
+
   header {
     padding: 12px 20px; background: var(--panel);
     border-bottom: 2px solid var(--line);
@@ -323,13 +368,22 @@
   </symbol>
 </svg>
 
+<div class="app">
+  <aside id="sidebar">
+    <div class="sidebar-head">
+      <div class="sidebar-title">会话</div>
+      <button id="new" class="new-chat">新对话</button>
+    </div>
+    <div id="conv-list"></div>
+  </aside>
+
+  <main id="chat">
 <header>
   <svg class="avatar" width="44" height="44" viewBox="0 0 64 64"><use href="#cat"/></svg>
   <div class="who">
     <h1>小猫客服</h1>
     <span class="sub">会话 <code id="sid"></code></span>
   </div>
-  <button id="new" class="ghost">新会话</button>
 </header>
 
 <div id="log"></div>
@@ -340,6 +394,8 @@
     <button id="send">发送</button>
   </div>
 </footer>
+  </main>
+</div>
 
 <script>
 let sessionId = crypto.randomUUID();   // 刷新页面即换新会话，这是刻意的
@@ -402,6 +458,125 @@ function bubble(role, text) {
   log.appendChild(row);
   log.scrollTop = log.scrollHeight;
   return el;
+}
+
+// ── ch07 会话侧栏：列出该用户全部会话，点击回载历史 ─────────────
+// 侧栏是增强功能：加载失败静默，不挡聊天主路径。旧会话用显式
+// conversation_id 续聊，刷新页面后 SessionStore 丢了映射也能接上。
+const sidebarList = document.getElementById("conv-list");
+let activeConversationId = null;
+let conversationsCache = [];
+
+function formatTime(value) {
+  if (!value) return "";
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return "";
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${pad(date.getMonth() + 1)}-${pad(date.getDate())} ` +
+    `${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+function renderConversations(items) {
+  conversationsCache = Array.isArray(items) ? items : [];
+  if (!sidebarList) return;
+  sidebarList.replaceChildren();
+
+  if (conversationsCache.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "conv-empty";
+    empty.textContent = "暂无会话";
+    sidebarList.appendChild(empty);
+    return;
+  }
+
+  for (const item of conversationsCache) {
+    if (!item || item.id == null) continue;
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className =
+      "conv-item" + (item.id === activeConversationId ? " active" : "");
+    button.dataset.id = String(item.id);
+
+    const preview = document.createElement("span");
+    preview.className = "conv-preview";
+    preview.textContent = item.preview || "（无消息）";
+
+    const meta = document.createElement("span");
+    meta.className = "conv-meta";
+    const time = document.createElement("span");
+    time.textContent = formatTime(item.updated_at);
+    meta.appendChild(time);
+    if (item.summarized) {
+      const badge = document.createElement("span");
+      badge.className = "conv-badge";
+      badge.textContent = "已摘要";
+      meta.appendChild(badge);
+    }
+
+    button.appendChild(preview);
+    button.appendChild(meta);
+    button.addEventListener("click", () => openConversation(item.id));
+    sidebarList.appendChild(button);
+  }
+}
+
+async function loadConversations() {
+  if (!sidebarList) return;                    // 旧 DOM 桩/无侧栏页面
+  try {
+    const resp = await fetch(
+      "/api/conversations?user_id=" + encodeURIComponent(userId),
+    );
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    const payload = await resp.json();
+    renderConversations(payload.items || []);
+  } catch (err) {
+    // 静默降级：侧栏没了，聊天照常。
+    console.debug("会话侧栏加载失败", err);
+  }
+}
+
+function renderHistory(items) {
+  for (const item of items || []) {
+    if (!item || !item.content) continue;      // 跳过 tool / 空正文
+    if (item.role === "user") bubble("user", item.content);
+    else if (item.role === "assistant") bubble("bot", item.content);
+  }
+}
+
+async function openConversation(id) {
+  if (sending) return;
+  activeConversationId = id;
+  sessionId = crypto.randomUUID();
+  document.getElementById("sid").textContent = String(id);
+  log.replaceChildren();
+  pinned = true;
+  renderConversations(conversationsCache);
+
+  try {
+    const resp = await fetch(
+      `/api/conversations/${id}/messages?user_id=` +
+        encodeURIComponent(userId),
+    );
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    const payload = await resp.json();
+    renderHistory(payload.items || []);
+  } catch (err) {
+    systemNote("历史加载失败，仍可继续聊天", true);
+  }
+
+  await loadConversations();
+  input.focus();
+}
+
+function newConversation() {
+  if (sending) return;
+  activeConversationId = null;
+  sessionId = crypto.randomUUID();
+  document.getElementById("sid").textContent = sessionId.slice(0, 8);
+  log.replaceChildren();
+  pinned = true;
+  renderConversations(conversationsCache);
+  input.focus();
 }
 
 // 工具名的中文说法。服务端发的是工具名（query_logistics），用户要看的是
@@ -948,6 +1123,12 @@ function handle(event, data, turn) {
     // 免得把已经显示的错误信息擦掉。
     turn.renderedDone = true;
     if (!turn.errored) renderAnswer(turn);
+    // 新会话的第一轮结束后才有 conversation_id：回填并刷新侧栏。
+    if (payload.conversation_id != null && activeConversationId === null) {
+      activeConversationId = payload.conversation_id;
+      document.getElementById("sid").textContent = String(activeConversationId);
+    }
+    loadConversations();
     return;
   } else if (event === "tool_start") {
     // 模型已经决定去查了，"正在打字"到此为止——再转下去是在骗人。
@@ -1027,6 +1208,7 @@ async function send(textOverride, extra) {
         session_id: sessionId,
         user_id: userId,
         message: text,
+        ...(activeConversationId ? { conversation_id: activeConversationId } : {}),
         ...(extra || {}),
       }),
     });
@@ -1069,16 +1251,8 @@ async function send(textOverride, extra) {
   }
 }
 
-// 刷新页面也能换新会话，但聊到一半想「另起一单」时不该逼人刷新——
-// 刷新会把屏幕上已有的记录全丢掉，而那正是他想留着的。
-newBtn.addEventListener("click", () => {
-  if (sending) return;
-  sessionId = crypto.randomUUID();
-  document.getElementById("sid").textContent = sessionId.slice(0, 8);
-  log.replaceChildren();
-  pinned = true;
-  input.focus();
-});
+// 新对话只清空当前界面并置空 conversation_id，旧会话留在侧栏可切回。
+newBtn.addEventListener("click", newConversation);
 
 sendBtn.addEventListener("click", () => send());
 input.addEventListener("keydown", (e) => {
@@ -1089,6 +1263,7 @@ input.addEventListener("input", () => {
   input.style.height = Math.min(input.scrollHeight, 140) + "px";
 });
 input.focus();
+loadConversations();
 </script>
 </body>
 </html>
