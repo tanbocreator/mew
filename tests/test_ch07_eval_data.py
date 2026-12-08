@@ -1,5 +1,7 @@
 """ch07 评估数据/配置的自检（不打上游）。"""
 
+import json
+
 from app.config import settings
 from app.context.budget import compute_budget
 from eval.run_ch07_eval import (
@@ -7,6 +9,8 @@ from eval.run_ch07_eval import (
     DEFAULT_CONFIG,
     DEFAULT_SCRIPT,
     DEMO_CONFIG,
+    DEMO_SCRIPT,
+    SUMMARY_SAMPLES,
 )
 
 
@@ -25,10 +29,34 @@ def test_demo_config_matches_spec():
     }
 
 
+def test_demo_script_is_long_enough_to_trigger_cascade():
+    assert len(DEMO_SCRIPT) >= 20
+    assert any("1001" in message for message in DEMO_SCRIPT)
+
+
 def test_case_names_include_required():
-    assert {"budget", "default-20", "sidebar-api", "full"}.issubset(
-        set(CASES)
-    )
+    assert {
+        "budget",
+        "default-20",
+        "sidebar-api",
+        "demo-cascade",
+        "summary-quality",
+        "nonblocking",
+        "full",
+    }.issubset(set(CASES))
+
+
+def test_summary_samples_have_required_fields():
+    rows = [
+        json.loads(line)
+        for line in SUMMARY_SAMPLES.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert len(rows) >= 3
+    for row in rows:
+        assert row["id"]
+        assert row["messages"]
+        assert row["must_include"]
 
 
 def test_default_config_layer1_fits_20_turns():

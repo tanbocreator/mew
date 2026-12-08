@@ -1,0 +1,4 @@
+{"id":"s1","messages":[{"role":"user","content":"订单 1001 的耳机能退吗？我上周买的，音质有问题。"},{"role":"assistant","content":"签收 3 天内可以退，我帮您核对订单。"},{"role":"user","content":"那我退，手机号 13800001234。"}],"must_include":["1001","退"],"must_not_include":["已退款","已到账"]}
+{"id":"s2","messages":[{"role":"user","content":"订单 2024 的猫粮漏发了，只收到一袋。"},{"role":"assistant","content":"抱歉，可以补发或退款，您选一个。"},{"role":"user","content":"不用补发，退钱吧。"}],"must_include":["2024","退"],"must_not_include":["已补发","已退款"]}
+{"id":"s3","messages":[{"role":"user","content":"你好"},{"role":"assistant","content":"您好，我是客服小猫。"},{"role":"user","content":"订单 3001 什么时候发货？"},{"role":"assistant","content":"仓库预计明天发出，发出后会有物流单号。"}],"must_include":["3001","发"],"must_not_include":["你好","今天一定","已送达"]}
+{"id":"s4","messages":[{"role":"user","content":"这款猫粮有 5kg 装吗？"},{"role":"assistant","content":"有的，5kg 装和 2kg 装都在售。"},{"role":"user","content":"那 5kg 的多少钱？"}],"must_include":["猫粮","5kg"],"must_not_include":["猫砂"]}
