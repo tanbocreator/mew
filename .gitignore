@@ -22,3 +22,6 @@ data/
 
 # 子代理执行计划的临时工作区（ledger / 任务简报 / 评审包）
 .superpowers/
+
+# ch07 运行日志（log/app.log 由运行期生成）
+log/
