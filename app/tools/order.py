@@ -11,43 +11,16 @@
 
 from langchain_core.tools import tool
 
-from app.tools._mock import mock_order_timeline, rng_for, tracking_no
-
-# ch06：退款判断需要品类（例外商品）与签收时间（7 天从签收起算）。
-_ORDER_CATEGORIES = ("宠物食品", "宠物用品", "服饰", "数码配件", "家居")
-_ORDER_PRODUCTS = (
-    "全价冻干猫粮",
-    "无谷低敏犬粮",
-    "豆腐猫砂 原味",
-    "膨润土猫砂 除臭型",
-    "宠物自动饮水机",
-    "逗猫棒 羽毛替换头",
-    "益生菌调理粉",
-    "驱虫滴剂 中型犬",
-)
+from mock_data.order import mock_order_facts, rng_for
 
 
 def lookup_order(order_id: str) -> dict:
     """按订单号派生一份确定性的 mock 订单。
 
-    `status / created_at / signed_at` 来自 `mock_order_timeline`，与
-    `query_logistics` 的轨迹共用同一条时间线；`amount / category / product`
-    各用独立随机流，互不影响。
+    实现归 `mock_data.order.mock_order_facts`：订单与物流轨迹共用同一条
+    时间线，`amount / category / product` 各用独立随机流，互不影响。
     """
-    timeline = mock_order_timeline(order_id)
-    amount_rng = rng_for("order_amount", order_id)
-    meta = rng_for("order_meta", order_id)
-
-    return {
-        "order_id": order_id,
-        "status": timeline.status,
-        "amount": round(amount_rng.uniform(29, 899), 2),
-        "created_at": timeline.created_at,
-        "signed_at": timeline.signed_at,
-        "category": meta.choice(_ORDER_CATEGORIES),
-        "product": meta.choice(_ORDER_PRODUCTS),
-        "tracking_no": tracking_no(order_id),
-    }
+    return mock_order_facts(order_id)
 
 
 def list_orders_for_user(user_id: str, limit: int = 3) -> list[dict]:
