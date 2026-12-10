@@ -20,6 +20,7 @@ import jsonschema
 from pydantic import ValidationError
 
 from app.config import settings
+from app.tools import audit
 from app.tools.catalog import catalog
 from app.tools.format import format_result
 from app.tools.runner import (
@@ -56,15 +57,36 @@ async def execute(
     name = tool_call.get("name") or "未知工具"
     started = time.perf_counter()
 
+    async def _done(
+        outcome: ToolOutcome, *, source: str, status: str | None = None
+    ) -> ToolOutcome:
+        """审计后返回；审计自身 best-effort，不会改变 outcome。"""
+        await audit.record_tool_audit(
+            conversation_id=conversation_id,
+            tool_call_id=outcome.tool_call_id,
+            tool_name=outcome.name,
+            source=source,
+            arguments=tool_call.get("args") or {},
+            result_summary=outcome.content if outcome.ok else None,
+            status=status or _status_for(outcome),
+            error=None if outcome.ok else outcome.content,
+            retries=outcome.retries,
+            elapsed_ms=outcome.elapsed_ms,
+        )
+        return outcome
+
     resolved = spec if spec is not None else catalog.get(name)
     if resolved is None:
         available = "、".join(item.name for item in catalog.specs())
-        return ToolOutcome(
-            tool_call_id=tool_call_id,
-            name=name,
-            ok=False,
-            content=f"没有名为 {name} 的工具。可用的工具是：{available}。",
-            elapsed_ms=_elapsed_ms(started),
+        return await _done(
+            ToolOutcome(
+                tool_call_id=tool_call_id,
+                name=name,
+                ok=False,
+                content=f"没有名为 {name} 的工具。可用的工具是：{available}。",
+                elapsed_ms=_elapsed_ms(started),
+            ),
+            source="unknown",
         )
 
     args = tool_call.get("args") or {}
@@ -72,25 +94,33 @@ async def execute(
         jsonschema.Draft202012Validator(resolved.parameters).iter_errors(args)
     )
     if errors:
-        return ToolOutcome(
-            tool_call_id=tool_call_id,
-            name=resolved.name,
-            ok=False,
-            content=_render_validation_errors(errors),
-            elapsed_ms=_elapsed_ms(started),
+        return await _done(
+            ToolOutcome(
+                tool_call_id=tool_call_id,
+                name=resolved.name,
+                ok=False,
+                content=_render_validation_errors(errors),
+                elapsed_ms=_elapsed_ms(started),
+            ),
+            source=resolved.source,
+            status=audit.STATUS_VALIDATION,
         )
 
     if resolved.permission == "write" and not allow_write:
-        return ToolOutcome(
-            tool_call_id=tool_call_id,
-            name=resolved.name,
-            ok=False,
-            content=(
-                "该操作需要用户确认后才能执行，请先征求用户同意，"
-                "不要声称已经完成。"
+        return await _done(
+            ToolOutcome(
+                tool_call_id=tool_call_id,
+                name=resolved.name,
+                ok=False,
+                content=(
+                    "该操作需要用户确认后才能执行，请先征求用户同意，"
+                    "不要声称已经完成。"
+                ),
+                elapsed_ms=_elapsed_ms(started),
+                denied=True,
             ),
-            elapsed_ms=_elapsed_ms(started),
-            denied=True,
+            source=resolved.source,
+            status=audit.STATUS_PERMISSION,
         )
 
     timeout = _timeout_for(resolved, timeout_seconds)
@@ -105,47 +135,60 @@ async def execute(
             )
         except ToolNotFound as exc:
             # 必须在 `except Exception` 之前：查不到是确定结果，不是故障。
-            return ToolOutcome(
-                tool_call_id=tool_call_id,
-                name=resolved.name,
-                ok=True,
-                content=str(exc),
-                elapsed_ms=_elapsed_ms(started),
-                not_found=True,
-                retries=attempt,
+            return await _done(
+                ToolOutcome(
+                    tool_call_id=tool_call_id,
+                    name=resolved.name,
+                    ok=True,
+                    content=str(exc),
+                    elapsed_ms=_elapsed_ms(started),
+                    not_found=True,
+                    retries=attempt,
+                ),
+                source=resolved.source,
             )
         except ToolRefusal as exc:
-            return ToolOutcome(
-                tool_call_id=tool_call_id,
-                name=resolved.name,
-                ok=True,
-                content=str(exc),
-                elapsed_ms=_elapsed_ms(started),
-                refused=True,
-                retries=attempt,
+            return await _done(
+                ToolOutcome(
+                    tool_call_id=tool_call_id,
+                    name=resolved.name,
+                    ok=True,
+                    content=str(exc),
+                    elapsed_ms=_elapsed_ms(started),
+                    refused=True,
+                    retries=attempt,
+                ),
+                source=resolved.source,
             )
         except ValidationError as exc:
-            return ToolOutcome(
-                tool_call_id=tool_call_id,
-                name=resolved.name,
-                ok=False,
-                content=(
-                    f"{_render_validation_error(exc)}。"
-                    "请修正参数后重新调用这个工具。"
+            return await _done(
+                ToolOutcome(
+                    tool_call_id=tool_call_id,
+                    name=resolved.name,
+                    ok=False,
+                    content=(
+                        f"{_render_validation_error(exc)}。"
+                        "请修正参数后重新调用这个工具。"
+                    ),
+                    elapsed_ms=_elapsed_ms(started),
+                    retries=attempt,
                 ),
-                elapsed_ms=_elapsed_ms(started),
-                retries=attempt,
+                source=resolved.source,
+                status=audit.STATUS_VALIDATION,
             )
         except Exception as exc:  # noqa: BLE001 - 工具失败要变成话回灌
             last_exc = exc
             if not _is_transient(exc):
-                return _failure_outcome(
-                    tool_call_id,
-                    resolved.name,
-                    exc,
-                    started=started,
-                    timeout=timeout,
-                    retries=attempt,
+                return await _done(
+                    _failure_outcome(
+                        tool_call_id,
+                        resolved.name,
+                        exc,
+                        started=started,
+                        timeout=timeout,
+                        retries=attempt,
+                    ),
+                    source=resolved.source,
                 )
             logger.warning(
                 "工具暂时性故障，%s：%s",
@@ -153,24 +196,39 @@ async def execute(
                 exc,
             )
         else:
-            return ToolOutcome(
-                tool_call_id=tool_call_id,
-                name=resolved.name,
-                ok=True,
-                content=format_result(resolved, message),
-                elapsed_ms=_elapsed_ms(started),
-                retries=attempt,
+            return await _done(
+                ToolOutcome(
+                    tool_call_id=tool_call_id,
+                    name=resolved.name,
+                    ok=True,
+                    content=format_result(resolved, message),
+                    elapsed_ms=_elapsed_ms(started),
+                    retries=attempt,
+                ),
+                source=resolved.source,
             )
 
     assert last_exc is not None  # attempts >= 1，循环至少跑过一次
-    return _failure_outcome(
-        tool_call_id,
-        resolved.name,
-        last_exc,
-        started=started,
-        timeout=timeout,
-        retries=attempts - 1,
+    return await _done(
+        _failure_outcome(
+            tool_call_id,
+            resolved.name,
+            last_exc,
+            started=started,
+            timeout=timeout,
+            retries=attempts - 1,
+        ),
+        source=resolved.source,
     )
+
+
+def _status_for(outcome: ToolOutcome) -> str:
+    """成功含 not_found/refused；失败再分超时与一般失败。"""
+    if outcome.ok:
+        return audit.STATUS_SUCCESS
+    if outcome.timed_out:
+        return audit.STATUS_TIMEOUT
+    return audit.STATUS_FAILURE
 
 
 def _timeout_for(spec: ToolSpec, explicit: float | None) -> float:

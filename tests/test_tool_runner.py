@@ -90,10 +90,13 @@ class _Spy:
     """
 
     name = "spy"
+    description = "spy"
 
     def __init__(self, inner, calls: list) -> None:
         self._inner = inner
         self._calls = calls
+        # ch08：run_tool → engine 需要 ToolSpec 的三要素；从被代理的真工具取。
+        self.args_schema = inner.args_schema
 
     async def ainvoke(self, tool_call: dict):
         self._calls.append(tool_call)
@@ -108,7 +111,7 @@ async def test_runner_does_not_retry_when_there_is_no_result(monkeypatch) -> Non
     这条同时钉住 `ok=True` + `not_found=True` 这个组合：工具没坏，
     只是没有结果。编排层据此决定这一对轨迹不落库（2026-10-19 的规矩）。
     """
-    monkeypatch.setattr("app.tools.runner.settings.tool_max_retries", 3)
+    monkeypatch.setattr("app.tools.engine.settings.tool_max_retries", 3)
     counter: list[int] = []
     tool = _counting_tool(
         failures=99, counter=counter, exc=ToolNotFound("常见问题库里没有找到")
@@ -129,14 +132,16 @@ async def test_runner_does_not_retry_on_validation_error(monkeypatch) -> None:
     `max_retries` 故意开到 3——不开的话"只重试一次"的实现也能让次数对得上，
     这条测试就抓不住那个 bug 了。
     """
-    monkeypatch.setattr("app.tools.runner.settings.tool_max_retries", 3)
+    monkeypatch.setattr("app.tools.engine.settings.tool_max_retries", 3)
     counter: list[int] = []
     calls: list[dict] = []
     tool = _counting_tool(failures=0, counter=counter, exc=RuntimeError("不该发生"))
 
     outcome = await run_tool(_Spy(tool, calls), _call("flaky", {}))
 
-    assert len(calls) == 1  # 一次就是一次，不许重试
+    # ch08：引擎在 ainvoke 之前用 JSON Schema 校验，工具一次都不会被调用；
+    # 旧实现是进了 ainvoke 才由 pydantic 拦下。两种都证明「不许重试」。
+    assert len(calls) == 0  # 前置校验拦下，一次都不调
     assert outcome.ok is False
     assert counter == []  # 函数体一次都没进去
     assert "order_id" in outcome.content  # 得说清是哪个参数错了
@@ -149,15 +154,15 @@ async def test_runner_retries_until_max_then_reports_failure(monkeypatch) -> Non
     mock 工具不会抖，这条是给将来接真实系统 API 留的位置——真实接口才是
     会抖的那个，而"抖一下就告诉用户查不到"是白丢的准确率。
     """
-    monkeypatch.setattr("app.tools.runner.settings.tool_max_retries", 2)
+    monkeypatch.setattr("app.tools.engine.settings.tool_max_retries", 2)
     counter: list[int] = []
-    tool = _counting_tool(failures=99, counter=counter, exc=RuntimeError("接口抖了"))
+    tool = _counting_tool(failures=99, counter=counter, exc=ConnectionError("接口抖了"))
 
     outcome = await run_tool(tool, _call("flaky", {"order_id": "A1"}))
 
     assert len(counter) == 3  # 首次 + 2 次重试
     assert outcome.ok is False
-    assert "RuntimeError" in outcome.content
+    assert "ConnectionError" in outcome.content
 
 
 @pytest.mark.asyncio
@@ -166,9 +171,9 @@ async def test_runner_recovers_within_the_retry_budget(monkeypatch) -> None:
 
     只测"重试到用完还是失败"的话，一个"重试但不采用结果"的实现也是绿的。
     """
-    monkeypatch.setattr("app.tools.runner.settings.tool_max_retries", 1)
+    monkeypatch.setattr("app.tools.engine.settings.tool_max_retries", 1)
     counter: list[int] = []
-    tool = _counting_tool(failures=1, counter=counter, exc=RuntimeError("抖了一下"))
+    tool = _counting_tool(failures=1, counter=counter, exc=ConnectionError("抖了一下"))
 
     outcome = await run_tool(tool, _call("flaky", {"order_id": "A1"}))
 
@@ -183,8 +188,8 @@ async def test_runner_treats_timeout_as_failure(monkeypatch) -> None:
     mock 工具不会超时，所以这里现造一个慢工具——没有这条，`wait_for` 那行
     写错了也看不出来，而那正是真实 API 最常见的失败形态。
     """
-    monkeypatch.setattr("app.tools.runner.settings.tool_timeout_seconds", 0.05)
-    monkeypatch.setattr("app.tools.runner.settings.tool_max_retries", 0)
+    monkeypatch.setattr("app.tools.engine.settings.tool_timeout_seconds", 0.05)
+    monkeypatch.setattr("app.tools.engine.settings.tool_max_retries", 0)
     counter: list[int] = []
 
     @tool
@@ -213,7 +218,7 @@ async def test_runner_reports_elapsed_ms() -> None:
 @pytest.mark.asyncio
 async def test_refusal_is_not_retried(monkeypatch) -> None:
     """证据不足是确定结果：重试不会让证据变多（spec §11.1）。"""
-    monkeypatch.setattr("app.tools.runner.settings.tool_max_retries", 3)
+    monkeypatch.setattr("app.tools.engine.settings.tool_max_retries", 3)
     counter: list[int] = []
     tool = _counting_tool(
         failures=99, counter=counter, exc=ToolRefusal("证据不足，先不猜")
@@ -230,7 +235,7 @@ async def test_refusal_is_not_retried(monkeypatch) -> None:
 @pytest.mark.asyncio
 async def test_refusal_is_checked_before_generic_exception(monkeypatch) -> None:
     """ToolRefusal 继承 Exception；接的顺序错了就会被当故障重试。"""
-    monkeypatch.setattr("app.tools.runner.settings.tool_max_retries", 3)
+    monkeypatch.setattr("app.tools.engine.settings.tool_max_retries", 3)
     counter: list[int] = []
     tool = _counting_tool(
         failures=99, counter=counter, exc=ToolRefusal("证据不足")
@@ -246,7 +251,7 @@ async def test_refusal_is_checked_before_generic_exception(monkeypatch) -> None:
 @pytest.mark.asyncio
 async def test_timeout_override_is_used(monkeypatch) -> None:
     """query_faq 需要比普通工具更长的超时；文案要报本次的值。"""
-    monkeypatch.setattr("app.tools.runner.settings.tool_timeout_seconds", 5)
+    monkeypatch.setattr("app.tools.engine.settings.tool_timeout_seconds", 5)
     counter: list[int] = []
 
     @tool
@@ -267,10 +272,10 @@ async def test_timeout_override_is_used(monkeypatch) -> None:
 
 @pytest.mark.asyncio
 async def test_max_retries_override(monkeypatch) -> None:
-    monkeypatch.setattr("app.tools.runner.settings.tool_max_retries", 3)
+    monkeypatch.setattr("app.tools.engine.settings.tool_max_retries", 3)
     counter: list[int] = []
     tool = _counting_tool(
-        failures=99, counter=counter, exc=RuntimeError("接口抖了")
+        failures=99, counter=counter, exc=ConnectionError("接口抖了")
     )
 
     outcome = await run_tool(
@@ -283,8 +288,8 @@ async def test_max_retries_override(monkeypatch) -> None:
 
 @pytest.mark.asyncio
 async def test_default_timeout_still_from_settings(monkeypatch) -> None:
-    monkeypatch.setattr("app.tools.runner.settings.tool_timeout_seconds", 0.01)
-    monkeypatch.setattr("app.tools.runner.settings.tool_max_retries", 0)
+    monkeypatch.setattr("app.tools.engine.settings.tool_timeout_seconds", 0.01)
+    monkeypatch.setattr("app.tools.engine.settings.tool_max_retries", 0)
 
     @tool
     async def slow(order_id: str) -> dict:
@@ -307,7 +312,7 @@ async def test_runner_does_not_swallow_cancellation(monkeypatch) -> None:
     断连就会伪装成工具失败被写进历史——用户重连后看到一句没发生过的
     "查询失败"，而那一轮其实是被他自己掐掉的。
     """
-    monkeypatch.setattr("app.tools.runner.settings.tool_max_retries", 3)
+    monkeypatch.setattr("app.tools.engine.settings.tool_max_retries", 3)
     counter: list[int] = []
     tool = _counting_tool(
         failures=99, counter=counter, exc=asyncio.CancelledError("客户端走了")

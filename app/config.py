@@ -137,6 +137,8 @@ class Settings(BaseSettings):
     # MCP 工具一次调用含一次网络往返，超时比内置工具宽。发现超时在
     # ch08 Task 5 另加（mcp_discovery_timeout_seconds）。
     mcp_tool_timeout_seconds: float = 10
+    # 审计的 result_summary 截断长度；审计是旁路，不存全文。
+    tool_audit_summary_chars: int = 500
 
     # ── ch05 LangGraph 编排 ──
     # 检查点落本地 SQLite；MySQL 仍是消息审计与业务事实源。目录不可写

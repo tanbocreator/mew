@@ -279,3 +279,40 @@ class FaithCase(Base):
         Index("idx_status", "status").ddl_if(dialect="mysql"),
         Index("idx_last_seen_at", "last_seen_at"),
     )
+
+
+class ToolAuditLog(Base):
+    """ch08 工具调用审计（spec §8.1）。
+
+    **不挂外键**：审计是观测，不是业务事实；外键会把审计写入和业务写入
+    绑死，业务行删了审计就该跟着没——这恰恰不是审计想要的行为。
+
+    状态是中文 ENUM，与 tickets 表的风格一致；`retries` / `elapsed_ms`
+    记录这一次调用（含重试）的真实开销。写入是 best-effort：失败只
+    warning，不改变工具结果。
+    """
+
+    __tablename__ = "tool_audit_logs"
+
+    id: Mapped[int] = mapped_column(BIGINT_ID, primary_key=True, autoincrement=True)
+    conversation_id: Mapped[int | None] = mapped_column(BIGINT_ID)
+    tool_call_id: Mapped[str | None] = mapped_column(String(64))
+    tool_name: Mapped[str] = mapped_column(String(128), nullable=False)
+    source: Mapped[str] = mapped_column(String(64), nullable=False)
+    arguments: Mapped[dict | None] = mapped_column(JSON)
+    result_summary: Mapped[str | None] = mapped_column(Text)
+    status: Mapped[str] = mapped_column(
+        Enum(
+            "成功",
+            "失败",
+            "超时",
+            "校验拦下",
+            "权限拒绝",
+            name="tool_audit_status",
+        ),
+        nullable=False,
+    )
+    error: Mapped[str | None] = mapped_column(Text)
+    retries: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    elapsed_ms: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())

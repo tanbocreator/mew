@@ -59,6 +59,24 @@ def _no_rag_lifecycle(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _no_real_tool_audit(monkeypatch, request):
+    """单测不连真库写审计。
+
+    `run_tool` / 引擎每条工具调用都会写审计；不拦的话，既有工具测试会
+    每条调用都去连一次真 MySQL（2s 超时 + 网络依赖）。要验证真实
+    `record_tool_audit` 行为的用例加 `@pytest.mark.real_tool_audit`。
+    """
+    if request.node.get_closest_marker("real_tool_audit"):
+        return
+    from app.tools import audit
+
+    async def noop(**kwargs):
+        return None
+
+    monkeypatch.setattr(audit, "record_tool_audit", noop)
+
+
+@pytest.fixture(autouse=True)
 def _no_agent_lifecycle(monkeypatch):
     """`TestClient` 用例不落 `data/checkpoints.sqlite`、不碰真模型。
 
