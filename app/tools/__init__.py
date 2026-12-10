@@ -1,28 +1,24 @@
-"""工具注册表（spec §6.1）。
-
-路由绑定模型、编排执行、测试断言工具清单，全从这一处拿。散在各处的结果是
-"新加了一个工具但忘了绑"——症状是模型偶尔不调某个工具，看起来像运气问题。
+"""工具层入口：登记内置工具、发现插件、暴露兼容清单（ch08 spec §5.2）。
 
 **工具清单本身就是 Prompt 的一部分**：加一个工具等于给模型多一个选择，
 所以加工具要连同评估集一起改，不能只改代码。
+
+ch08 起清单不再手写：`register_builtins()` 登记五个内置工具，
+`load_plugins()` 扫 `app/tools/plugins/`，`catalog` 合并内置与 MCP。
+`ALL_TOOLS` / `TOOLS_BY_NAME` 保留给旧调用点（脚本、既有测试）；Agent
+运行时用的是 per-turn 的 `catalog.snapshot()`。
 """
 
-from langchain_core.tools import BaseTool
+from app.tools.builtins import register_builtins
+from app.tools.registry import load_plugins
 
-from app.tools.faq import query_faq
-from app.tools.logistics import query_logistics
-from app.tools.order import query_order
-from app.tools.product import query_product
-from app.tools.ticket import create_ticket
+register_builtins()
+load_plugins()
 
-# 顺序即模型看到的顺序。前两个是演示里最常走的路径，`create_ticket`
-# 放最后收尾——它是个有副作用的工具，排前面会让模型更容易顺手建单。
-ALL_TOOLS: list[BaseTool] = [
-    query_order,
-    query_logistics,
-    query_faq,
-    query_product,
-    create_ticket,
-]
+# import 放在登记之后：catalog 在构造时对内置清单做快照，先登记再建目录。
+from app.tools.catalog import catalog  # noqa: E402
 
-TOOLS_BY_NAME: dict[str, BaseTool] = {tool.name: tool for tool in ALL_TOOLS}
+ALL_TOOLS = catalog.agent_tools()
+TOOLS_BY_NAME = {spec.name: spec.tool for spec in catalog.specs()}
+
+__all__ = ["ALL_TOOLS", "TOOLS_BY_NAME"]
