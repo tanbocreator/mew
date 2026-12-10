@@ -165,11 +165,18 @@ class ToolSpec:
     permission: Literal["read", "write"] = "read"
     server_name: str | None = None
     timeout_seconds: float | None = None  # None = 按来源取默认值
+    max_retries: int | None = None        # None = 读工具用 tool_max_retries，写工具 0
 ```
 
 内置工具的 `parameters` 从 `tool.args_schema.model_json_schema()` 取；MCP
 工具从适配器转换后的 `args_schema` 取。三样缺一不可，注册时校验，缺了直接
 报错（启动失败），不允许静默进清单。
+
+`query_faq` 在注册时写死 `timeout_seconds=rag_tool_timeout_seconds`、
+`max_retries=0`（改写 + 嵌入 + 混合检索 + 重排 + 自评，重试没有意义），
+把 ch04 的特例从 `execute_tool` 的 if 分支挪进注册表；其余内置工具用
+`tool_timeout_seconds` / `tool_max_retries`，MCP 工具用
+`mcp_tool_timeout_seconds`。
 
 ### 5.2 内置注册与插件自动发现
 
