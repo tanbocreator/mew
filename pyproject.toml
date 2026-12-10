@@ -8,6 +8,7 @@ dependencies = [
     "aiosqlite>=0.22.1",
     "cryptography>=50.0.2",
     "fastapi>=0.143.0",
+    "jsonschema>=4.26.0",
     "langchain>=1.4.4",
     "langchain-openai>=1.7.0",
     "langgraph>=1.2.14",

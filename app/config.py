@@ -130,10 +130,13 @@ class Settings(BaseSettings):
     db_name: str = "mew"
 
     # ── 工具 ──
-    # 只对超时和工具内部异常重试（spec §6.3）。mock 工具不会超时，
-    # 这条是给将来接真实系统 API 留的位置——真实接口才是会抖的那个。
+    # 只对超时和网络连接类暂时性故障重试（ch08 spec §6.2）。业务空结果、
+    # 校验失败、权限拒绝、写操作一律不重试。
     tool_timeout_seconds: float = 5
     tool_max_retries: int = 1
+    # MCP 工具一次调用含一次网络往返，超时比内置工具宽。发现超时在
+    # ch08 Task 5 另加（mcp_discovery_timeout_seconds）。
+    mcp_tool_timeout_seconds: float = 10
 
     # ── ch05 LangGraph 编排 ──
     # 检查点落本地 SQLite；MySQL 仍是消息审计与业务事实源。目录不可写
