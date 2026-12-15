@@ -12,12 +12,12 @@ import pytest
 from app.tools import ALL_TOOLS, TOOLS_BY_NAME
 from app.tools.order import list_orders_for_user, lookup_order
 from app.tools.runner import run_tool
+from mcp_servers.logistics import query_logistics
 
 # 每个 mock 工具**允许**出现在 JSON Schema 里的形参，一个不多一个不少。
 EXPECTED_PARAMS = {
     "query_order": {"order_id"},
     "query_product": {"product_id"},
-    "query_logistics": {"order_id"},
 }
 
 
@@ -60,7 +60,6 @@ def test_every_tool_has_a_description(tool) -> None:
     [
         ("query_order", {"order_id": "A20261016001"}),
         ("query_product", {"product_id": "P10086"}),
-        ("query_logistics", {"order_id": "A20261016001"}),
     ],
 )
 async def test_mock_tools_are_stable_for_same_input(name: str, args: dict) -> None:
@@ -108,7 +107,7 @@ async def test_order_and_logistics_agree_on_tracking_no() -> None:
     ——用户拿着两份对不上的数据来问，这锅得我们背。
     """
     order = await _content("query_order", {"order_id": "A20261016001"})
-    logistics = await _content("query_logistics", {"order_id": "A20261016001"})
+    logistics = query_logistics("A20261016001")
     assert order["tracking_no"] == logistics["tracking_no"]
 
 
@@ -118,7 +117,7 @@ async def test_logistics_traces_are_ordered_in_time() -> None:
 
     时间倒流的轨迹会让模型在回答里露馅（"已在 10:00 签收，将于 12:00 派送"）。
     """
-    traces = (await _content("query_logistics", {"order_id": "A20261016001"}))["traces"]
+    traces = query_logistics("A20261016001")["traces"]
     assert len(traces) >= 2
     times = [t["time"] for t in traces]
     assert times == sorted(times)
@@ -141,13 +140,13 @@ async def test_order_and_logistics_dates_are_consistent() -> None:
         "X2",
     ):
         order = lookup_order(order_id)
-        logistics = await _content("query_logistics", {"order_id": order_id})
+        logistics = query_logistics(order_id)
         traces = logistics["traces"]
 
         assert traces, order_id
         assert order["created_at"] <= traces[0]["time"][:10], order_id
         if order["status"] == "已签收":
-            assert traces[-1]["status"] == "已签收", order_id
+            assert traces[-1]["status_code"] == "SIGNED", order_id
             assert order["signed_at"] == traces[-1]["time"][:10], order_id
         else:
             assert order["signed_at"] is None, order_id

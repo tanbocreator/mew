@@ -16,10 +16,11 @@ from dataclasses import replace
 
 from langchain_core.messages import AIMessage
 
-from app.agent.tools import AGENT_TOOLS_BY_NAME
 from app.config import settings
 from app.context.tokens import estimate_text_tokens, truncate_to_tokens
 from app.repositories.messages import MessageRow
+from app.agent.tools import suggest_actions
+from app.tools.catalog import catalog
 from app.tools.runner import (
     ToolOutcome,
     TurnArtifacts,
@@ -48,31 +49,31 @@ async def execute_tool(
     tool_call: dict, conversation_id: int, artifacts: TurnArtifacts
 ) -> ToolOutcome:
     """执行一个调用；未知工具、超时、参数错误都变成 `ToolOutcome`。"""
-    tool = AGENT_TOOLS_BY_NAME.get(tool_call["name"])
-    if tool is None:
-        return ToolOutcome(
-            tool_call_id=tool_call.get("id") or "",
-            name=tool_call["name"],
-            ok=False,
-            content=(
-                f"没有名为 {tool_call['name']} 的工具。"
-                f"可用的工具是：{'、'.join(AGENT_TOOLS_BY_NAME)}。"
-            ),
-            elapsed_ms=0,
-        )
+    name = tool_call["name"]
+    if name == "suggest_actions":
+        # 元工具不在 catalog 里（不进注册中心、不落审计/轨迹）。
+        tool = suggest_actions
+    else:
+        spec = catalog.get(name)
+        if spec is None:
+            available = "、".join(item.name for item in catalog.specs())
+            return ToolOutcome(
+                tool_call_id=tool_call.get("id") or "",
+                name=name,
+                ok=False,
+                content=(
+                    f"没有名为 {name} 的工具。"
+                    f"可用的工具是：{available}。"
+                ),
+                elapsed_ms=0,
+            )
+        tool = spec.tool
 
     conversation_token = set_current_conversation(conversation_id)
     artifacts_token = current_turn_artifacts.set(artifacts)
     try:
-        if tool_call["name"] == "query_faq":
-            outcome = await run_tool(
-                tool,
-                tool_call,
-                timeout_seconds=settings.rag_tool_timeout_seconds,
-                max_retries=0,
-            )
-        else:
-            outcome = await run_tool(tool, tool_call)
+        # query_faq 的长超时/零重试登记在 catalog spec 里，不再在这里特判。
+        outcome = await run_tool(tool, tool_call)
     finally:
         current_turn_artifacts.reset(artifacts_token)
         current_conversation_id.reset(conversation_token)

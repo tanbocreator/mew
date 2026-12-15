@@ -7,7 +7,6 @@
 
 from app.config import settings
 from app.tools.faq import query_faq
-from app.tools.logistics import query_logistics
 from app.tools.order import query_order
 from app.tools.product import query_product
 from app.tools.registry import register_tool
@@ -15,9 +14,12 @@ from app.tools.ticket import create_ticket
 
 
 def register_builtins() -> None:
-    """登记五个内置工具；重复调用会因重名抛 `ToolRegistryError`。"""
+    """登记四个内置工具；重复调用会因重名抛 `ToolRegistryError`。
+
+    ch08 起物流查询由物流 MCP Server 接管（`query_logistics` 同名），
+    内置清单里不再有它。
+    """
     register_tool(query_order)
-    register_tool(query_logistics)
     register_tool(
         query_faq,
         timeout_seconds=settings.rag_tool_timeout_seconds,

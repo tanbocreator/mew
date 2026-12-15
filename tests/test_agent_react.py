@@ -226,7 +226,7 @@ async def test_multi_step_order_then_logistics():
     result, events, _ = await _run(
         [
             call_chunks(("query_order", '{"order_id": "1001"}', "c1")),
-            call_chunks(("query_logistics", '{"order_id": "1001"}', "c2")),
+            call_chunks(("query_product", '{"product_id": "P1"}', "c2")),
             text_chunks("订单已发货，物流运输中"),
         ]
     )
@@ -235,7 +235,7 @@ async def test_multi_step_order_then_logistics():
     assert result["agent_tool_calls"] == 2
     assert [e["name"] for e in events if e["type"] == "tool_start"] == [
         "query_order",
-        "query_logistics",
+        "query_product",
     ]
     assert result["reply"] == "订单已发货，物流运输中"
 
@@ -246,7 +246,7 @@ async def test_multiple_tool_calls_in_one_step():
         [
             call_chunks(
                 ("query_order", '{"order_id": "1001"}', "c1"),
-                ("query_logistics", '{"order_id": "1001"}', "c2"),
+                ("query_product", '{"product_id": "P1"}', "c2"),
             ),
             text_chunks("订单和物流都查到了"),
         ]
@@ -255,7 +255,7 @@ async def test_multiple_tool_calls_in_one_step():
     assert result["agent_steps"] == 2
     assert result["agent_tool_calls"] == 2
     names = [e["name"] for e in events if e["type"] == "tool_start"]
-    assert names == ["query_order", "query_logistics"]
+    assert names == ["query_order", "query_product"]
     trace = [e for e in events if e["type"] == "tool_trace"][0]
     assert [row.role for row in trace["rows"]] == [
         "assistant",
@@ -270,9 +270,9 @@ async def test_extra_tool_calls_truncated():
         [
             call_chunks(
                 ("query_order", '{"order_id": "1001"}', "c1"),
-                ("query_logistics", '{"order_id": "1001"}', "c2"),
+                ("query_product", '{"product_id": "P1"}', "c2"),
                 ("query_order", '{"order_id": "1002"}', "c3"),
-                ("query_logistics", '{"order_id": "1002"}', "c4"),
+                ("query_product", '{"product_id": "P2"}', "c4"),
             ),
             text_chunks("只查了前两个"),
         ],
@@ -282,7 +282,7 @@ async def test_extra_tool_calls_truncated():
     assert result["agent_tool_calls"] == 2
     assert [e["name"] for e in events if e["type"] == "tool_start"] == [
         "query_order",
-        "query_logistics",
+        "query_product",
     ]
     trace = [e for e in events if e["type"] == "tool_trace"][0]
     assert len(trace["rows"]) == 3
@@ -417,8 +417,8 @@ def test_wire_tool_call_keeps_arguments_as_json_string():
 
 def test_trace_rows_pair_usable_tools():
     rows = build_trace_rows(
-        1, _ai_message([("query_order", "c1"), ("query_logistics", "c2")]),
-        [_outcome("query_order", "c1"), _outcome("query_logistics", "c2")],
+        1, _ai_message([("query_order", "c1"), ("query_product", "c2")]),
+        [_outcome("query_order", "c1"), _outcome("query_product", "c2")],
     )
 
     assert [row.role for row in rows] == ["assistant", "tool", "tool"]
@@ -428,10 +428,10 @@ def test_trace_rows_pair_usable_tools():
 
 def test_trace_rows_exclude_not_found_and_refused():
     rows = build_trace_rows(
-        1, _ai_message([("query_order", "c1"), ("query_logistics", "c2")]),
+        1, _ai_message([("query_order", "c1"), ("query_product", "c2")]),
         [
             _outcome("query_order", "c1", not_found=True),
-            _outcome("query_logistics", "c2"),
+            _outcome("query_product", "c2"),
         ],
     )
 
@@ -451,10 +451,10 @@ def test_trace_rows_exclude_suggest_actions():
 
 def test_trace_rows_all_unusable_is_empty():
     rows = build_trace_rows(
-        1, _ai_message([("query_faq", "c1"), ("query_logistics", "c2")]),
+        1, _ai_message([("query_faq", "c1"), ("query_product", "c2")]),
         [
             _outcome("query_faq", "c1", not_found=True),
-            _outcome("query_logistics", "c2", refused=True),
+            _outcome("query_product", "c2", refused=True),
         ],
     )
 
@@ -470,34 +470,11 @@ def test_trace_rows_include_faults():
     assert [row.role for row in rows] == ["assistant", "tool"]
 
 
-@pytest.mark.asyncio
-async def test_execute_tool_uses_rag_timeout_for_query_faq(monkeypatch):
-    captured: dict = {}
+def test_query_faq_spec_carries_rag_timeout_and_no_retry():
+    """ch08：query_faq 的长超时/零重试挪进注册表，不再靠 execute_tool 特判。"""
+    from app.tools.catalog import catalog
 
-    async def fake_run_tool(tool, call, **kwargs):
-        captured.update(kwargs)
-        return ToolOutcome(
-            tool_call_id=call["id"],
-            name=tool.name,
-            ok=True,
-            content="ok",
-            elapsed_ms=0,
-        )
-
-    monkeypatch.setattr("app.agent.tool_exec.run_tool", fake_run_tool)
-
-    await execute_tool(
-        {
-            "name": "query_faq",
-            "args": {"question": "邮费是多少"},
-            "id": "c1",
-            "type": "tool_call",
-        },
-        1,
-        TurnArtifacts(),
-    )
-
-    assert captured == {
-        "timeout_seconds": settings.rag_tool_timeout_seconds,
-        "max_retries": 0,
-    }
+    spec = catalog.get("query_faq")
+    assert spec is not None
+    assert spec.timeout_seconds == settings.rag_tool_timeout_seconds
+    assert spec.max_retries == 0

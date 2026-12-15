@@ -15,6 +15,12 @@ def query_tracking(order_id: str) -> dict:
 
 
 @tool
+def query_logistics(order_id: str) -> dict:
+    """查物流（ch08 起由 MCP 接管这个名字）。"""
+    return {"order_id": order_id}
+
+
+@tool
 def query_warranty(order_id: str) -> dict:
     """查在保。"""
     return {"order_id": order_id}
@@ -57,6 +63,17 @@ async def test_refresh_adds_mcp_tools_with_source_and_permission():
     assert logistic.source == "mcp:logistics"
     assert logistic.permission == "read"
     assert catalog.get("query_warranty").source == "mcp:after_sales"
+
+
+@pytest.mark.asyncio
+async def test_mcp_takes_over_query_logistics_name():
+    set_mcp_client_for_tests(
+        FakeClient({"logistics": [query_logistics], "after_sales": []})
+    )
+    await catalog.refresh()
+    spec = catalog.get("query_logistics")
+    assert spec is not None
+    assert spec.source == "mcp:logistics"
 
 
 @pytest.mark.asyncio

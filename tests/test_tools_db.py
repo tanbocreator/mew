@@ -64,8 +64,8 @@ async def _ticket_count(factory) -> int:
         return len((await session.scalars(select(Ticket))).all())
 
 
-def test_registry_has_five_tools() -> None:
-    """注册表就是模型能看到的全部工具（spec §6.1）。
+def test_registry_has_four_builtin_tools() -> None:
+    """注册表就是模型能看到的全部内置工具（ch08 起物流由 MCP 接管）。
 
     数一遍不是形式主义：漏绑一个工具的症状是"模型偶尔不调它"，
     看起来像运气问题，而根因在一行 import 上。
@@ -73,7 +73,6 @@ def test_registry_has_five_tools() -> None:
     assert {t.name for t in ALL_TOOLS} == {
         "query_order",
         "query_product",
-        "query_logistics",
         "query_faq",
         "create_ticket",
     }

@@ -88,3 +88,68 @@ def format_result(spec: ToolSpec, message: ToolMessage) -> str:
     if structured is not None:
         return json.dumps(structured, ensure_ascii=False, default=str)
     return text
+
+
+# ── 三个业务 MCP 工具的 formatter（ch08 spec §7）─────────────────────────
+# 只挑回答用得上的字段；内部枚举码翻成人话；没拿到结构化对象时退回文本。
+
+_LOGISTICS_STATUS = {
+    "PICKED_UP": "已揽收",
+    "SORTING": "到达分拣中心",
+    "IN_TRANSIT": "运输中",
+    "DELIVERING": "派送中",
+    "SIGNED": "已签收",
+}
+_WARRANTY_STATUS = {"IN_WARRANTY": "在保", "EXPIRED": "已过保"}
+_RETURN_STAGE = {
+    "APPLIED": "已申请",
+    "REVIEWING": "审核中",
+    "RECEIVED": "已收货",
+    "REFUNDING": "退款中",
+    "COMPLETED": "已完成",
+}
+
+
+@register_formatter("query_logistics")
+def _format_logistics(structured: dict | None, text: str) -> str:
+    if not isinstance(structured, dict):
+        return text
+    order_id = structured.get("order_id") or ""
+    tracking = structured.get("tracking_no") or "—"
+    lines = [f"订单 {order_id} 物流轨迹（快递单号 {tracking}）："]
+    for index, trace in enumerate(structured.get("traces") or [], 1):
+        code = trace.get("status_code")
+        label = _LOGISTICS_STATUS.get(code, str(code or ""))
+        lines.append(f"{index}. {trace.get('time', '')} {label}")
+    return "\n".join(lines)
+
+
+@register_formatter("query_warranty")
+def _format_warranty(structured: dict | None, text: str) -> str:
+    if not isinstance(structured, dict):
+        return text
+    code = structured.get("warranty_code")
+    status = _WARRANTY_STATUS.get(code, str(code or ""))
+    category = structured.get("category") or "该商品"
+    until = structured.get("warranty_until") or "—"
+    order_id = structured.get("order_id") or ""
+    return (
+        f"订单 {order_id} 的「{category}」在保状态：{status}"
+        f"（保修截止 {until}）。"
+    )
+
+
+@register_formatter("query_return_progress")
+def _format_return_progress(structured: dict | None, text: str) -> str:
+    if not isinstance(structured, dict):
+        return text
+    code = structured.get("stage_code")
+    stage = _RETURN_STAGE.get(code, str(code or ""))
+    order_id = structured.get("order_id") or ""
+    return_no = structured.get("return_no") or "—"
+    submitted = structured.get("submitted_at") or "—"
+    updated = structured.get("updated_at") or "—"
+    return (
+        f"订单 {order_id} 的退货单 {return_no} 当前进度：{stage}"
+        f"（提交于 {submitted}，最近更新 {updated}）。"
+    )

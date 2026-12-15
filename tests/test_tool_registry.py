@@ -28,8 +28,7 @@ def _clean_registry():
 def test_builtins_have_name_description_and_schema():
     specs = registry_specs()
     assert [s.name for s in specs] == [
-        "query_order", "query_logistics", "query_faq",
-        "query_product", "create_ticket",
+        "query_order", "query_faq", "query_product", "create_ticket",
     ]
     for spec in specs:
         assert spec.name and spec.description

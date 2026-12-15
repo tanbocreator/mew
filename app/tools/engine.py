@@ -61,6 +61,9 @@ async def execute(
         outcome: ToolOutcome, *, source: str, status: str | None = None
     ) -> ToolOutcome:
         """审计后返回；审计自身 best-effort，不会改变 outcome。"""
+        if outcome.name == "suggest_actions":
+            # 纯 UI 元工具：不进注册中心、不落审计、不落工具轨迹（spec §5.3）。
+            return outcome
         await audit.record_tool_audit(
             conversation_id=conversation_id,
             tool_call_id=outcome.tool_call_id,

@@ -23,7 +23,6 @@ from langchain_core.messages import (
 from app.agent.deps import AgentDeps, Emit
 from app.agent.state import ChatState
 from app.agent.tool_exec import build_trace_rows, execute_tool
-from app.agent.tools import AGENT_TOOLS
 from app.config import settings
 from app.context.assembly import (
     build_agent_context,
@@ -247,6 +246,8 @@ async def run_react_loop(
     outcomes: list[ToolOutcome] = []
     steps = 0
     tool_calls = 0
+    # ch08：本轮可绑定的工具来自 catalog 快照（含 MCP 工具）+ suggest_actions。
+    agent_tools = deps.agent_tools_for(state.get("tool_snapshot"))
     used = estimate_messages_tokens(work)
     # AGENT_TOKEN_BUDGET 是「这一轮循环新增多少」的预算，不是整个上下文
     # 的绝对上限。ch07 把历史预算提到 60k 后，拿绝对 used 比 12k 会把所有
@@ -267,7 +268,7 @@ async def run_react_loop(
             tokens=estimate_messages_tokens(work),
         )
         bound = deps.model.bind_tools(
-            AGENT_TOOLS, max_tokens=settings.agent_max_output_tokens
+            agent_tools, max_tokens=settings.agent_max_output_tokens
         )
         async for chunk in bound.astream(work):
             accumulated = chunk if accumulated is None else accumulated + chunk

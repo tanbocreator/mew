@@ -12,8 +12,10 @@ from dataclasses import dataclass
 
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import BaseMessage, HumanMessage, SystemMessage
+from langchain_core.tools import BaseTool
 from langgraph.config import get_stream_writer
 
+from app.agent.tools import agent_tools_for as default_agent_tools_for
 from app.agent.understanding import QueryUnderstanding
 from app.config import settings
 from app.prompts.intent import (
@@ -51,6 +53,10 @@ class AgentDeps:
     record_low_confidence: Callable[..., Awaitable[bool]]
     # ch07：Agent 从 MySQL 读层 2/层 1 历史；None = 没有历史（单测默认）。
     load_history: Callable[..., Awaitable[list[BaseMessage]]] | None = None
+    # ch08：按本轮工具快照解析 Agent 可见工具；默认走 catalog + suggest_actions。
+    agent_tools_for: Callable[[Sequence[dict] | None], list[BaseTool]] = (
+        default_agent_tools_for
+    )
 
 
 def default_classify_intent(

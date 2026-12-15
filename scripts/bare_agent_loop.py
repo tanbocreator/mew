@@ -114,8 +114,8 @@ class _FakeLoopModel:
                 "",
                 tool_calls=[
                     {
-                        "name": "query_logistics",
-                        "args": {"order_id": "1001"},
+                        "name": "query_product",
+                        "args": {"product_id": "P1"},
                         "id": "fake-call-2",
                         "type": "tool_call",
                     }

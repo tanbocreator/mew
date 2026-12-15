@@ -91,7 +91,7 @@ async def test_multi_step_order_then_logistics():
     model = ScriptedModel(
         [
             _call("query_order", "1001", "c1"),
-            _call("query_logistics", "1001", "c2"),
+            _call("query_product", "P1", "c2"),
             AIMessage("订单已发货，物流运输中"),
         ]
     )
@@ -104,7 +104,7 @@ async def test_multi_step_order_then_logistics():
         if isinstance(message, AIMessage)
         for call in message.tool_calls
     ]
-    assert names == ["query_order", "query_logistics"]
+    assert names == ["query_order", "query_product"]
     assert result.steps == 3
     assert result.tool_calls == 2
     assert result.stopped == "converged"
