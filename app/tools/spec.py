@@ -35,18 +35,17 @@ def _parameters_of(tool: BaseTool) -> dict[str, Any]:
     """从 LangChain 工具取 JSON Schema 参数定义。
 
     `@tool` 生成的是 pydantic 类；MCP 适配器也可能直接给 dict。两种情况
-    都收，拿不到就返回空对象 schema——空 schema 意味着执行前校验放行，
-    但至少不是崩溃。
+    都收。**拿不到就报错**：三要素缺一不可（spec §5.1），静默给空 schema
+    等于把执行前校验关掉，畸形插件/MCP 工具不该进清单。
     """
     schema = getattr(tool, "args_schema", None)
-    if schema is None:
-        return {"type": "object", "properties": {}}
     if isinstance(schema, dict):
         return schema
     model_json_schema = getattr(schema, "model_json_schema", None)
     if callable(model_json_schema):
         return model_json_schema()
-    return {"type": "object", "properties": {}}
+    name = getattr(tool, "name", "") or "?"
+    raise ValueError(f"工具 {name} 缺少可用的 JSON Schema 参数定义")
 
 
 def spec_from_tool(

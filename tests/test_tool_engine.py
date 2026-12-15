@@ -1,6 +1,8 @@
 import asyncio
+from dataclasses import replace
 from typing import Annotated
 
+import httpx
 import pytest
 from langchain_core.messages import ToolMessage
 from langchain_core.tools import tool
@@ -178,3 +180,148 @@ def test_default_format_reads_mcp_text_json_blocks():
     assert "猫粮" in text
     assert "\\u732b" not in text
     assert '"type": "text"' not in text
+
+
+# ── 评审修复的回归测试 ────────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_exception_group_transport_error_is_retried():
+    """MCP 适配器把连接失败包在 ExceptionGroup 里，仍要识别为暂时性故障。"""
+    attempts = 0
+
+    @tool
+    async def flaky_mcp(order_id: str) -> str:
+        """MCP 传输抖动。"""
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise ExceptionGroup(
+                "unhandled errors in a TaskGroup",
+                [httpx.ConnectError("boom")],
+            )
+        return "ok"
+
+    spec = spec_from_tool(flaky_mcp, source="mcp:test")
+    outcome = await execute(
+        _call("flaky_mcp", {"order_id": "1"}),
+        conversation_id=1,
+        max_retries=1,
+        spec=spec,
+    )
+    assert outcome.ok is True and outcome.retries == 1
+    assert attempts == 2
+
+
+@pytest.mark.asyncio
+async def test_exception_group_failure_reports_leaf_type():
+    @tool
+    async def bad_mcp(order_id: str) -> str:
+        """MCP 连接失败。"""
+        raise ExceptionGroup("unhandled", [httpx.ConnectError("boom")])
+
+    spec = spec_from_tool(bad_mcp, source="mcp:test", permission="write")
+    outcome = await execute(
+        _call("bad_mcp", {"order_id": "1"}),
+        conversation_id=1,
+        allow_write=True,
+        spec=spec,
+    )
+    assert outcome.ok is False and outcome.timed_out is False
+    assert outcome.retries == 0
+    assert "ConnectError" in outcome.content
+    assert "ExceptionGroup" not in outcome.content
+
+
+@pytest.mark.asyncio
+async def test_exception_group_timeout_marks_timed_out():
+    @tool
+    async def timeout_mcp(order_id: str) -> str:
+        """MCP 超时。"""
+        raise ExceptionGroup("unhandled", [TimeoutError()])
+
+    spec = spec_from_tool(timeout_mcp, source="mcp:test")
+    outcome = await execute(
+        _call("timeout_mcp", {"order_id": "1"}),
+        conversation_id=1,
+        max_retries=0,
+        spec=spec,
+    )
+    assert outcome.ok is False and outcome.timed_out is True
+    assert "超时" in outcome.content
+
+
+@pytest.mark.asyncio
+async def test_http_status_error_is_not_transient():
+    request = httpx.Request("POST", "http://example.test/mcp")
+    response = httpx.Response(400, request=request)
+
+    @tool
+    async def status_mcp(order_id: str) -> str:
+        """MCP 返回 400。"""
+        raise ExceptionGroup(
+            "unhandled",
+            [
+                httpx.HTTPStatusError(
+                    "bad request", request=request, response=response
+                )
+            ],
+        )
+
+    spec = spec_from_tool(status_mcp, source="mcp:test")
+    outcome = await execute(
+        _call("status_mcp", {"order_id": "1"}),
+        conversation_id=1,
+        max_retries=1,
+        spec=spec,
+    )
+    assert outcome.ok is False and outcome.retries == 0
+    assert "HTTPStatusError" in outcome.content
+
+
+@pytest.mark.asyncio
+async def test_malformed_schema_becomes_failure_not_crash():
+    spec = replace(
+        spec_from_tool(ok_tool, source="mcp:test"),
+        parameters={"type": "nonsense"},
+    )
+    outcome = await execute(
+        _call("ok_tool", {"text": "x"}), conversation_id=1, spec=spec
+    )
+    assert outcome.ok is False
+    assert "参数定义" in outcome.content
+
+
+@pytest.mark.asyncio
+async def test_formatter_error_falls_back_to_raw_text():
+    class RawMessageTool:
+        name = "query_logistics"
+
+        async def ainvoke(self, tool_call):
+            return ToolMessage(
+                content="raw-text",
+                tool_call_id=tool_call["id"],
+                artifact={"structured_content": {"traces": 123}},
+            )
+
+    spec = replace(
+        spec_from_tool(ok_tool, source="mcp:logistics"),
+        name="query_logistics",
+        tool=RawMessageTool(),
+    )
+    outcome = await execute(
+        _call("query_logistics", {"text": "x"}),
+        conversation_id=1,
+        spec=spec,
+    )
+    assert outcome.ok is True
+    assert outcome.content == "raw-text"
+
+
+def test_spec_from_tool_rejects_missing_schema():
+    class NoSchemaTool:
+        name = "no_schema_tool"
+        description = "没有参数定义的工具"
+
+    with pytest.raises(ValueError, match="参数定义"):
+        spec_from_tool(NoSchemaTool(), source="builtin")

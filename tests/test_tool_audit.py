@@ -4,10 +4,12 @@ import pytest
 from langchain_core.tools import tool
 from sqlalchemy import select
 
+from app.agent.tool_exec import execute_tool
 from app.models import ToolAuditLog
 from app.repositories.audit import insert_audit
 from app.tools import audit
 from app.tools.engine import execute
+from app.tools.runner import TurnArtifacts
 from app.tools.spec import spec_from_tool
 
 
@@ -108,3 +110,25 @@ async def test_engine_records_audit_statuses(monkeypatch):
     )
     assert recorded[-1]["status"] == audit.STATUS_TIMEOUT
     assert recorded[-1]["retries"] == 0
+
+
+@pytest.mark.asyncio
+async def test_unknown_tool_through_execute_tool_is_audited(monkeypatch):
+    """真实 Agent 路径的未知工具也要进 engine，落 source=unknown / 失败。"""
+    recorded: list[dict] = []
+
+    async def fake_record(**kwargs):
+        recorded.append(kwargs)
+
+    monkeypatch.setattr(audit, "record_tool_audit", fake_record)
+
+    outcome = await execute_tool(
+        {"name": "no_such_tool", "args": {}, "id": "c1", "type": "tool_call"},
+        1,
+        TurnArtifacts(),
+    )
+    assert outcome.ok is False
+    assert "没有名为" in outcome.content
+    assert recorded
+    assert recorded[-1]["source"] == "unknown"
+    assert recorded[-1]["status"] == audit.STATUS_FAILURE

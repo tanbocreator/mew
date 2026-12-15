@@ -53,25 +53,17 @@ async def execute_tool(
     *,
     allow_write: bool = False,
 ) -> ToolOutcome:
-    """执行一个调用；未知工具、超时、参数错误都变成 `ToolOutcome`。"""
+    """执行一个调用；未知工具、超时、参数错误都变成 `ToolOutcome`。
+
+    未知工具也交给 engine（`spec=None`）处理：引擎统一回灌文案，并按
+    spec §8.2 落 `source=unknown / status=失败` 审计。
+    """
     name = tool_call["name"]
     if name == "suggest_actions":
         # 元工具不在 catalog 里（不进注册中心、不落审计/轨迹）。
         spec = spec_from_tool(suggest_actions, source="builtin")
     else:
         spec = catalog.get(name)
-    if spec is None:
-        available = "、".join(item.name for item in catalog.specs())
-        return ToolOutcome(
-            tool_call_id=tool_call.get("id") or "",
-            name=name,
-            ok=False,
-            content=(
-                f"没有名为 {name} 的工具。"
-                f"可用的工具是：{available}。"
-            ),
-            elapsed_ms=0,
-        )
 
     conversation_token = set_current_conversation(conversation_id)
     artifacts_token = current_turn_artifacts.set(artifacts)

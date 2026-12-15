@@ -16,13 +16,14 @@ import asyncio
 import logging
 import time
 
+import httpx
 import jsonschema
 from pydantic import ValidationError
 
 from app.config import settings
 from app.tools import audit
 from app.tools.catalog import catalog
-from app.tools.format import format_result
+from app.tools.format import as_text, format_result
 from app.tools.runner import (
     ToolNotFound,
     ToolOutcome,
@@ -93,9 +94,27 @@ async def execute(
         )
 
     args = tool_call.get("args") or {}
-    errors = list(
-        jsonschema.Draft202012Validator(resolved.parameters).iter_errors(args)
-    )
+    try:
+        errors = list(
+            jsonschema.Draft202012Validator(
+                resolved.parameters
+            ).iter_errors(args)
+        )
+    except Exception as exc:  # noqa: BLE001 - 畸形 schema 不能打崩整轮
+        logger.warning("工具参数定义不可用，%s：%s", resolved.name, exc)
+        return await _done(
+            ToolOutcome(
+                tool_call_id=tool_call_id,
+                name=resolved.name,
+                ok=False,
+                content=(
+                    f"工具 {resolved.name} 的参数定义无法校验，这次没有执行。"
+                    "请换用其它工具或如实告诉用户这项信息查不到。"
+                ),
+                elapsed_ms=_elapsed_ms(started),
+            ),
+            source=resolved.source,
+        )
     if errors:
         return await _done(
             ToolOutcome(
@@ -182,6 +201,7 @@ async def execute(
         except Exception as exc:  # noqa: BLE001 - 工具失败要变成话回灌
             last_exc = exc
             if not _is_transient(exc):
+                logger.warning("工具执行失败，%s：%s", resolved.name, exc)
                 return await _done(
                     _failure_outcome(
                         tool_call_id,
@@ -199,12 +219,21 @@ async def execute(
                 exc,
             )
         else:
+            try:
+                formatted = format_result(resolved, message)
+            except Exception as exc:  # noqa: BLE001 - 格式化失败退回原文
+                logger.warning(
+                    "工具结果格式化失败，退回原文，%s：%s",
+                    resolved.name,
+                    exc,
+                )
+                formatted = as_text(getattr(message, "content", message))
             return await _done(
                 ToolOutcome(
                     tool_call_id=tool_call_id,
                     name=resolved.name,
                     ok=True,
-                    content=format_result(resolved, message),
+                    content=formatted,
                     elapsed_ms=_elapsed_ms(started),
                     retries=attempt,
                 ),
@@ -254,12 +283,49 @@ def _retries_for(spec: ToolSpec, explicit: int | None) -> int:
     return max(0, settings.tool_max_retries)
 
 
+def _leaf_exceptions(exc: BaseException) -> list[BaseException]:
+    """把 ExceptionGroup 递归摊平成叶子异常。
+
+    MCP 适配器用 anyio TaskGroup 建会话，连接失败会被包成
+    `ExceptionGroup("unhandled errors in a TaskGroup", [ConnectError(...)])`；
+    不摊平就看不出它是暂时性故障。
+    """
+    if isinstance(exc, BaseExceptionGroup):
+        leaves: list[BaseException] = []
+        for sub in exc.exceptions:
+            leaves.extend(_leaf_exceptions(sub))
+        return leaves
+    return [exc]
+
+
 def _is_transient(exc: BaseException) -> bool:
     """只有网络抖动/超时算暂时性；业务错误重试只是把确定失败拖慢。"""
-    if isinstance(exc, (asyncio.TimeoutError, TimeoutError, ConnectionError)):
-        return True
-    module = type(exc).__module__ or ""
-    return module.startswith(("httpx", "httpcore"))
+    for leaf in _leaf_exceptions(exc):
+        if isinstance(
+            leaf,
+            (
+                asyncio.TimeoutError,
+                TimeoutError,
+                ConnectionError,
+                httpx.TransportError,
+            ),
+        ):
+            return True
+    return False
+
+
+def _is_timeout(exc: BaseException) -> bool:
+    return any(
+        isinstance(leaf, (asyncio.TimeoutError, TimeoutError))
+        for leaf in _leaf_exceptions(exc)
+    )
+
+
+def _exception_label(exc: BaseException) -> str:
+    """失败文案用叶子异常类名，不把 ExceptionGroup 这种壳泄露给模型。"""
+    leaves = _leaf_exceptions(exc)
+    leaf = leaves[0] if leaves else exc
+    return type(leaf).__name__
 
 
 def _render_validation_errors(errors: list) -> str:
@@ -294,10 +360,10 @@ def _failure_outcome(
     timeout: float,
     retries: int,
 ) -> ToolOutcome:
-    if isinstance(exc, (asyncio.TimeoutError, TimeoutError)):
+    if _is_timeout(exc):
         reason = f"查询超时（超过 {timeout:g} 秒）"
     else:
-        reason = f"执行出错（{type(exc).__name__}）"
+        reason = f"执行出错（{_exception_label(exc)}）"
     retried = f"，已重试 {retries} 次" if retries else ""
     return ToolOutcome(
         tool_call_id=tool_call_id,
@@ -310,7 +376,7 @@ def _failure_outcome(
         ),
         elapsed_ms=_elapsed_ms(started),
         retries=retries,
-        timed_out=isinstance(exc, (asyncio.TimeoutError, TimeoutError)),
+        timed_out=_is_timeout(exc),
     )
 
 
