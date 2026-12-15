@@ -9,6 +9,7 @@ ch07 起模型视图的历史不从 State 拼：锚点是 MySQL `messages.id`，
 """
 
 import logging
+from dataclasses import dataclass
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.sse import EventSourceResponse
@@ -18,7 +19,12 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agent.runtime import get_agent_graph
-from app.agent.streaming import TurnInput, new_turn_id, stream_turn
+from app.agent.streaming import (
+    TurnInput,
+    new_turn_id,
+    stream_resume,
+    stream_turn,
+)
 from app.config import settings
 from app.context.budget import ContextBudgetError, compute_budget
 from app.context.layers import plan_layers, render_history_window
@@ -39,7 +45,9 @@ from app.repositories.messages import (
     list_for_conversation,
     list_recent_after,
 )
-from app.schemas import ChatRequest
+from app.schemas import ChatRequest, ResumeRequest
+from app.tools import audit
+from app.tools.catalog import catalog
 from app.write_queue import WriteQueue
 
 logger = logging.getLogger(__name__)
@@ -119,6 +127,16 @@ async def _turn_dep(
         if conv is None:
             raise HTTPException(status_code=404, detail="会话不存在")
         summary_text = conv.summary or ""
+
+        # ch08：每轮现问现拿 MCP 工具清单；失败保 last-known-good，不阻断对话。
+        try:
+            await catalog.refresh()
+        except Exception as exc:  # noqa: BLE001 - 发现失败不阻断对话
+            logger.warning(
+                "catalog_refresh_failed conversation=%s error=%s",
+                conversation_id,
+                exc,
+            )
 
         rows = await list_recent_after(
             session,
@@ -207,6 +225,12 @@ async def _turn_dep(
                 status_code=503, detail="会话状态暂时不可用，请稍后重试"
             ) from exc
 
+        # 上一轮停在工单预览、用户没点确认就发了新消息 = 放弃确认；
+        # 给那次 create_ticket 补一条「权限拒绝」审计，新轮照常开始。
+        if snapshot and getattr(snapshot, "interrupts", ()):
+            pending = (snapshot.values or {}).get("pending_write") or {}
+            await _audit_abandoned_pending(pending, conversation_id)
+
         has_messages = bool(
             snapshot.values.get("messages")
             if snapshot and snapshot.values
@@ -258,6 +282,93 @@ async def _turn_dep(
         layer1_budget=budget.layer1_budget,
         layer2_budget=budget.layer2_budget,
         current_user_msg_id=current_user_msg_id,
+        tool_snapshot=catalog.snapshot(),
+    )
+
+
+async def _audit_abandoned_pending(pending: dict, conversation_id: int) -> None:
+    """给被放弃确认的写调用补「权限拒绝」审计（best-effort）。"""
+    for call in pending.get("calls") or []:
+        spec = catalog.get(call.get("name") or "")
+        if spec is None or spec.permission != "write":
+            continue
+        await audit.record_tool_audit(
+            conversation_id=conversation_id,
+            tool_call_id=call.get("id"),
+            tool_name=call.get("name") or "",
+            source=spec.source,
+            arguments=call.get("args") or {},
+            result_summary=None,
+            status=audit.STATUS_PERMISSION,
+            error="未确认即发起新消息，视为放弃确认",
+            retries=0,
+            elapsed_ms=0,
+        )
+
+
+@dataclass(frozen=True)
+class ResumeTurn:
+    conversation_id: int
+    session_id: str
+    decision: str
+
+
+async def _resume_dep(
+    req: ResumeRequest,
+    session: AsyncSession = Depends(get_session),
+    store: SessionStore = Depends(get_session_store),
+    graph: CompiledStateGraph = Depends(get_agent_graph),
+    write_queue: WriteQueue = Depends(get_write_queue),
+) -> ResumeTurn:
+    """resume 依赖阶段：归属校验 → 屏障 → 有待确认中断才放行。"""
+    try:
+        if req.conversation_id is not None:
+            conv = await get_for_user(
+                session, req.conversation_id, req.user_id
+            )
+            if conv is None:
+                raise HTTPException(status_code=404, detail="会话不存在")
+            conversation_id = conv.id
+            store.set(req.session_id, conversation_id)
+        else:
+            conversation_id = store.get(req.session_id)
+            if conversation_id is None:
+                raise HTTPException(status_code=404, detail="会话不存在")
+            conv = await get_for_user(session, conversation_id, req.user_id)
+            if conv is None:
+                raise HTTPException(status_code=404, detail="会话不存在")
+
+        if not await write_queue.wait_writes(
+            settings.write_barrier_timeout_seconds
+        ):
+            raise HTTPException(
+                status_code=503, detail="消息写入繁忙，请稍后重试"
+            )
+        await session.commit()
+
+        config = {"configurable": {"thread_id": str(conversation_id)}}
+        try:
+            snapshot = await graph.aget_state(config)
+        except Exception as exc:  # noqa: BLE001 - 检查点不可用是 503
+            logger.exception(
+                "读取检查点失败：conversation=%s", conversation_id
+            )
+            raise HTTPException(
+                status_code=503, detail="会话状态暂时不可用，请稍后重试"
+            ) from exc
+        if not snapshot or not getattr(snapshot, "interrupts", ()):
+            raise HTTPException(status_code=400, detail="没有待确认的操作")
+    except HTTPException:
+        raise
+    except SQLAlchemyError as exc:
+        raise HTTPException(
+            status_code=503, detail="数据库暂时不可用，请稍后重试"
+        ) from exc
+
+    return ResumeTurn(
+        conversation_id=conversation_id,
+        session_id=req.session_id,
+        decision=req.decision,
     )
 
 
@@ -274,4 +385,22 @@ async def chat(
     EventSourceResponse(gen())`（ch01 坑 1）。
     """
     async for event in stream_turn(graph, turn, queue):
+        yield event
+
+
+@router.post("/api/chat/resume", response_class=EventSourceResponse)
+async def resume(
+    req: ResumeRequest,
+    turn: ResumeTurn = Depends(_resume_dep),
+    graph: CompiledStateGraph = Depends(get_agent_graph),
+    queue: WriteQueue = Depends(get_write_queue),
+):
+    """用户点「确认提交 / 取消」：`Command(resume=...)` 放行被中断的图。"""
+    async for event in stream_resume(
+        graph,
+        turn.conversation_id,
+        turn.session_id,
+        turn.decision,
+        queue,
+    ):
         yield event

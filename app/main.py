@@ -29,6 +29,7 @@ from app.llm import get_chat_model
 from app.logging_setup import configure_logging
 from app.rag.lifecycle import close_rag_clients, warmup_rag
 from app.routers import actions, chat, conversations, extract
+from app.tools.catalog import catalog
 from app.write_queue import WriteQueue
 
 logger = logging.getLogger(__name__)
@@ -95,6 +96,16 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         # `app.main.agent_runtime` 绕开真模型与 data/ 文件。
         app.state.agent_graph = await checkpointer_stack.enter_async_context(
             agent_runtime()
+        )
+        # ch08：启动时发现一次 MCP 工具清单（best-effort，失败只 warning）。
+        try:
+            await catalog.refresh()
+        except Exception as exc:  # noqa: BLE001 - 发现失败不阻断起服务
+            logger.warning("启动时 MCP 工具发现失败：%s", exc)
+        logger.info(
+            "tools.loaded count=%d names=%s",
+            len(catalog.specs()),
+            [spec.name for spec in catalog.specs()],
         )
         # 预热失败只 warning（见 app/rag/lifecycle.py）：Ollama 没起时
         # 聊天、订单、工单照常可用，不能因为 RAG 把进程起不来。

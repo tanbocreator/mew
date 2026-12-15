@@ -7,6 +7,8 @@ from app.tools import catalog as catalog_mod
 from app.tools.catalog import catalog
 from app.tools.mcp_client import set_mcp_client_for_tests
 
+pytestmark = pytest.mark.real_catalog_refresh
+
 
 @tool
 def query_tracking(order_id: str) -> dict:

@@ -5,7 +5,7 @@ JSON schema，是提取准确率的一部分。改描述等于改 Prompt。
 """
 
 from enum import Enum
-from typing import Annotated
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, Field, StringConstraints
 
@@ -76,6 +76,15 @@ class ChatRequest(BaseModel):
     conversation_id: int | None = Field(default=None, ge=1)
     # 订单卡片点击时回填；普通消息不带。槽位续跑只认这个字段，不解析文本。
     selected_order_id: OrderId | None = None
+
+
+class ResumeRequest(BaseModel):
+    """POST /api/chat/resume 请求体（ch08 写操作确认流）。"""
+
+    session_id: str = Field(min_length=1, max_length=64)
+    user_id: str = Field(min_length=1, max_length=64)
+    conversation_id: int | None = Field(default=None, ge=1)
+    decision: Literal["confirm", "cancel"]
 
 
 class ExtractRequest(BaseModel):

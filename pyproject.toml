@@ -28,6 +28,7 @@ dependencies = [
 testpaths = ["tests"]
 markers = [
     "real_tool_audit: 使用真实的 tool_audit 写入（默认被 conftest 换成 no-op）",
+    "real_catalog_refresh: 使用真实的 catalog.refresh（默认被 conftest 换成 no-op）",
 ]
 
 # torch 只从 PyTorch 官方 CUDA 索引取（PyPI 的 Windows 轮子不带 cu126）；

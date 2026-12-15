@@ -59,6 +59,19 @@ def _no_rag_lifecycle(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _no_real_catalog_refresh(monkeypatch, request):
+    """单测不连 MCP 端口做每轮/启动刷新；catalog 自身测试加 marker。"""
+    if request.node.get_closest_marker("real_catalog_refresh"):
+        return
+    from app.tools.catalog import catalog
+
+    async def noop():
+        return None
+
+    monkeypatch.setattr(catalog, "refresh", noop)
+
+
+@pytest.fixture(autouse=True)
 def _no_real_tool_audit(monkeypatch, request):
     """单测不连真库写审计。
 
@@ -114,7 +127,7 @@ class FakeChatModel:
         # 是本章最硬的一条保证，而它只体现在"绑了几次、第几轮没绑"上。
         self.bindings: list[list] = []
 
-    def bind_tools(self, tools):
+    def bind_tools(self, tools, **kwargs):
         self.bindings.append(list(tools))
         return self
 
