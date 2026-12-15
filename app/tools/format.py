@@ -38,6 +38,33 @@ def as_text(content: Any) -> str:
     return json.dumps(content, ensure_ascii=False, default=str)
 
 
+def _parse_content(content: Any) -> tuple[Any | None, str | None]:
+    """从字符串或 MCP 内容块列表里取出文本，并尝试解析成 JSON 对象。
+
+    FastMCP 对返回 `dict` 的工具会把结果序列化成文本块（`artifact` 为空），
+    所以没有 `structured_content` 时要能从文本 JSON 解析回对象，否则
+    formatter 只能拿到字符串、默认输出还会带上一层 `type: text` 外壳。
+    """
+    if isinstance(content, str):
+        text = content
+    elif isinstance(content, list):
+        parts: list[str] = []
+        for block in content:
+            if isinstance(block, dict) and block.get("type") == "text":
+                parts.append(str(block.get("text", "")))
+            elif isinstance(block, str):
+                parts.append(block)
+        text = "\n".join(parts)
+    else:
+        return None, None
+    if text.strip().startswith(("{", "[")):
+        try:
+            return json.loads(text), text
+        except ValueError:
+            pass
+    return None, text
+
+
 def format_result(spec: ToolSpec, message: ToolMessage) -> str:
     """按工具来源与注册的 formatter 格式化一次结果。"""
     text = as_text(message.content)
@@ -48,6 +75,12 @@ def format_result(spec: ToolSpec, message: ToolMessage) -> str:
     artifact = getattr(message, "artifact", None)
     if isinstance(artifact, dict):
         structured = artifact.get("structured_content")
+    if structured is None:
+        parsed, parsed_text = _parse_content(message.content)
+        if parsed is not None:
+            structured = parsed
+        if parsed_text is not None:
+            text = parsed_text
 
     formatter = _FORMATTERS.get(spec.name)
     if formatter is not None:

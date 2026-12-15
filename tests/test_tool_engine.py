@@ -165,3 +165,16 @@ def test_default_format_keeps_chinese():
     text = format_result(spec, message)
     assert "猫粮" in text
     assert "\\u732b" not in text
+
+
+def test_default_format_reads_mcp_text_json_blocks():
+    """FastMCP 的 dict 返回值走文本块、artifact 为空；要能解析回对象。"""
+    spec = spec_from_tool(ok_tool, source="mcp:test")
+    message = ToolMessage(
+        content=[{"type": "text", "text": '{"名称": "猫粮"}'}],
+        tool_call_id="c1",
+    )
+    text = format_result(spec, message)
+    assert "猫粮" in text
+    assert "\\u732b" not in text
+    assert '"type": "text"' not in text
