@@ -102,6 +102,11 @@ class ChatState(TypedDict, total=False):
     pending_query: str | None
     resume_refund: bool
     selected_order_id: str | None
+    # ch08 写操作确认流与工具清单快照（全部纯 dict，可进检查点）
+    pending_write: dict[str, Any] | None
+    agent_continuation: bool
+    resume_decision: str | None
+    tool_snapshot: list[dict[str, Any]]
     intent: str
     intent_confidence: float
     intent_reason: str

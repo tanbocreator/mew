@@ -11,7 +11,8 @@ import asyncio
 import logging
 from dataclasses import asdict
 
-from langchain_core.messages import AIMessage, RemoveMessage
+from langchain_core.messages import AIMessage, RemoveMessage, ToolMessage
+from langgraph.types import interrupt
 
 from app.agent.deps import AgentDeps, Emit, langgraph_emit
 from app.agent.state import (
@@ -34,12 +35,16 @@ from app.prompts.workflow import (
     RETRIEVAL_ERROR_REPLY,
     complaint_actions,
 )
-from app.agent.react import run_react_loop
+from app.agent.react import _merge_actions, run_react_loop
+from app.agent.tool_exec import build_trace_rows, execute_tool
 from app.rag.evidence import build_citations, render_evidence
 from app.rag.gate import EvidenceDecision
 from app.rag.query_understanding import QueryPlan
 from app.rag.retrieval import RetrievedChunk
+from app.tools import audit
+from app.tools.catalog import catalog
 from app.tools.order import list_orders_for_user, lookup_order
+from app.tools.runner import ToolOutcome, TurnArtifacts
 
 logger = logging.getLogger(__name__)
 
@@ -132,6 +137,10 @@ class Nodes:
             "awaiting_slot": None,
             "pending_intent": None,
             "pending_query": None,
+            # ch08：上一轮待确认的写入 / 续跑标记不残留。
+            "pending_write": None,
+            "agent_continuation": False,
+            "resume_decision": None,
         }
         if removed:
             logger.warning(
@@ -553,6 +562,173 @@ class Nodes:
             "messages": [AIMessage(reply)],
         }
 
+    async def confirm_ticket(self, state: ChatState) -> dict:
+        """写操作确认节点：interrupt 出预览；resume 后才执行整步。
+
+        interrupt 之前只做纯计算（找写调用、拼预览 payload），resume 时节点
+        从头重执行是安全的；所有副作用都在 interrupt 之后。取消时读工具
+        照跑、写工具产出 denied outcome 并落「权限拒绝」审计。
+        """
+        turn = state.get("turn_id")
+        pending = state.get("pending_write") or {}
+        calls = list(pending.get("calls") or [])
+        if not calls:
+            return {"pending_write": None}
+
+        write_call = None
+        for call in calls:
+            spec = catalog.get(call.get("name") or "")
+            if spec is not None and spec.permission == "write":
+                write_call = call
+                break
+        if write_call is None:
+            # 状态被污染：没有写调用却进了确认节点；清掉 pending 退回 agent。
+            return {"pending_write": None, "agent_continuation": True}
+
+        args = write_call.get("args") or {}
+        decision = interrupt(
+            {
+                "type": "ticket_preview",
+                "tool_call_id": write_call.get("id"),
+                "ticket_type": args.get("ticket_type") or "售后",
+                "description": str(args.get("description") or ""),
+            }
+        )
+        confirmed = (
+            isinstance(decision, dict) and decision.get("decision") == "confirm"
+        )
+        decision_value = (
+            decision.get("decision") if isinstance(decision, dict) else None
+        )
+        conversation_id = state.get("conversation_id")
+        artifacts = TurnArtifacts()
+        outcomes: list[ToolOutcome] = []
+        tool_messages: list[ToolMessage] = []
+        actions = list(state.get("actions") or [])
+        actions_changed = False
+
+        for call in calls:
+            name = call.get("name") or ""
+            if name == "suggest_actions":
+                outcome = await execute_tool(call, conversation_id, artifacts)
+                if outcome.ok:
+                    actions = _merge_actions(actions, call.get("args") or {})
+                    actions_changed = True
+                    self._emit({"type": "actions", "items": actions})
+                outcomes.append(outcome)
+                tool_messages.append(
+                    ToolMessage(outcome.content, tool_call_id=call["id"])
+                )
+                continue
+
+            spec = catalog.get(name)
+            is_write = spec is not None and spec.permission == "write"
+            if is_write and not confirmed:
+                content = (
+                    "用户取消了建单，工单没有创建。"
+                    "请告诉用户未创建，不要声称已提交。"
+                )
+                outcome = ToolOutcome(
+                    tool_call_id=call["id"],
+                    name=name,
+                    ok=False,
+                    content=content,
+                    elapsed_ms=0,
+                    denied=True,
+                )
+                await audit.record_tool_audit(
+                    conversation_id=conversation_id,
+                    tool_call_id=call["id"],
+                    tool_name=name,
+                    source=spec.source if spec is not None else "unknown",
+                    arguments=call.get("args") or {},
+                    result_summary=None,
+                    status=audit.STATUS_PERMISSION,
+                    error=content,
+                    retries=0,
+                    elapsed_ms=0,
+                )
+                self._emit(
+                    {
+                        "type": "tool_start",
+                        "name": name,
+                        "args": call.get("args") or {},
+                    }
+                )
+                self._emit(
+                    {
+                        "type": "tool_end",
+                        "name": name,
+                        "ok": False,
+                        "not_found": False,
+                        "refused": False,
+                        "denied": True,
+                        "elapsed_ms": 0,
+                    }
+                )
+            else:
+                self._emit(
+                    {
+                        "type": "tool_start",
+                        "name": name,
+                        "args": call.get("args") or {},
+                    }
+                )
+                outcome = await execute_tool(
+                    call,
+                    conversation_id,
+                    artifacts,
+                    allow_write=is_write and confirmed,
+                )
+                self._emit(
+                    {
+                        "type": "tool_end",
+                        "name": name,
+                        "ok": outcome.ok,
+                        "not_found": outcome.not_found,
+                        "refused": outcome.refused,
+                        "denied": outcome.denied,
+                        "elapsed_ms": outcome.elapsed_ms,
+                    }
+                )
+            outcomes.append(outcome)
+            tool_messages.append(
+                ToolMessage(outcome.content, tool_call_id=call["id"])
+            )
+
+        if artifacts.citations:
+            self._emit(
+                {
+                    "type": "citations",
+                    "items": _citation_payload(artifacts.citations),
+                }
+            )
+
+        ai_message = AIMessage(
+            pending.get("preamble") or "",
+            tool_calls=calls,
+            id=pending.get("ai_message_id"),
+        )
+        rows = build_trace_rows(conversation_id, ai_message, outcomes)
+        if rows:
+            self._emit({"type": "tool_trace", "rows": rows})
+
+        update: dict = {
+            "messages": tool_messages,
+            "pending_write": None,
+            "agent_continuation": True,
+            "resume_decision": decision_value,
+        }
+        if actions_changed:
+            update["actions"] = actions
+        self._stage(
+            "confirm_ticket",
+            turn=turn,
+            decision=decision_value,
+            calls=len(calls),
+        )
+        return update
+
     async def finalize_log(self, state: ChatState) -> dict:
         """结构化日志 + 按 HISTORY_READ_LIMIT 瘦身检查点。"""
         turn = state.get("turn_id")
@@ -633,7 +809,9 @@ def order_key(state: ChatState) -> str:
 
 
 def after_agent_key(state: ChatState) -> str:
-    """条件边：只有退款退货 + 具体订单 + 闸门 ok 才推退款表单。"""
+    """条件边：待确认写入 → confirm_ticket；退款表单；否则收尾。"""
+    if state.get("pending_write"):
+        return "confirm"
     if (
         state.get("intent") == Intent.REFUND.value
         and state.get("refund_order")

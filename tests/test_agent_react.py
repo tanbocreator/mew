@@ -176,16 +176,16 @@ async def test_history_load_failure_falls_back_without_crashing(caplog):
 
 @pytest.mark.asyncio
 async def test_tool_result_is_capped(monkeypatch):
-    async def fake_run_tool(tool, call, **kwargs):
+    async def fake_execute(call, **kwargs):
         return ToolOutcome(
             tool_call_id=call["id"],
-            name=tool.name,
+            name=call["name"],
             ok=True,
             content="长" * 5000,
             elapsed_ms=0,
         )
 
-    monkeypatch.setattr("app.agent.tool_exec.run_tool", fake_run_tool)
+    monkeypatch.setattr("app.agent.tool_exec.engine.execute", fake_execute)
     call = {
         "name": "query_order",
         "args": {"order_id": "1001"},

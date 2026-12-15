@@ -32,6 +32,7 @@ def build_graph(deps: AgentDeps, checkpointer) -> CompiledStateGraph:
     builder.add_node("retrieve_policy", nodes.retrieve_policy)
     builder.add_node("confidence_gate", nodes.confidence_gate)
     builder.add_node("agent", nodes.agent)
+    builder.add_node("confirm_ticket", nodes.confirm_ticket)
     builder.add_node("offer_refund", nodes.offer_refund)
     builder.add_node("complaint_reply", nodes.complaint_reply)
     builder.add_node("chitchat_reply", nodes.chitchat_reply)
@@ -85,10 +86,12 @@ def build_graph(deps: AgentDeps, checkpointer) -> CompiledStateGraph:
         "agent",
         after_agent_key,
         {
+            "confirm": "confirm_ticket",
             "refund_form": "offer_refund",
             "finalize": "finalize_log",
         },
     )
+    builder.add_edge("confirm_ticket", "agent")
     builder.add_edge("offer_refund", "finalize_log")
     builder.add_edge("complaint_reply", "finalize_log")
     builder.add_edge("chitchat_reply", "finalize_log")

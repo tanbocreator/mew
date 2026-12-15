@@ -12,6 +12,7 @@
 """
 
 import logging
+from dataclasses import replace
 
 from langchain_core.messages import (
     AIMessage,
@@ -21,7 +22,7 @@ from langchain_core.messages import (
 )
 
 from app.agent.deps import AgentDeps, Emit
-from app.agent.state import ChatState
+from app.agent.state import ChatState, ensure_message_id
 from app.agent.tool_exec import build_trace_rows, execute_tool
 from app.config import settings
 from app.context.assembly import (
@@ -36,6 +37,7 @@ from app.prompts.workflow import (
     EMPTY_REPLY_FAIL,
     EMPTY_REPLY_OK,
 )
+from app.tools.catalog import catalog
 from app.tools.runner import (
     ToolOutcome,
     TurnArtifacts,
@@ -95,15 +97,26 @@ def _fallback_work(
     evidence: str | None,
     order: dict | None,
     refund: bool,
+    turn_tail: list[BaseMessage],
 ) -> list[BaseMessage]:
-    """历史读失败时的降级视图：State 尾部 + 当前 user + 合并背景。
+    """历史读失败时的降级视图：State 尾部 + 当前 user + 合并背景 + 本轮尾部。
 
     不再走 `build_agent_context`——State 消息没有 `db_id`，层规划会抛。
     尾部按 `layer1_budget` 从后往前保留，最后把起点推到 HumanMessage，
-    不把半轮工具组发给上游。
+    不把半轮工具组发给上游。`turn_tail` 是续跑段本轮已产生的工具对。
     """
     budget = state.get("layer1_budget") or settings.context_turn_tokens
-    prior = list(state.get("messages", []))[:-1]
+    all_messages = list(state.get("messages", []))
+    human_index = None
+    for index in range(len(all_messages) - 1, -1, -1):
+        if isinstance(all_messages[index], HumanMessage):
+            human_index = index
+            break
+    prior = (
+        all_messages[:human_index]
+        if human_index is not None
+        else all_messages
+    )
     tail: list[BaseMessage] = []
     used = 0
     for message in reversed(prior):
@@ -125,6 +138,7 @@ def _fallback_work(
     work = [static_system, *tail, current_user]
     if dynamic is not None:
         work.append(dynamic)
+    work.extend(turn_tail)
     return work
 
 
@@ -178,11 +192,19 @@ async def run_react_loop(
 
     static_system = build_static_system(steps_limit)
     messages = list(state.get("messages", []))
-    current_user = (
-        messages[-1]
-        if messages and isinstance(messages[-1], HumanMessage)
-        else HumanMessage(state.get("user_message", ""))
-    )
+    # 从末尾找最后一条 HumanMessage：续跑轮尾部是 AIMessage(tool_calls) +
+    # ToolMessage，不能假设 `messages[-1]` 是当前 user。
+    human_index = None
+    for index in range(len(messages) - 1, -1, -1):
+        if isinstance(messages[index], HumanMessage):
+            human_index = index
+            break
+    if human_index is not None:
+        current_user = messages[human_index]
+        turn_tail = messages[human_index + 1 :]
+    else:
+        current_user = HumanMessage(state.get("user_message", ""))
+        turn_tail = []
     history_ctx = state.get("history_ctx", {}) or {}
     summary_text = history_ctx.get("summary", "")
     evidence = state.get("evidence")
@@ -191,7 +213,7 @@ async def run_react_loop(
     conversation_id = state.get("conversation_id")
 
     def _context(history: list[BaseMessage]):
-        return build_agent_context(
+        context = build_agent_context(
             static_system=static_system,
             history=history,
             current_user=current_user,
@@ -204,6 +226,15 @@ async def run_react_loop(
             assistant_prefix_chars=settings.context_assistant_prefix_chars,
             model_window=settings.model_context_window,
             max_output_tokens=settings.max_output_tokens,
+        )
+        if not turn_tail:
+            return context
+        merged = [*context.messages, *turn_tail]
+        return replace(
+            context,
+            messages=merged,
+            window_count=context.window_count + len(turn_tail),
+            tokens=estimate_messages_tokens(merged),
         )
 
     if deps.load_history is None:
@@ -230,6 +261,7 @@ async def run_react_loop(
                 evidence=evidence,
                 order=order,
                 refund=refund,
+                turn_tail=turn_tail,
             )
         else:
             context = _context(history)
@@ -377,6 +409,32 @@ async def run_react_loop(
         calls = [ensure_tool_call_id(call) for call in calls]
         preamble = "".join(preamble_parts)
         ai_message = AIMessage(preamble, tool_calls=calls)
+        write_calls = [
+            call
+            for call in calls
+            if (spec := catalog.get(call["name"])) is not None
+            and spec.permission == "write"
+        ]
+        if write_calls:
+            # 整步挂起：写工具不在循环里执行，交给 confirm_ticket 节点。
+            ensure_message_id(ai_message)
+            work.append(ai_message)
+            produced.append(ai_message)
+            used = estimate_messages_tokens(work)
+            return {
+                "messages": produced,
+                "reply": None,
+                "actions": actions,
+                "agent_steps": steps,
+                "agent_tool_calls": tool_calls,
+                "approximate_tokens": used,
+                "pending_write": {
+                    "calls": calls,
+                    "ai_message_id": ai_message.id,
+                    "preamble": preamble,
+                    "stage": "awaiting_confirmation",
+                },
+            }
         work.append(ai_message)
         produced.append(ai_message)
 
