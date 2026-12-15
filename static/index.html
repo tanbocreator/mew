@@ -242,6 +242,20 @@
   }
   .refund-card button.action-btn { height: 34px; padding: 0 14px; font-size: 13px; }
 
+  /* 工单预览卡（ch08）：气泡外渲染；确认/取消后按钮禁用、卡片置灰。 */
+  .row.ticket { margin-top: -6px; padding-left: 47px; }
+  .ticket-card {
+    display: flex; flex-direction: column; gap: 6px;
+    width: min(420px, 100%); padding: 12px 14px;
+    background: var(--panel); border: 1.5px solid var(--line);
+    border-radius: 12px; box-shadow: var(--press);
+  }
+  .ticket-card.decided { opacity: 0.85; }
+  .ticket-card .ticket-title { font-size: 13px; font-weight: 700; }
+  .ticket-card .ticket-field { font-size: 13px; line-height: 1.55; word-break: break-word; }
+  .ticket-card .ticket-row { display: flex; gap: 8px; align-items: center; margin-top: 2px; }
+  .ticket-card .ticket-status { font-size: 12px; color: var(--muted); }
+
   /* 系统提示（已转接人工客服 / 建单结果）居中显示，不冒充客服说的话。 */
   .row.system { justify-content: center; }
   .system-note {
@@ -869,6 +883,140 @@ async function submitRefund(turn, orderId, reason, button) {
   }
 }
 
+// ── 工单预览卡与确认/取消（ch08 写操作确认流）────────────────────────────
+// Agent 调 create_ticket 时后端 interrupt，推 ticket_preview；点「确认提交」
+// 走 /api/chat/resume 放行，点「取消」拒绝并落权限拒绝审计。卡片在气泡外，
+// done 重绘不擦掉。
+
+function renderTicketPreview(turn, payload) {
+  if (!payload || turn.ticketRow) return;
+
+  const row = document.createElement("div");
+  row.className = "row ticket";
+  const card = document.createElement("div");
+  card.className = "ticket-card";
+
+  const title = document.createElement("div");
+  title.className = "ticket-title";
+  title.textContent = "工单预览";
+
+  const typeLine = document.createElement("div");
+  typeLine.className = "ticket-field";
+  typeLine.textContent = "工单类型：" + (payload.ticket_type || "售后");
+
+  const descLine = document.createElement("div");
+  descLine.className = "ticket-field";
+  descLine.textContent = "问题描述：" + (payload.description || "—");
+
+  const controls = document.createElement("div");
+  controls.className = "ticket-row";
+  const confirm = document.createElement("button");
+  confirm.type = "button";
+  confirm.className = "action-btn";
+  confirm.textContent = "确认提交";
+  const cancel = document.createElement("button");
+  cancel.type = "button";
+  cancel.className = "action-btn";
+  cancel.textContent = "取消";
+  const status = document.createElement("span");
+  status.className = "ticket-status";
+
+  confirm.addEventListener("click", () =>
+    submitTicketDecision(turn, payload, "confirm"),
+  );
+  cancel.addEventListener("click", () =>
+    submitTicketDecision(turn, payload, "cancel"),
+  );
+  controls.appendChild(confirm);
+  controls.appendChild(cancel);
+  controls.appendChild(status);
+
+  card.appendChild(title);
+  card.appendChild(typeLine);
+  card.appendChild(descLine);
+  card.appendChild(controls);
+  row.appendChild(card);
+  log.appendChild(row);
+
+  turn.ticketRow = row;
+  turn.ticketCard = card;
+  turn.ticketButtons = [confirm, cancel];
+  turn.ticketStatus = status;
+  follow();
+}
+
+async function submitTicketDecision(turn, payload, decision) {
+  if (sending || turn.ticketDecided) return;
+  turn.ticketDecided = true;
+  const buttons = turn.ticketButtons || [];
+  for (const button of buttons) button.disabled = true;
+  if (turn.ticketStatus) {
+    turn.ticketStatus.textContent = decision === "confirm" ? "提交中…" : "取消中…";
+  }
+
+  const replyEl = bubble("bot", "");
+  const caret = document.createElement("span");
+  caret.className = "caret";
+  replyEl.appendChild(caret);
+  const thinking = document.createElement("div");
+  thinking.className = "thinking";
+  thinking.innerHTML =
+    '<span class="dots"><span></span><span></span><span></span></span>小猫正在处理…';
+  log.appendChild(thinking);
+  pinned = true;
+  log.scrollTop = log.scrollHeight;
+
+  const resumeTurn = makeTurn(
+    payload.description || "工单确认",
+    replyEl,
+    caret,
+    thinking,
+  );
+  sending = true;
+  sendBtn.disabled = true;
+  newBtn.disabled = true;
+  input.disabled = true;
+
+  try {
+    const resp = await fetch("/api/chat/resume", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        session_id: sessionId,
+        user_id: userId,
+        ...(activeConversationId ? { conversation_id: activeConversationId } : {}),
+        decision,
+      }),
+    });
+    if (!resp.ok) {
+      const detail = await resp.json().catch(() => ({}));
+      const msg = typeof detail.detail === "string" ? detail.detail : resp.statusText;
+      throw new Error(msg);
+    }
+    await readSse(resp, resumeTurn);
+    if (turn.ticketStatus) {
+      turn.ticketStatus.textContent = decision === "confirm" ? "已提交" : "已取消";
+    }
+    if (turn.ticketCard) turn.ticketCard.classList.add("decided");
+  } catch (err) {
+    turn.ticketDecided = false;
+    for (const button of buttons) button.disabled = false;
+    if (turn.ticketStatus) turn.ticketStatus.textContent = "";
+    systemNote(
+      (decision === "confirm" ? "提交失败：" : "取消失败：") + err.message,
+      true,
+    );
+  } finally {
+    caret.remove();
+    if (thinking.isConnected) thinking.remove();
+    sending = false;
+    sendBtn.disabled = false;
+    newBtn.disabled = false;
+    input.disabled = false;
+    input.focus();
+  }
+}
+
 // ── 引用、来源面板与本地反馈 ───────────────────────────────────────────
 
 const FEEDBACK_KEY = "mew.feedback.v1";
@@ -1115,6 +1263,9 @@ function handle(event, data, turn) {
   } else if (event === "refund_form") {
     renderRefundForm(turn, payload);
     return;                                // 表单事件不碰光标
+  } else if (event === "ticket_preview") {
+    renderTicketPreview(turn, payload);
+    return;                                // 卡片事件不碰光标
   } else if (event === "stage") {
     // 节点可见性只给日志/评估用，页面不展示。
     return;
@@ -1151,6 +1302,52 @@ function handle(event, data, turn) {
   follow();
 }
 
+function makeTurn(question, el, caret, thinking) {
+  // 这一轮的界面状态打包传下去。做成对象而不是继续加形参：feed/handle
+  // 已经要拿气泡、光标、thinking、徽章、完整文本、引用六样东西，
+  // 再过一版就没法看了。
+  return {
+    el,
+    caret,
+    thinking,
+    chip: null,
+    text: "",
+    citations: null,
+    renderedDone: false,
+    errored: false,
+    question,
+    turnId: crypto.randomUUID(),
+    actions: null,
+    actionRow: null,
+    actionButtons: new Map(),
+    orderRow: null,
+    orderButtons: null,
+    orderChosen: false,
+    orderIntent: null,
+    refundRow: null,
+    ticketRow: null,
+    ticketCard: null,
+    ticketButtons: null,
+    ticketStatus: null,
+    ticketDecided: false,
+  };
+}
+
+async function readSse(resp, turn) {
+  const reader = resp.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    const chunk = decoder.decode(value, { stream: true });  // stream: 多字节字符可能被切断
+    buffer += chunk;
+    if (turn.thinking && turn.thinking.isConnected) turn.thinking.remove();
+    buffer = feed(buffer, turn);
+  }
+  feed(buffer + "\n\n", turn);  // 收尾：把残余当完整帧再喂一次
+}
+
 async function send(textOverride, extra) {
   const fromInput = textOverride === undefined;
   const text = (fromInput ? input.value : textOverride).trim();
@@ -1176,29 +1373,7 @@ async function send(textOverride, extra) {
   pinned = true;                           // 自己刚发的，无论之前翻到哪都跟到底
   log.scrollTop = log.scrollHeight;
 
-  // 这一轮的界面状态打包传下去。做成对象而不是继续加形参：feed/handle
-  // 已经要拿气泡、光标、thinking、徽章、完整文本、引用六样东西，
-  // 再过一版就没法看了。
-  const turn = {
-    el: replyEl,
-    caret,
-    thinking,
-    chip: null,
-    text: "",
-    citations: null,
-    renderedDone: false,
-    errored: false,
-    question: text,
-    turnId: crypto.randomUUID(),
-    actions: null,
-    actionRow: null,
-    actionButtons: new Map(),
-    orderRow: null,
-    orderButtons: null,
-    orderChosen: false,
-    orderIntent: null,
-    refundRow: null,
-  };
+  const turn = makeTurn(text, replyEl, caret, thinking);
 
   try {
     const resp = await fetch("/api/chat", {
@@ -1223,18 +1398,7 @@ async function send(textOverride, extra) {
       return;
     }
 
-    const reader = resp.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = "";
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      const chunk = decoder.decode(value, { stream: true });  // stream: 多字节字符可能被切断
-      buffer += chunk;
-      if (thinking.isConnected) thinking.remove();
-      buffer = feed(buffer, turn);
-    }
-    feed(buffer + "\n\n", turn);  // 收尾：把残余当完整帧再喂一次
+    await readSse(resp, turn);
   } catch (err) {
     turn.errored = true;
     replyEl.classList.add("error");
