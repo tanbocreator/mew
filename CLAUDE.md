@@ -16,7 +16,18 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 | **ch05** | **LangGraph Workflow + 主力 ReAct Agent**：七类意图四出口 + 强制检索/证据闸 + 多步工具循环 + AsyncSqliteSaver + 转人工/建工单 | ✅ **已完成**（12 个任务 + 真实验收） |
 | **ch06** | **正式分流器**：指代消解 + Query 改写/扩写 + 八类意图 + 退款确定性子流程 + 订单选择器/退款表单 | ✅ **已完成**（13 个任务 + 真实验收） |
 | **ch07** | **会话上下文管理**：三层历史（原文/截短/后台摘要）+ 窗口倒推预算 + `model_ctx`/`history_ctx` + 多会话侧栏 | ✅ **已完成**（17 个任务 + 真实验收） |
-| ch08+ | Langfuse / 可观测平台 / 跨会话记忆 / 真实退款系统 | 未开始 |
+| **ch08** | **即插即用工具系统**：工具注册中心 + 插件自动发现 + 统一执行引擎（JSON Schema 校验/读写权限/重试/格式化）+ `tool_audit_logs` 审计 + 两个业务 MCP Server + 建工单 interrupt 确认流 + 前端预览卡 | ✅ **已完成**（14 个任务 + 真实验收） |
+| ch09+ | Langfuse / 可观测平台 / 跨会话记忆 / 真实退款系统 | 未开始 |
+
+### 分支现状（远程 `origin`：`git@github.com:tanbocreator/mew.git`，2026-12-01 添加）
+
+```
+main                     ← 真身：ch01 + ch02 + ch03 + ch04 + ch05 + ch06 + ch07
+                           （2026-12-08 本地合并；远程 origin/main 尚未推送）
+ch08-tool-system         ← ch08 实现（2026-12-15 完成；待评审/合并）
+ch06-intent-routing      ← 历史分支（已合并；远程保留备份）
+ch01-pure-conversation   ← 历史台阶（ch01 实现 + 误带的 ch02 spec），不再用
+```
 
 ### 分支现状（远程 `origin`：`git@github.com:tanbocreator/mew.git`，2026-12-01 添加）
 
@@ -54,15 +65,19 @@ SSH。不要设置带空格的 `GIT_SSH_COMMAND`（本机 Git 会段错误），
 | `docs/superpowers/plans/2026-11-26-ch06-intent-routing.md` | 13 个任务的实施计划 |
 | `docs/superpowers/specs/2026-12-05-ch07-context-management-design.md` | ch07 三层上下文 / 窗口倒推预算 / 摘要 / 多会话 spec，**ch07 冲突时以它为准** |
 | `docs/superpowers/plans/2026-12-06-ch07-context-management.md` | 17 个任务的实施计划 |
-| `dev-notes/ch01.md` · `ch02.md` · `ch03.md` · `ch04.md` · `ch05.md` · `ch06.md` · `ch07.md` | 逐阶段开发留痕，翻车与返工都在里面，**排查问题先看它** |
+| `docs/superpowers/specs/2026-12-10-ch08-tool-system-design.md` | ch08 工具系统 / MCP / 审计 / 确认流 spec，**ch08 冲突时以它为准** |
+| `docs/superpowers/plans/2026-12-10-ch08-tool-system.md` | 14 个任务的实施计划 |
+| `dev-notes/ch01.md` · `ch02.md` · `ch03.md` · `ch04.md` · `ch05.md` · `ch06.md` · `ch07.md` · `ch08.md` | 逐阶段开发留痕，翻车与返工都在里面，**排查问题先看它** |
 
 ## 常用命令
 
 ```bash
 uv sync                                  # 装依赖（Python 3.12，uv 非打包布局）
 uv run uvicorn app.main:app --reload     # 起服务；聊天页在 http://localhost:8000/
+uv run python -m mcp_servers.logistics   # 物流 MCP Server（127.0.0.1:9101/mcp）
+uv run python -m mcp_servers.after_sales # 售后 MCP Server（127.0.0.1:9102/mcp）
 
-uv run pytest -q                         # 全部单测，587 个，不碰真实上游、不碰真库
+uv run pytest -q                         # 全部单测，634 个，不碰真实上游、不碰真库
 uv run pytest tests/test_db.py -q        # 单个文件
 uv run pytest 'tests/test_db.py::test_name' -q   # 单条用例
 
@@ -104,15 +119,24 @@ uv run python -m eval.run_ch05_eval         # ch05 五条：强制检索/物流/
 uv run python -m eval.run_ch06_eval         # ch06 五条：标注集/多轮/指代退款/选择器/退款表单
 uv run python -m eval.run_ch06_eval --case intent   # 只跑 42 条意图标注
 uv run python -m eval.run_ch06_eval --case picker   # 只跑订单选择器 + 续跑
-uv run python -m eval.run_ch07_eval --case budget        # ch07 预算 5650/3954/1695（零上游）
+uv run python -m eval.run_ch07_eval --case budget        # 预算 6104/4272/1831（零上游）
 uv run python -m eval.run_ch07_eval --case default-20    # 默认窗口 24 轮，无压缩
 uv run python -m eval.run_ch07_eval --case demo-cascade  # 演示配置：降级→摘要→召回
 uv run python -m eval.run_ch07_eval --case summary-quality
 uv run python -m eval.run_ch07_eval --case sidebar-api
 uv run python -m eval.run_ch07_eval --case nonblocking
+uv run python -m eval.run_ch08_eval --case register        # ch08 注册即用（零上游）
+uv run python -m eval.run_ch08_eval --case mcp-logistics   # 物流 MCP（真 HTTP + 真上游）
+uv run python -m eval.run_ch08_eval --case mcp-after-sales # 售后两个 MCP 工具（真 Server + 脚本模型）
+uv run python -m eval.run_ch08_eval --case mcp-refresh     # Server 重启加工具，客服不重启
+uv run python -m eval.run_ch08_eval --case ticket-confirm  # 工单确认流（真上游 + 真库）
+uv run python -m eval.run_ch08_eval --case ticket-cancel   # 取消 + 权限拒绝审计
+uv run python -m eval.run_ch08_eval --case timeout-read    # 读工具超时重试（零上游）
+uv run python -m eval.run_ch08_eval --case timeout-write   # 写工具超时不重试（零上游）
 
 # 完整验收前确保 Ollama 在跑（本机：D:\ollama-0.40.11\ollama.exe serve）
-uv run python -m <任何脚本>                 # ⚠️ 一律用 -m，见下「三十个坑」
+# ch08 评估前置：两个 MCP Server 在跑 + MySQL 已跑 sql/05_schema.sql
+uv run python -m <任何脚本>                 # ⚠️ 一律用 -m，见下「三十七个坑」
 ```
 
 **建库灌数据**（库在 Docker @192.168.172.130，口令只在本机 `.env`）：
@@ -124,6 +148,7 @@ mysql -h 192.168.172.130 -u root -p --default-character-set=utf8mb4 < sql/03_sch
 mysql -h 192.168.172.130 -u root -p --default-character-set=utf8mb4 < sql/04_schema.sql # ch04 低置信度池 / 忠实度个案
 mysql -h 192.168.172.130 -u root -p --default-character-set=utf8mb4 < sql/ch07-context.sql # ch07 summary 投影 + 锚点
 mysql -h 192.168.172.130 -u root -p --default-character-set=utf8mb4 < sql/ch07-layers.sql  # ch07 层锚点 + 分段摘要表
+mysql -h 192.168.172.130 -u root -p --default-character-set=utf8mb4 < sql/05_schema.sql  # ch08 tool_audit_logs 审计表
 ```
 
 ## 硬约束
@@ -133,6 +158,9 @@ mysql -h 192.168.172.130 -u root -p --default-character-set=utf8mb4 < sql/ch07-l
    不用 LiteLLM、**不用 `create_react_agent` / `create_agent`**，不引任何中间网关。
    **LangGraph 的适用范围：ch01–ch04 不用；ch05 起用 LangGraph 做确定性骨架，
    但 Agent 循环仍必须手写**（见 spec §4）。
+   ch08 起工具层接入 MCP：Server 用官方 Python SDK 1.30（FastMCP，Streamable HTTP），
+   Client 用 `langchain-mcp-adapters` 的 `MultiServerMCPClient`；工具结果统一走
+   自建执行引擎（JSON Schema 校验 / 权限 / 重试 / 格式化 / 审计）。
    换 GPT / Claude / DeepSeek / Ollama **只改 `.env`，代码一行不动**——这是这套设计的前提。
 2. **涉及具体库、框架、API 的用法，先用 Context7 MCP 查最新官方文档再动手**，不要凭记忆写。
    版本对不上的 API 是返工重灾区（本项目已实测踩到 `fastapi.sse` 的用法差异）。
@@ -150,8 +178,9 @@ app/config.py        ← 配置唯一来源（pydantic-settings）
    ↓
 app/db.py            ← 全仓库唯一的建引擎处 + Base + get_session 依赖
    ↓
-app/models.py        ← 九张表的 ORM 映射（含 knowledge_chunks / qa_extraction_staging /
-                        low_confidence_questions / faith_cases / conversation_summaries）
+app/models.py        ← 十张表的 ORM 映射（含 knowledge_chunks / qa_extraction_staging /
+                        low_confidence_questions / faith_cases / conversation_summaries /
+                        tool_audit_logs）
    ↓
 app/repositories/    ← 仓储层（conversations / messages / summaries / faq / tickets /
                         knowledge / low_confidence / faith_cases / transcripts）
@@ -162,10 +191,14 @@ app/rag/             ← 切块 / 嵌入 / Milvus / 构建 / 挖掘 / 查询理�
 app/context/         ← ch07 上下文：tokens / budget / layers / assembly /
                         summary / observability
    ↓
-app/agent/           ← ch05/ch06 LangGraph 编排：state / graph / nodes / react / tool_exec /
-                        streaming / runtime / deps / tools / understanding（指代消解）
-app/tools/           ← 工具层：注册表 + runner（重试/超时/not_found/refused）+ 五个工具；
+app/agent/           ← LangGraph 编排：state / graph / nodes（含 confirm_ticket）/ react（写拦截+续跑）/
+                        tool_exec / streaming / runtime / deps / tools（agent_tools_for + suggest_actions）/
+                        understanding（指代消解）
+app/tools/           ← ch08 工具系统：spec / registry / builtins / catalog / mcp_client /
+                        engine / format / audit / runner（兼容壳）/ plugins/ + 四个内置工具；
                         order.py 另有 lookup_order / list_orders_for_user（只给确定性节点用）
+mock_data/           ← 纯 stdlib 确定性 mock（order / warranty / return_flow），app 与 MCP Server 共用
+mcp_servers/         ← 两个独立进程业务 MCP Server（logistics / after_sales，FastMCP，不 import app）
 app/write_queue.py   ← 响应开始后的写入队列（后台 worker 落库）
 app/llm.py           ← 模型工厂，把配置翻译成一个 ChatOpenAI（支持 model 覆盖）
 app/prompts/         ← Prompt 模板（customer_service / extraction / qa_mining / rag /
@@ -180,7 +213,8 @@ app/main.py          ← 只做装配：建 app、挂路由、异常处理器、
 ```
 
 `knowledge/` 是切块前的 Markdown 原文，`scripts/` 是构建、挖掘与连通性入口。
-两者都在 `app/` 之外，只通过 CLI 和 `app.rag` 交互。
+`mock_data/` 与 `mcp_servers/` 在 `app/` 之外、**不 import `app`**：MCP Server
+是独立进程，只与 `app.tools.mcp_client` 通过 Streamable HTTP 交互。
 
 **依赖单向，不许反向。** `routers/` 不被任何下层 import，`main.py` 只做装配不做业务——
 这是为了后续章节能插进来而不动已有代码。
@@ -550,6 +584,43 @@ current_user_msg_id`；`finalize_log` 不再瘦身。`done` 带 `conversation_id
 （演示配置 38 轮：降级 → 摘要 → 召回）、`summary-quality`（4 条标注）、
 `sidebar-api`、`nonblocking`。
 
+### ch08 · 即插即用工具系统
+
+**43. 注册中心 / 插件自动发现 / 工具目录** —— `app/tools/spec.py` / `registry.py` / `builtins.py` / `catalog.py` / `plugins/`
+
+- `ToolSpec` 三要素：工具名 / 用途描述 / JSON Schema 参数定义，外加 `source`（`builtin` / `mcp:<server>`）、`permission`（`read`/`write`）、`timeout_seconds`、`max_retries`。
+- 新内置工具 = 在 `app/tools/plugins/` 放一个 `.py` 文件、模块里 `register_tool(...)`；`app/tools/__init__.py` import 时 `register_builtins()` + `load_plugins()`。内置只剩 4 个（`query_order / query_faq / query_product / create_ticket`）；`query_logistics` 由物流 MCP Server 同名接管。
+- `ToolCatalog` 合并内置 + MCP：每轮 `/api/chat` 与 `/api/chat/resume` 依赖阶段 `refresh()`（0.5s 合流、每 Server 3s 超时、失败保 last-known-good、重名跳过）；`snapshot()` 只出纯 dict（可进检查点，**不能带 `BaseTool`**）；`AgentDeps.agent_tools_for` 按快照解析工具。
+- `suggest_actions` 是元工具：不进 catalog、不落审计、不落轨迹。
+
+**44. 统一执行引擎** —— `app/tools/engine.py` / `format.py`
+
+- `execute()` 顺序：查找 → `jsonschema` 前置校验 → 写权限门（`allow_write`）→ `wait_for` 超时 → 暂时性故障重试（读工具 `tool_max_retries`；`query_faq` 注册为 RAG 15s + 0 重试；**写工具 0 自动重试**）→ 格式化。`ToolOutcome` 带 `retries / timed_out / denied`。
+- 分诊：校验失败 / 权限拒绝不重试；`ToolNotFound` / `ToolRefusal` 是确定结果；超时/连接类暂时性故障读工具重试；其它异常不重试。
+- 格式化：内置原样；MCP 优先 `artifact.structured_content`，FastMCP 的文本块 JSON 也能解析；`query_logistics` / `query_warranty` / `query_return_progress` 把内部码翻中文；默认 `json.dumps(..., ensure_ascii=False)`。
+
+**45. 审计** —— `sql/05_schema.sql` + `app/tools/audit.py` + `app/repositories/audit.py`
+
+- `tool_audit_logs` 每次工具调用一行：`conversation_id / tool_call_id / tool_name / source / arguments / result_summary / status（成功/失败/超时/校验拦下/权限拒绝）/ error / retries / elapsed_ms / created_at`；**不挂外键**。
+- best-effort：独立会话 + 2s 超时，失败只 warning，绝不反向拦工具；单测由 conftest 默认 no-op（`@pytest.mark.real_tool_audit` 例外）；`catalog.refresh` 同理（`real_catalog_refresh`）。
+
+**46. 两个业务 MCP Server** —— `mcp_servers/logistics.py` / `after_sales.py` + `mock_data/`
+
+- 独立进程、Streamable HTTP（官方 SDK 1.30 FastMCP，默认 127.0.0.1:9101/9102）；只依赖 `mock_data` 纯 stdlib，不 import `app`。
+- 物流 `query_logistics`；售后 `query_warranty` / `query_return_progress`；返回内部码，由引擎 formatter 翻人话；订单与物流共用 `mock_data.order.mock_order_timeline`。
+
+**47. 写操作确认流** —— `Nodes.confirm_ticket` + `interrupt()` + `POST /api/chat/resume` + 前端预览卡
+
+- ReAct 循环遇到写工具调用**整步挂起**（不执行、返回 `pending_write`）；`after_agent_key` 路由到 `confirm_ticket`；节点 `interrupt({type:"ticket_preview", ticket_type, description})`。
+- 前端 `ticket_preview` 渲染预览卡（确认提交 / 取消）；确认/取消 `POST /api/chat/resume` → `Command(resume={"decision": ...})`。
+- 确认：`allow_write=True` 执行整步落 tickets；取消：读工具照跑、写工具 `denied` + 审计「权限拒绝」；续跑模型视图 = 上下文 + state 最后一条 HumanMessage 之后的工具对。
+- 中断流 `finally` 不落库前言（`contextlib.aclosing` 保证断连也能转发关闭），`done` 带 `interrupted`；待确认时发新消息 = 放弃确认，依赖阶段补「权限拒绝」审计，`sanitize_messages` 清悬空尾。
+- Agent 循环永远拿不到 `allow_write=True`；`/api/actions/ticket|refund` 按钮路径保持直执行（= 用户确认），内部走同一 engine 并留审计。
+
+**48. 评估** —— `eval/run_ch08_eval.py`
+
+`register` / `mcp-logistics` / `mcp-after-sales` / `mcp-refresh` / `ticket-confirm` / `ticket-cancel` / `timeout-read` / `timeout-write`；前置：两个 MCP Server + MySQL（`sql/05_schema.sql`）+ 真上游；售后/退款类完整对话还需要 RAG。
+
 ### 验收脚本各自验什么
 
 | 脚本 | 验什么 |
@@ -572,15 +643,23 @@ current_user_msg_id`；`finalize_log` 不再瘦身。`done` 带 `conversation_id
 | `eval.run_ch06_eval --case refund-coref` | 「这个能退吗」：指代补全 + 退款子流程 |
 | `eval.run_ch06_eval --case picker` | 无订单退款：`order_select` + 续跑跳过分类 |
 | `eval.run_ch06_eval --case refund-form` | 退款表单 + 提交端点 `tickets +1` |
-| `eval.run_ch07_eval --case budget` | 演示配置预算 5650 / 3954 / 1695（零上游） |
+| `eval.run_ch07_eval --case budget` | 演示配置预算 6104 / 4272 / 1831（ch08 重新校准，零上游） |
 | `eval.run_ch07_eval --case default-20` | 默认窗口 24 轮全 200；无降级/摘要/硬溢出 |
 | `eval.run_ch07_eval --case demo-cascade` | 演示配置 38 轮：`layer1_demote` → `summary trigger` → `summary done`；召回含订单 1001 |
 | `eval.run_ch07_eval --case summary-quality` | 4 条标注摘要：事实命中、无编造、寒暄不残留 |
 | `eval.run_ch07_eval --case sidebar-api` | 侧栏列表新在前、历史正序、越权 404 |
 | `eval.run_ch07_eval --case nonblocking` | 慢模型下 trigger 立即返回；超时不落库 |
-| `uv run pytest -q` | 587 个单测，不打上游、不打真库 |
+| `eval.run_ch08_eval --case register` | 新工具只注册即被 Agent 调用（脚本模型，零上游） |
+| `eval.run_ch08_eval --case mcp-logistics` | 真 HTTP + 真上游：物流轨迹走 MCP `query_logistics`，回答含轨迹 |
+| `eval.run_ch08_eval --case mcp-after-sales` | 真实售后 MCP Server 发现 + Agent 循环调 `query_warranty` / `query_return_progress` |
+| `eval.run_ch08_eval --case mcp-refresh` | 只重启 MCP Server 加工具，客服不重启刷新发现新工具 |
+| `eval.run_ch08_eval --case ticket-confirm` | 追问 → 预览卡 → 确认 → `tickets +1`、回复带工单号、审计成功 |
+| `eval.run_ch08_eval --case ticket-cancel` | 预览 → 取消 → `tickets` 不变、审计「权限拒绝」 |
+| `eval.run_ch08_eval --case timeout-read` | 只读工具超时重试 1 次；审计状态超时 / retries=1 / 耗时 > 0 |
+| `eval.run_ch08_eval --case timeout-write` | 写工具超时不重试；审计 retries=0 |
+| `uv run pytest -q` | 634 个单测，不打上游、不打真库 |
 
-## 三十个坑（都已踩过一次，别再踩）
+## 三十七个坑（都已踩过一次，别再踩）
 
 1. **`fastapi.sse` 的两种用法只有一种对。**
    必须用装饰器形式 `@router.post(..., response_class=EventSourceResponse)` + async generator
@@ -700,11 +779,12 @@ current_user_msg_id`；`finalize_log` 不再瘦身。`done` 带 `conversation_id
     （BIGINT），不是 LangChain UUID；新跑 `sql/ch07-*.sql` 之前，
     `conversations` 缺列会让聊天直接 503——先 `SHOW COLUMNS` 核对。
 
-27. **预算常量与中文 token 口径是一组校准。** `CONTEXT_SYSTEM_RESERVE_TOKENS
-    =3094` 是默认 Prompt + 工具集的校准值；估算口径 CJK 1 token/字。
+27. **预算常量与中文 token 口径是一组校准。** ch08 按新工具体重新实测
+    M=2627，`CONTEXT_SYSTEM_RESERVE_TOKENS=2640`；估算口径 CJK 1 token/字。
     只改一边、不改另一边，净效果会反向。改 Prompt/工具集/`max_steps` 都要
-    重跑 `tests/test_context_budget.py` 与 `demo-cascade`；演示数字
-    5650/3954/1695 不许改。
+    重跑 `tests/test_context_budget.py`、`demo-cascade` 与
+    `run_ch07_eval --case budget`；演示数字 6104/4272/1831 是当前校准产物
+    （ch07 的 3094 / 5650 / 3954 / 1695 已退役）。
 
 28. **`MAX_OUTPUT_TOKENS` 是预算预留，`AGENT_MAX_OUTPUT_TOKENS` 才是单次
     生成硬上限。** 两者不要合并；演示配置只影响预算，不改生成上限。同理
@@ -712,7 +792,7 @@ current_user_msg_id`；`finalize_log` 不再瘦身。`done` 带 `conversation_id
     `effective_rerank_top_k()`。
 
 29. **demo-cascade 需要「足够长」的对话才触发级联。** 32 轮短消息层 1 都没
-    到 3954；本章用 38 轮带口语补充的剧本才触发层 1 降级、层 2 摘要。若
+    到 4272；本章用 38 轮带口语补充的剧本才触发层 1 降级、层 2 摘要。若
     RAG/Ollama 当前不可用，知识类问题会走「知识库暂时不可用」兜底；召回
     问题要带订单号走业务出口，否则验的是 RAG 故障而不是摘要。
 
@@ -720,6 +800,46 @@ current_user_msg_id`；`finalize_log` 不再瘦身。`done` 带 `conversation_id
     ch07 默认历史预算 60k；拿整个 `work` 的绝对 token 和 12k 比，会让所有
     用工具的订单/物流/退款轮直接走 `AGENT_BUDGET_REPLY`（转人工兜底）。
     比较 `used - initial_used`；评估要断言回复不是该兜底话术。
+
+31. **MCP Python SDK 装到的是 PyPI 最新稳定 1.30.0（FastMCP），不是
+    Context7 上的 2.x `MCPServer`。** 实际写法：`from mcp.server.fastmcp import
+    FastMCP`，`host` / `port` / `streamable_http_path` 传构造函数，
+    `mcp.run(transport="streamable-http")`。别照 2.x 文档找 `mcp.server.mcpserver`。
+
+32. **FastMCP 对返回 `dict` 的工具把结果放在文本块里，适配器的
+    `message.artifact` 是 `None`。** 引擎的 `format.py` 必须能从 content
+    文本块/JSON 字符串解析回对象；默认 formatter 用
+    `json.dumps(..., ensure_ascii=False)`。客户端必须设
+    `handle_tool_errors=False`，否则 MCP 执行错误会被包成「成功」的
+    ToolMessage，绕过重试/审计分诊。
+
+33. **检查点只存纯 dict 工具快照。** `ToolSpec` 里的 `BaseTool` 不能被
+    `AsyncSqliteSaver` 序列化：`tool_snapshot` / `pending_write` 只放
+    名字/参数/tool_call_id；执行时回 catalog 取真对象。测试里
+    `load_plugins` 后要 `catalog.reset_for_tests()` 重建快照。
+
+34. **写工具整步挂起 + `interrupt()` 副作用必须在 interrupt 之后。**
+    resume 时节点从头重执行，interrupt 之前只能做纯计算；确认/取消都在
+    `confirm_ticket` 节点里。取消时读工具照跑、写工具 `denied` 并落
+    「权限拒绝」审计；写工具 0 自动重试；`suggest_actions` 元工具不在
+    catalog、不落审计（引擎 `_done` 按名字跳过）。
+
+35. **中断流不落库前言，断连要把 `close` 转发进 `_stream_graph`。**
+    把 `finally` 挪进内层生成器后，`stream_turn` 被 `aclose()` 时异步 for
+    不会自动关闭内层；用 `contextlib.aclosing` 包住。中断的流 `finally`
+    不投写队列，前言随 AI 消息进检查点，resume 时由 confirm 节点连同工具
+    轨迹一起落库。
+
+36. **建工单的意图路由与 Prompt 缺一不可。** 意图分类器要补边界：明确
+    要求建工单 / 上一轮建单、这一轮补描述 → 「其他」交 Agent（否则第二轮
+    「屏幕坏了」会被判成售后进而走退款子流程）。Agent Prompt 要写清
+    「订单号可选、描述清楚就直接调 `create_ticket`、确认由预览卡完成、
+    不要先查订单」并给出示例——否则模型会反问订单号或重复澄清。
+
+37. **ch08 重新校准后的预算数字是 2640 / 6104 / 4272 / 1831。** 任何
+    Prompt / 工具 schema 改动都要重跑 `estimate_static_prompt_tokens`
+    测量与三个预算测试 + `run_ch07_eval --case budget`；更新断言时
+    别漏 `test_config.py`、`test_context_observability.py`。
 
 ## 测试约定
 
@@ -733,6 +853,10 @@ current_user_msg_id`；`finalize_log` 不再瘦身。`done` 带 `conversation_id
   路由、SSE 序列化、裁剪逻辑走的全是生产代码路径。
 - 断连路径的自定义测试**不走 HTTP**——`TestClient` 没法在流中途掐断，
   所以直接驱动 `_stream_reply` 并让它抛 `asyncio.CancelledError`。
+- ch08 新增两个 autouse stub：`tests/conftest.py` 默认把
+  `app.tools.audit.record_tool_audit` 与 `catalog.refresh` 换成 no-op
+  （不连真库 / 不连 MCP 端口）；要测真实实现的用例分别加
+  `@pytest.mark.real_tool_audit` / `@pytest.mark.real_catalog_refresh`。
 
 ## 已经定下来的设计决策（改之前先读理由）
 
@@ -808,6 +932,23 @@ current_user_msg_id`；`finalize_log` 不再瘦身。`done` 带 `conversation_id
 | **`AGENT_TOKEN_BUDGET` 只算循环增量** | ch07 历史预算 60k；拿整个上下文绝对值和 12k 比会误杀所有用工具的业务轮 |
 | **在线历史只读最近 `CONVERSATION_HISTORY_LIMIT` 条** | 摘要长期失败/在飞时防止层 2 无限增长；尾部读取不把整段历史搬进内存 |
 | **摘要区间已覆盖则拒绝追加** | 迟到的重复触发不能追加重叠段；否则投影重复事实、白耗预算 |
+| **工具清单唯一来源是 catalog** | 手写清单会漏绑新工具；症状是「偶尔不调某个工具」，看起来像运气问题 |
+| **内置插件目录自动发现** | 验收要求「只做注册动作、不动核心代码」；目录扫描比维护 import 列表可靠 |
+| **MCP 每轮刷新 + last-known-good** | 「现问现拿」要求 Server 重启加工具后立刻可见；失败保旧保证 Server 挂了对话不塌 |
+| **重名跳过而不是覆盖** | 同名无法归因；内置优先保证核心能力不被外部顶掉 |
+| **MCP 权限只认我们这侧** | Server 的用途声明/注解不可信；默认只读，写工具必须我们显式登记 |
+| **JSON Schema 前置校验** | 内置与 MCP 同一套规则；拦在引擎里才能统一回灌与审计 |
+| **重试只给暂时性故障、写操作 0 自动重试** | 参数错误/空结果重试只是把确定失败拖慢；写操作超时未必没执行，重复执行比失败更糟 |
+| **审计旁路、不挂外键、best-effort** | 审计是观测不是业务事实；写审计失败不能反向拦工具 |
+| **写工具整步挂起 + 独立 confirm 节点** | `interrupt()` resume 会重执行整个节点；放进 ReAct 循环会重跑模型、重放 token |
+| **副作用在 interrupt 之后** | resume 重执行安全；首次运行只拼预览 payload |
+| **取消时读工具照跑、写工具拒绝** | 读工具是用户本来就要的查询；取消只针对写 |
+| **resume 不写用户消息、不重新分类** | 它是同一轮的中断续跑，不是新对话 |
+| **续跑追加「最后一条 Human 之后的消息」** | 正常轮尾部为空；续跑轮天然只带本轮已产生的工具对 |
+| **新消息顶掉待确认 = 放弃确认** | 用户已经用行为表达不要这张卡；补审计 + sanitize 清理比卡住输入自然 |
+| **MCP 结果翻人话放引擎** | 需求要求执行引擎统一格式化；Server 只给结构化数据 + 内部码 |
+| **`handle_tool_errors=False`** | 默认 True 会把 MCP 错误包成成功 ToolMessage，绕过重试/审计 |
+| **预算常量随工具体重新校准（2640 / 6104 / 4272 / 1831）** | 静态 schema 变了旧预留不再准确；演示数字是校准产物（用户 2026-12-09 拍板） |
 
 ## 工作方式
 
