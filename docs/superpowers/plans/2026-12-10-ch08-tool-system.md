@@ -660,7 +660,7 @@ Expected: FAIL，`ImportError: app.tools.mcp_client`
 
 - [ ] **Step 3: 实现 mcp_client / catalog.refresh / settings / .env.example**
 
-先 `uv add mcp langchain-mcp-adapters`（MCP SDK v2 的 `mcp.server.mcpserver` 在 `mcp` 包里）。`refresh` 用 `asyncio.gather(..., return_exceptions=True)` 并行，但按 Server 顺序写回缓存。日志：`mcp_refresh server=... tools=N` / `mcp_refresh_failed server=... error=...` / 重名 `mcp_tool_duplicate name=...`。`set_mcp_client_for_tests(None)` 清缓存。`.env.example` 加四个配置。
+先 `uv add mcp langchain-mcp-adapters`（PyPI 最新稳定 `mcp==1.30.0`，服务端类为 `mcp.server.fastmcp.FastMCP`；v2 的 `mcp.server.mcpserver.MCPServer` 在 1.30 里不存在）。`refresh` 用 `asyncio.gather(..., return_exceptions=True)` 并行，但按 Server 顺序写回缓存。日志：`mcp_refresh server=... tools=N` / `mcp_refresh_failed server=... error=...` / 重名 `mcp_tool_duplicate name=...`。`set_mcp_client_for_tests(None)` 清缓存。`.env.example` 加四个配置。
 
 - [ ] **Step 4: 跑测试 + 回归**
 
@@ -734,7 +734,7 @@ Expected: FAIL，`ModuleNotFoundError: mcp_servers`
 
 - [ ] **Step 3: 实现 mock 与两个 Server**
 
-`mock` 数据照 ch02 口径：`hashlib` 播种、同入参同结果、日期取今天。物流轨迹复用 `mock_order_timeline`，把中文步骤映射成 `status_code`。Server 用 `from mcp.server.mcpserver import MCPServer`，工具 docstring 写清用途（它会成为 MCP 的 description）。`mcp_servers/mock.py` 只做 `mock_warranty` / `mock_return_progress` 的 re-export。`mcp_servers/__init__.py` 留空，保证 import 不拉 `app`。`.env.example` 加 `MCP_LOGISTICS_PORT=9101` / `MCP_AFTER_SALES_PORT=9102`。
+`mock` 数据照 ch02 口径：`hashlib` 播种、同入参同结果、日期取今天。物流轨迹复用 `mock_order_timeline`，把中文步骤映射成 `status_code`。Server 用 `from mcp.server.fastmcp import FastMCP`（`mcp==1.30.0`），`FastMCP("物流查询", host=..., port=..., streamable_http_path="/mcp")`，`@mcp.tool()` 登记，`mcp.run(transport="streamable-http")`；工具 docstring 写清用途（它会成为 MCP 的 description）。`mcp_servers/mock.py` 只做 `mock_warranty` / `mock_return_progress` 的 re-export。`mcp_servers/__init__.py` 留空，保证 import 不拉 `app`。`.env.example` 加 `MCP_LOGISTICS_PORT=9101` / `MCP_AFTER_SALES_PORT=9102`。
 
 - [ ] **Step 4: 跑测试 + 无 app 依赖检查**
 
@@ -1189,7 +1189,7 @@ git commit -m "chore(ch08): 建单 Prompt 与按新工具体重新校准预算"
 
 `mcp-logistics` / `mcp-after-sales`：真 HTTP + 真模型；断言 `tool_start` 名字、回答包含 mock 数据（轨迹状态 / 在保结论 / 退货阶段）。前置：两个 Server 在跑。
 
-`mcp-refresh`：起 `eval._mcp_extra_server`（端口 9199）→ 用 `MultiServerMCPClient` 建临时 client → `catalog.set_mcp_client_for_tests` → refresh → 断言无额外工具；kill → 以 `EXTRA_TOOL=1` 重启同一端口 → refresh → 断言 `query_delivery_eta` 出现。主进程不重启。`_mcp_extra_server.py` 用 `MCPServer` 暴露 `query_delivery_eta`，读环境变量决定是否额外注册 `query_delivery_eta_v2`。
+`mcp-refresh`：起 `eval._mcp_extra_server`（端口 9199）→ 用 `MultiServerMCPClient` 建临时 client（把 logistics 的 URL 指向 9199，或直接用临时 server 顶替 logistics 的 URL）→ `catalog.set_mcp_client_for_tests` → refresh → 断言无额外工具；kill → 以 `EXTRA_TOOL=1` 重启同一端口 → refresh → 断言 `query_delivery_eta` 出现。主进程不重启。`_mcp_extra_server.py` 用 `FastMCP` 暴露 `query_delivery_eta`，读环境变量决定是否额外注册 `query_delivery_eta_v2`。
 
 - [ ] **Step 2: 跑评估**
 

@@ -78,7 +78,7 @@
 
 | 组件 | 结论（已用 Context7 核实） |
 |---|---|
-| MCP Python SDK | **v2**：`from mcp.server.mcpserver import MCPServer`（FastMCP 已改名），`@mcp.tool()` 登记，传输参数只传 `run(transport="streamable-http", host=..., port=...)`；构造函数不接受 port。 |
+| MCP Python SDK | 实际安装 **PyPI 最新稳定 1.30.0**：`from mcp.server.fastmcp import FastMCP`，`@mcp.tool()` 登记；`host` / `port` / `streamable_http_path` 传构造函数，`mcp.run(transport="streamable-http")`。Context7 上的 v2 文档已把 FastMCP 改名 `MCPServer`，但 1.30 没有 `mcp.server.mcpserver`，以实际安装版本为准。 |
 | langchain-mcp-adapters | `MultiServerMCPClient({"name": {"transport": "streamable_http", "url": ...}}, handle_tool_errors=False, tool_name_prefix=False)`；`await client.get_tools(server_name="logistics")` 可单 Server 取工具，来源可归因；工具调用返回 `(content, artifact)`，`artifact["structured_content"]` 是结构化结果。 |
 | LangGraph interrupt | `from langgraph.types import interrupt, Command`；首次调用抛可恢复中断，**resume 时节点从头重执行**；`Command(resume=value)` 放行；流式 `updates` 里以 `{"__interrupt__": (Interrupt(...),)}` 出现。检查点必须启用（本章已有 `AsyncSqliteSaver`）。 |
 | JSON Schema 校验 | `jsonschema` 的 `Draft202012Validator`；内置工具取 `args_schema.model_json_schema()`，MCP 工具取适配器给出的 `args_schema`。 |
@@ -106,8 +106,8 @@ app/tools/
 app/repositories/audit.py   insert_audit()
 mcp_servers/
   __init__.py
-  logistics.py      MCPServer「物流查询」：query_logistics
-  after_sales.py    MCPServer「售后服务」：query_warranty / query_return_progress
+  logistics.py      FastMCP「物流查询」：query_logistics
+  after_sales.py    FastMCP「售后服务」：query_warranty / query_return_progress
   mock.py           MCP 侧新 mock（在保 / 退货进度）
 mock_data/          纯 stdlib 的确定性数据源（新增顶层包）
   __init__.py
@@ -545,8 +545,8 @@ uv run python -m mcp_servers.logistics     # 默认 127.0.0.1:9101/mcp
 uv run python -m mcp_servers.after_sales   # 默认 127.0.0.1:9102/mcp
 ```
 
-- `MCPServer("物流查询")` / `MCPServer("售后服务")`；`@mcp.tool()` 登记；
-  `run(transport="streamable-http", host=..., port=...)`；
+- `FastMCP("物流查询", host=..., port=...)` / `FastMCP("售后服务", host=..., port=...)`；
+  `@mcp.tool()` 登记；`run(transport="streamable-http")`；
 - 端口可由 `MCP_LOGISTICS_PORT` / `MCP_AFTER_SALES_PORT` 覆盖，CLI
   `--port` / `--host` 优先级更高；
 - 只监听 `127.0.0.1`（默认），不做鉴权；本章不部署到远程。
