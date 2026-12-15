@@ -6,14 +6,23 @@
     uv run python -m eval.run_ch08_eval --case mcp-logistics
     uv run python -m eval.run_ch08_eval --case mcp-after-sales
     uv run python -m eval.run_ch08_eval --case mcp-refresh
+    uv run python -m eval.run_ch08_eval --case ticket-confirm
+    uv run python -m eval.run_ch08_eval --case ticket-cancel
+    uv run python -m eval.run_ch08_eval --case timeout-read
+    uv run python -m eval.run_ch08_eval --case timeout-write
     uv run python -m eval.run_ch08_eval                    # 全部
+
+`mcp-after-sales` 含两段：③a 真实售后 MCP Server 发现 + 脚本模型 Agent 循环
+（不依赖 LLM/RAG）；③b 真 HTTP + 真模型查在保 / 退货进度（需要 RAG）。
 
 前置：
 - 两个业务 MCP Server 在跑（`uv run python -m mcp_servers.logistics` /
   `uv run python -m mcp_servers.after_sales`）；
 - MySQL 可达且已跑 `sql/05_schema.sql`；
 - 真上游 LLM 已配置（`.env`）；
-- 涉及知识类/售后子流程的问题需要 Ollama（以及 Milvus）。
+- HTTP 用例（mcp-logistics / mcp-after-sales / ticket-confirm / ticket-cancel）
+  需要 Ollama（bge-m3）与 Milvus（售后/退款问题会走退款子流程的 RAG 检索）；
+  `register` / `mcp-refresh` / `timeout-*` 不需要上游。
 
 检查点用独立的 `data/checkpoints-ch08-eval.sqlite`，每次跑前删掉。
 """
@@ -279,14 +288,12 @@ async def case_mcp_logistics(client) -> None:
     check("回答未说查不到", "查不到" not in answer)
 
 
-async def case_mcp_after_sales() -> None:
+async def case_mcp_after_sales_tools() -> None:
     print("\n" + "=" * 60)
-    print("③ 售后 MCP：真实 Server 发现 + Agent 循环调用在保/退货进度")
+    print("③a 售后 MCP：真实 Server 发现 + Agent 循环调用在保/退货进度（脚本模型）")
     print("=" * 60)
 
-    # 售后/退货问题走意图路由会进退款子流程，需要 RAG（Milvus + Ollama）。
-    # 本 case 用脚本模型直接驱动 Agent 循环，只验 MCP 发现、调用与格式化；
-    # 真模型 + RAG 的完整对话留给环境具备时的手工验收。
+    # 不依赖 LLM/RAG 的确定性检查：真实 MCP Server 发现 + Agent 循环 + formatter。
     await catalog.refresh()
     warranty_spec = catalog.get("query_warranty")
     return_spec = catalog.get("query_return_progress")
@@ -368,6 +375,37 @@ async def case_mcp_after_sales() -> None:
     finally:
         audit_mod.record_tool_audit = original_audit
         catalog.reset_for_tests()
+
+
+async def case_mcp_after_sales_http(client) -> None:
+    print("\n" + "=" * 60)
+    print("③b 售后 MCP：真 HTTP + 真模型查在保 / 退货进度（需要 RAG）")
+    print("=" * 60)
+
+    warranty = await chat(
+        client, "ch08-warranty", "订单 1001 的保修状态帮我查一下"
+    )
+    if warranty is not None:
+        _, answer, tools = warranty
+        check("调用了 MCP query_warranty", "query_warranty" in tools)
+        check("回答含在保结论", "在保" in answer or "过保" in answer)
+
+    progress = await chat(
+        client, "ch08-return", "订单 1001 的退货进度到哪了"
+    )
+    if progress is not None:
+        _, answer, tools = progress
+        check(
+            "调用了 MCP query_return_progress",
+            "query_return_progress" in tools,
+        )
+        check(
+            "回答含退货阶段",
+            any(
+                word in answer
+                for word in ("已申请", "审核中", "已收货", "退款中", "已完成")
+            ),
+        )
 
 
 # ── ⑤ 工单确认流（真 HTTP + 真模型 + 真审计）─────────────────────────────
@@ -718,13 +756,19 @@ async def main() -> int:
     if args.case in ("mcp-refresh", "full"):
         await case_mcp_refresh()
     if args.case in ("mcp-after-sales", "full"):
-        await case_mcp_after_sales()
+        await case_mcp_after_sales_tools()
     if args.case in ("timeout-read", "full"):
         await case_timeout_read()
     if args.case in ("timeout-write", "full"):
         await case_timeout_write()
 
-    http_cases = {"mcp-logistics", "ticket-confirm", "ticket-cancel", "full"}
+    http_cases = {
+        "mcp-logistics",
+        "mcp-after-sales",
+        "ticket-confirm",
+        "ticket-cancel",
+        "full",
+    }
     if args.case in http_cases:
         async with app.router.lifespan_context(app):
             transport = httpx.ASGITransport(app=app)
@@ -733,15 +777,23 @@ async def main() -> int:
                 base_url="http://ch08-eval",
                 timeout=180,
             ) as client:
-                if catalog.get("query_logistics") is None:
+                required = ["query_logistics"]
+                if args.case in ("mcp-after-sales", "full"):
+                    required += ["query_warranty", "query_return_progress"]
+                missing = [
+                    name for name in required if catalog.get(name) is None
+                ]
+                if missing:
                     print(
                         "  缺少 MCP 工具：请先启动 mcp_servers.logistics 与 "
                         "mcp_servers.after_sales"
                     )
-                    FAILURES.append("MCP servers not running")
+                    FAILURES.append(f"MCP servers not running: {missing}")
                 else:
                     if args.case in ("mcp-logistics", "full"):
                         await case_mcp_logistics(client)
+                    if args.case in ("mcp-after-sales", "full"):
+                        await case_mcp_after_sales_http(client)
                     if args.case in ("ticket-confirm", "full"):
                         await case_ticket_confirm(client)
                     if args.case in ("ticket-cancel", "full"):

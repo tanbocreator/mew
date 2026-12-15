@@ -54,7 +54,7 @@ uv run python -m mcp_servers.after_sales # 127.0.0.1:9102/mcp
 # ch08 验收（前置：两个 MCP Server 在跑 + sql/05_schema.sql 已跑）
 uv run python -m eval.run_ch08_eval --case register        # 零上游
 uv run python -m eval.run_ch08_eval --case mcp-logistics   # 真 HTTP + 真上游
-uv run python -m eval.run_ch08_eval --case mcp-after-sales
+uv run python -m eval.run_ch08_eval --case mcp-after-sales # 真 HTTP + 真模型（需 Ollama + Milvus）
 uv run python -m eval.run_ch08_eval --case mcp-refresh
 uv run python -m eval.run_ch08_eval --case ticket-confirm
 uv run python -m eval.run_ch08_eval --case ticket-cancel
@@ -446,9 +446,9 @@ START → 指代消解 + Query 改写（一次调用，读最近 N 条纯文本�
 | 验收 1 + 2 | `uv run python -m eval.run_chat_eval` | 20 chunk 流式到达（首 token 0.84s）；第二轮承接第一轮话题 |
 | ch02 工具链验收 | `uv run python -m eval.run_tool_eval` | 三条全过；命中 4 条、拒答 2 条，工具轨迹按 `tool_call_id` 配对 |
 | ch03 端到端 | `uv run python -m eval.run_rag_eval --case e2e` | 真 HTTP：强制检索 / `query_faq` → 回答含 99/10 |
-| **ch05 五条验收** | `uv run python -m eval.run_ch05_eval` | **五条全过**：强制检索 / 物流工具 / 投诉双按钮+建单 / 闲聊固定话术 / 两步 ReAct；用例 1 已接受 `retrieve_policy` |
+| **ch05 五条验收** | `uv run python -m eval.run_ch05_eval` | **五条全过**（ch08 后复跑通过）：强制检索 / 物流工具 / 投诉双按钮+建单 / 闲聊固定话术 / 两步 ReAct |
 | **ch06 意图标注集** | `uv run python -m eval.run_ch06_eval --case intent` | 42 条：解析率 100%、准确率 **100%**（ch08 改意图 Prompt 后复跑）、unseen 100%、其他类全对 |
-| **ch06 五条验收** | `uv run python -m eval.run_ch06_eval` | **五条全过**：多轮物流→退款→物流、这个能退吗、选择器续跑、退款表单；真上游 + 真库 + 真 Milvus |
+| **ch06 五条验收** | `uv run python -m eval.run_ch06_eval` | **五条全过**（ch08 后复跑通过）：多轮物流→退款→物流、这个能退吗、选择器续跑、退款表单；真上游 + 真库 + 真 Milvus |
 | ch06 ch05 兼容回归 | `run_tool_eval` / `run_rag_eval --case e2e` | 三条工具链全过；「邮费是多少」仍命中 99/10 |
 | **ch07 预算** | `uv run python -m eval.run_ch07_eval --case budget` | ch08 重新校准后 history 6104 / layer1 4272 / layer2 1831 ✅ |
 | **ch07 默认 20+ 轮** | `uv run python -m eval.run_ch07_eval --case default-20` | 24 轮全 200；无 `layer1_demote` / `summary trigger` / `context_hard_trim` ✅ |
@@ -458,7 +458,8 @@ START → 指代消解 + Query 改写（一次调用，读最近 N 条纯文本�
 | **ch07 非阻塞** | `uv run python -m eval.run_ch07_eval --case nonblocking` | 慢模型下 trigger <0.5s 返回；超时不落库 ✅ |
 | **ch08 注册即用** | `uv run python -m eval.run_ch08_eval --case register` | 新工具只注册即被 Agent 调用、结果回灌（脚本模型，零上游）✅ |
 | **ch08 物流 MCP** | `uv run python -m eval.run_ch08_eval --case mcp-logistics` | 真 HTTP + 真上游：`tool_start=query_logistics`，回答带快递单号与中文轨迹 ✅ |
-| **ch08 售后 MCP** | `uv run python -m eval.run_ch08_eval --case mcp-after-sales` | 真实售后 Server 发现 + Agent 循环调 `query_warranty` / `query_return_progress`，formatter 翻中文 ✅ |
+| **ch08 售后 MCP** | `uv run python -m eval.run_ch08_eval --case mcp-after-sales` | 真 HTTP + 真模型：保修问题调 `query_warranty` 答「在保」，退货进度调 `query_return_progress` 答「已申请」；另有真 Server + 脚本模型工具链检查 ✅ |
+| **ch08 后回归** | `run_tool_eval` / `run_ch05_eval` / `run_ch06_eval` / `run_ch07_eval` | 2026-12-15 在 MCP + Ollama + Milvus 就绪后四条完整评估全部复跑通过（0 FAIL）✅ |
 | **ch08 刷新** | `uv run python -m eval.run_ch08_eval --case mcp-refresh` | 重启 Server 加工具 → 客服进程不重启刷新发现新工具 ✅ |
 | **ch08 工单确认** | `uv run python -m eval.run_ch08_eval --case ticket-confirm` | 追问 → 预览卡 → 确认 → `tickets +1`、回复带 `T\d{11}` 工单号、审计成功 ✅ |
 | **ch08 工单取消** | `uv run python -m eval.run_ch08_eval --case ticket-cancel` | 预览 → 取消 → `tickets` 不变、审计「权限拒绝」✅ |

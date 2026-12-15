@@ -118,7 +118,7 @@ uv run python -m eval.run_ch07_eval --case sidebar-api
 uv run python -m eval.run_ch07_eval --case nonblocking
 uv run python -m eval.run_ch08_eval --case register        # ch08 注册即用（零上游）
 uv run python -m eval.run_ch08_eval --case mcp-logistics   # 物流 MCP（真 HTTP + 真上游）
-uv run python -m eval.run_ch08_eval --case mcp-after-sales # 售后两个 MCP 工具（真 Server + 脚本模型）
+uv run python -m eval.run_ch08_eval --case mcp-after-sales # 售后两个 MCP 工具（真 Server + 脚本模型 + 真 HTTP 真模型）
 uv run python -m eval.run_ch08_eval --case mcp-refresh     # Server 重启加工具，客服不重启
 uv run python -m eval.run_ch08_eval --case ticket-confirm  # 工单确认流（真上游 + 真库）
 uv run python -m eval.run_ch08_eval --case ticket-cancel   # 取消 + 权限拒绝审计
@@ -642,7 +642,7 @@ current_user_msg_id`；`finalize_log` 不再瘦身。`done` 带 `conversation_id
 | `eval.run_ch07_eval --case nonblocking` | 慢模型下 trigger 立即返回；超时不落库 |
 | `eval.run_ch08_eval --case register` | 新工具只注册即被 Agent 调用（脚本模型，零上游） |
 | `eval.run_ch08_eval --case mcp-logistics` | 真 HTTP + 真上游：物流轨迹走 MCP `query_logistics`，回答含轨迹 |
-| `eval.run_ch08_eval --case mcp-after-sales` | 真实售后 MCP Server 发现 + Agent 循环调 `query_warranty` / `query_return_progress` |
+| `eval.run_ch08_eval --case mcp-after-sales` | 真实售后 MCP Server 发现 + Agent 循环调 `query_warranty` / `query_return_progress`；真 HTTP + 真模型查在保 / 退货进度 |
 | `eval.run_ch08_eval --case mcp-refresh` | 只重启 MCP Server 加工具，客服不重启刷新发现新工具 |
 | `eval.run_ch08_eval --case ticket-confirm` | 追问 → 预览卡 → 确认 → `tickets +1`、回复带工单号、审计成功 |
 | `eval.run_ch08_eval --case ticket-cancel` | 预览 → 取消 → `tickets` 不变、审计「权限拒绝」 |
