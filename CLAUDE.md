@@ -29,15 +29,6 @@ ch06-intent-routing      ← 历史分支（已合并；远程保留备份）
 ch01-pure-conversation   ← 历史台阶（ch01 实现 + 误带的 ch02 spec），不再用
 ```
 
-### 分支现状（远程 `origin`：`git@github.com:tanbocreator/mew.git`，2026-12-01 添加）
-
-```
-main                     ← 真身：ch01 + ch02 + ch03 + ch04 + ch05 + ch06 + ch07
-                           （2026-12-08 本地合并；远程 origin/main 尚未推送）
-ch06-intent-routing      ← 历史分支（已合并；远程保留备份）
-ch01-pure-conversation   ← 历史台阶（ch01 实现 + 误带的 ch02 spec），不再用
-```
-
 `ch02-function-calling`、`ch03-rag`、`ch04-hybrid-rerank`、
 `ch05-langgraph-workflow` 都已合并进 main 后删除；`ch06-intent-routing`
 已合并，远程分支保留作历史备份；`ch07-context-management` 本地合并后已删除。
@@ -544,7 +535,7 @@ append-only。`summary_upto` 含头、`layer1_from` 排他：`id > layer1_from`
 CJK 1 token/字、其他 4 字符/token、每条消息 +3；预算从窗口倒推：
 `window − 输出预留 − 用户输入上限 − ReAct 峰值 − 静态 system/工具 − 证据 −
 梗概 − 安全余量 = 历史预算`，再取「想留轮数 × 每轮稳态」与窗口匀出的较小值；
-层 1 七成、层 2 三成。演示配置 = 5650 / 3954 / 1695。
+层 1 七成、层 2 三成。演示配置（ch08 重新校准后）= 6104 / 4272 / 1831。
 
 **37. 三层划分** —— `app/context/layers.py`
 
@@ -924,7 +915,7 @@ current_user_msg_id`；`finalize_log` 不再瘦身。`done` 带 `conversation_id
 | **ch07 停止 `finalize_log` 检查点瘦身** | 需求要 State 保留完整历史；代价是 SQLite 随会话增长，本章接受 |
 | **摘要 append-only、不合并旧段** | 一段一行追加；旧段只作 `conversations.summary` 背景，不参与新摘要，避免同一事实被反复有损压缩 |
 | **System 静态，摘要+证据+订单合成一条 HumanMessage 挂在当前 user 之后** | 上游模板会上提所有 system；System 每轮变化会让工具定义落到可变内容后，前缀缓存整段作废 |
-| **预算常量与中文 token 口径一起校准** | `CONTEXT_SYSTEM_RESERVE_TOKENS=3094` 是默认 Prompt/工具集的校准值；只改一边净效果反向 |
+| **预算常量与中文 token 口径一起校准** | `CONTEXT_SYSTEM_RESERVE_TOKENS=2640`（ch08 重新校准；原 3094 退役）是默认 Prompt/工具集的校准值；只改一边净效果反向 |
 | **工具结果执行时截断，State/MySQL/视图一致** | 防止单条工具结果撑爆层 1；代价是审计也看不到尾部 |
 | **侧栏历史只还原 user/assistant 正文** | 引用/工具徽章/反馈是当轮瞬时 UI，未落库；不伪造历史 |
 | **多会话续聊用显式 `conversation_id`** | SessionStore 重启就丢；显式 id 让刷新/重启后仍能接旧会话，归属校验防越权 |

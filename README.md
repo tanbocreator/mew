@@ -370,7 +370,7 @@ START → 指代消解 + Query 改写（一次调用，读最近 N 条纯文本�
 |---|---|---|---|
 | 1 | 三层历史 + 两个锚点 | `app/context/layers.py`、`conversations` 两列 | 演示配置 38 轮真实对话触发降级/摘要 ✅ |
 | 2 | 后台异步摘要 | `app/context/summary.py`、`app/prompts/summary.py` | 慢模型 `trigger` 立即返回；失败不挪锚点 ✅ |
-| 3 | 从窗口倒推预算 | `app/context/budget.py` | 演示配置 5650 / 3954 / 1695 ✅ |
+| 3 | 从窗口倒推预算 | `app/context/budget.py` | ch08 重新校准后演示配置 6104 / 4272 / 1831 ✅ |
 | 4 | 静态 System + 摘要/证据合并消息 | `app/context/assembly.py`、`app/agent/react.py` | System 不随证据/订单变化 ✅ |
 | 5 | `model_ctx` / `history_ctx` | `app/context/observability.py`、`log/app.log` | 日志可 grep 到每轮实际上下文 ✅ |
 | 6 | 多会话侧栏 | `static/index.html`、`app/routers/conversations.py` | DOM 桩 + Edge(Chromium) 截图；列表/历史/越权 ✅ |
