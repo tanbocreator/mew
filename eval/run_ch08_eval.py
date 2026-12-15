@@ -22,21 +22,28 @@ import argparse
 import asyncio
 import json
 import os
+import re
 import sys
+import time
+import uuid
 from pathlib import Path
 
 import httpx
 from langchain_core.messages import AIMessageChunk, HumanMessage, ToolMessage
 from langchain_core.tools import tool
 from langchain_mcp_adapters.client import MultiServerMCPClient
+from sqlalchemy import func, select
 
 from app.agent.deps import AgentDeps
 from app.agent.react import run_react_loop
 from app.config import settings
+from app.db import async_session_factory
 from app.main import app
+from app.models import Ticket, ToolAuditLog
 from app.tools import audit as audit_mod
 from app.tools.builtins import register_builtins
 from app.tools.catalog import catalog
+from app.tools.engine import execute
 from app.tools.mcp_client import set_mcp_client_for_tests
 from app.tools.registry import register_tool, reset_registry_for_tests
 
@@ -81,9 +88,38 @@ async def chat(client, session_id: str, message: str):
     tools = [
         data.get("name") for name, data in events if name == "tool_start"
     ]
+    intents = [
+        data.get("intent")
+        for name, data in events
+        if name == "stage" and data.get("node") == "classify_intent"
+    ]
+    print(f"  意图：{intents[-1] if intents else '?'}")
     print(f"  工具：{tools}")
     print(f"  客服：{answer or '（空）'}")
     return events, answer, tools
+
+
+async def _ticket_count() -> int:
+    async with async_session_factory() as session:
+        return await session.scalar(select(func.count()).select_from(Ticket))
+
+
+async def _latest_audit(
+    tool_name: str,
+    *,
+    tool_call_id: str | None = None,
+    conversation_id: int | None = None,
+) -> ToolAuditLog | None:
+    async with async_session_factory() as session:
+        query = select(ToolAuditLog).where(ToolAuditLog.tool_name == tool_name)
+        if tool_call_id is not None:
+            query = query.where(ToolAuditLog.tool_call_id == tool_call_id)
+        if conversation_id is not None:
+            query = query.where(
+                ToolAuditLog.conversation_id == conversation_id
+            )
+        query = query.order_by(ToolAuditLog.id.desc()).limit(1)
+        return await session.scalar(query)
 
 
 # ── ① 注册即用（零上游）────────────────────────────────────────────────
@@ -334,6 +370,243 @@ async def case_mcp_after_sales() -> None:
         catalog.reset_for_tests()
 
 
+# ── ⑤ 工单确认流（真 HTTP + 真模型 + 真审计）─────────────────────────────
+
+
+async def _done_conversation_id(events) -> int | None:
+    for name, data in events:
+        if name == "done" and data.get("conversation_id") is not None:
+            return data["conversation_id"]
+    return None
+
+
+async def case_ticket_confirm(client) -> None:
+    print("\n" + "=" * 60)
+    print("⑤ 建工单确认：缺描述先追问 → 预览卡 → 确认提交 → 落库带单号")
+    print("=" * 60)
+
+    session = f"ch08-ticket-confirm-{int(time.time())}"
+    first = await chat(client, session, "帮我建个工单")
+    if first is None:
+        return
+    events1, answer1, _ = first
+    previews1 = [data for name, data in events1 if name == "ticket_preview"]
+    check("缺描述时不出工单预览", not previews1)
+    check(
+        "Agent 先追问问题描述",
+        bool(answer1)
+        and any(
+            word in answer1
+            for word in ("？", "?", "什么", "问题", "描述", "具体")
+        ),
+    )
+
+    before = await _ticket_count()
+    second = await chat(
+        client, session, "屏幕坏了，昨天刚买的"
+    )
+    if second is None:
+        return
+    events2, _, _ = second
+    previews = [data for name, data in events2 if name == "ticket_preview"]
+    check("信息补齐后出工单预览", bool(previews))
+    if not previews:
+        return
+    payload = previews[0]
+    print(f"  预览：{payload}")
+    check(
+        "预览含工单类型与问题描述",
+        bool(payload.get("ticket_type"))
+        and "屏幕坏了" in str(payload.get("description", "")),
+    )
+    conversation_id = await _done_conversation_id(events2)
+    check("拿到 conversation_id", conversation_id is not None)
+    if conversation_id is None:
+        return
+
+    resume = await client.post(
+        "/api/chat/resume",
+        json={
+            "session_id": session,
+            "user_id": "ch08-eval",
+            "conversation_id": conversation_id,
+            "decision": "confirm",
+        },
+    )
+    check("resume 确认返回 200", resume.status_code == 200)
+    if resume.status_code != 200:
+        print(f"  resume 被拒绝：{resume.text[:300]}")
+        return
+    text = "".join(
+        data["text"]
+        for name, data in parse_sse(resume.text)
+        if name == "token"
+    )
+    print(f"  确认后回复：{text}")
+    check("回复带工单号", bool(re.search(r"T\d{11}", text)))
+    check("tickets 表 +1", await _ticket_count() == before + 1)
+    row = await _latest_audit(
+        "create_ticket", conversation_id=conversation_id
+    )
+    check(
+        "审计 create_ticket 状态=成功",
+        row is not None and row.status == "成功",
+    )
+
+
+async def case_ticket_cancel(client) -> None:
+    print("\n" + "=" * 60)
+    print("⑥ 建工单取消：预览 → 取消 → 不建单 + 审计权限拒绝")
+    print("=" * 60)
+
+    session = f"ch08-ticket-cancel-{int(time.time())}"
+    before = await _ticket_count()
+    result = await chat(
+        client,
+        session,
+        "帮我建个工单，屏幕坏了，昨天刚买的",
+    )
+    if result is None:
+        return
+    events, _, tools = result
+    previews = [data for name, data in events if name == "ticket_preview"]
+    check("出工单预览", bool(previews))
+    if not previews:
+        return
+    conversation_id = await _done_conversation_id(events)
+    if conversation_id is None:
+        check("拿到 conversation_id", False)
+        return
+    resume = await client.post(
+        "/api/chat/resume",
+        json={
+            "session_id": session,
+            "user_id": "ch08-eval",
+            "conversation_id": conversation_id,
+            "decision": "cancel",
+        },
+    )
+    check("resume 取消返回 200", resume.status_code == 200)
+    if resume.status_code != 200:
+        print(f"  resume 被拒绝：{resume.text[:300]}")
+        return
+    text = "".join(
+        data["text"]
+        for name, data in parse_sse(resume.text)
+        if name == "token"
+    )
+    print(f"  取消后回复：{text}")
+    check("tickets 表不变", await _ticket_count() == before)
+    row = await _latest_audit(
+        "create_ticket", conversation_id=conversation_id
+    )
+    check(
+        "审计 create_ticket 状态=权限拒绝",
+        row is not None and row.status == "权限拒绝",
+    )
+
+
+# ── ⑦ 超时与重试（零上游，假慢工具 + 真审计）──────────────────────────
+
+
+@tool
+async def slow_read_tool(order_id: str) -> str:
+    """评估用慢只读工具。"""
+    await asyncio.sleep(0.3)
+    return "done"
+
+
+@tool
+async def slow_write_tool(order_id: str) -> str:
+    """评估用慢写工具。"""
+    await asyncio.sleep(0.3)
+    return "done"
+
+
+async def case_timeout_read() -> None:
+    print("\n" + "=" * 60)
+    print("⑦ 只读工具超时：重试 1 次、审计超时/重试/耗时齐全")
+    print("=" * 60)
+
+    reset_registry_for_tests()
+    register_builtins()
+    register_tool(slow_read_tool, permission="read")
+    catalog.reset_for_tests()
+    try:
+        spec = catalog.get("slow_read_tool")
+        call_id = f"ch08-timeout-read-{uuid.uuid4().hex[:8]}"
+        outcome = await execute(
+            {
+                "name": "slow_read_tool",
+                "args": {"order_id": "1001"},
+                "id": call_id,
+                "type": "tool_call",
+            },
+            conversation_id=0,
+            timeout_seconds=0.05,
+            max_retries=1,
+            spec=spec,
+        )
+        check("只读工具超时失败", not outcome.ok and outcome.timed_out)
+        check("读工具重试 1 次", outcome.retries == 1)
+        check("耗时 > 0", outcome.elapsed_ms > 0)
+        row = await _latest_audit("slow_read_tool", tool_call_id=call_id)
+        check("审计行存在", row is not None)
+        if row is not None:
+            print(
+                f"  审计：status={row.status} retries={row.retries} "
+                f"elapsed_ms={row.elapsed_ms}"
+            )
+            check("审计状态=超时", row.status == "超时")
+            check("审计 retries=1", row.retries == 1)
+            check("审计 elapsed_ms > 0", row.elapsed_ms > 0)
+    finally:
+        reset_registry_for_tests()
+        register_builtins()
+        catalog.reset_for_tests()
+
+
+async def case_timeout_write() -> None:
+    print("\n" + "=" * 60)
+    print("⑧ 写工具超时：不自动重试（审计 retries=0）")
+    print("=" * 60)
+
+    reset_registry_for_tests()
+    register_builtins()
+    register_tool(slow_write_tool, permission="write")
+    catalog.reset_for_tests()
+    try:
+        spec = catalog.get("slow_write_tool")
+        call_id = f"ch08-timeout-write-{uuid.uuid4().hex[:8]}"
+        outcome = await execute(
+            {
+                "name": "slow_write_tool",
+                "args": {"order_id": "1001"},
+                "id": call_id,
+                "type": "tool_call",
+            },
+            conversation_id=0,
+            allow_write=True,
+            timeout_seconds=0.05,
+            spec=spec,
+        )
+        check("写工具超时失败", not outcome.ok and outcome.timed_out)
+        check("写工具不自动重试", outcome.retries == 0)
+        row = await _latest_audit("slow_write_tool", tool_call_id=call_id)
+        check("审计行存在", row is not None)
+        if row is not None:
+            print(
+                f"  审计：status={row.status} retries={row.retries} "
+                f"elapsed_ms={row.elapsed_ms}"
+            )
+            check("审计状态=超时", row.status == "超时")
+            check("审计 retries=0", row.retries == 0)
+    finally:
+        reset_registry_for_tests()
+        register_builtins()
+        catalog.reset_for_tests()
+
+
 # ── ④ Server 重启加工具，客服不重启 ────────────────────────────────────
 
 
@@ -423,6 +696,10 @@ async def main() -> int:
             "mcp-logistics",
             "mcp-after-sales",
             "mcp-refresh",
+            "ticket-confirm",
+            "ticket-cancel",
+            "timeout-read",
+            "timeout-write",
             "full",
         ],
         default="full",
@@ -442,8 +719,13 @@ async def main() -> int:
         await case_mcp_refresh()
     if args.case in ("mcp-after-sales", "full"):
         await case_mcp_after_sales()
+    if args.case in ("timeout-read", "full"):
+        await case_timeout_read()
+    if args.case in ("timeout-write", "full"):
+        await case_timeout_write()
 
-    if args.case in ("mcp-logistics", "full"):
+    http_cases = {"mcp-logistics", "ticket-confirm", "ticket-cancel", "full"}
+    if args.case in http_cases:
         async with app.router.lifespan_context(app):
             transport = httpx.ASGITransport(app=app)
             async with httpx.AsyncClient(
@@ -458,7 +740,12 @@ async def main() -> int:
                     )
                     FAILURES.append("MCP servers not running")
                 else:
-                    await case_mcp_logistics(client)
+                    if args.case in ("mcp-logistics", "full"):
+                        await case_mcp_logistics(client)
+                    if args.case in ("ticket-confirm", "full"):
+                        await case_ticket_confirm(client)
+                    if args.case in ("ticket-cancel", "full"):
+                        await case_ticket_cancel(client)
 
     print("\n" + "=" * 60)
     if FAILURES:

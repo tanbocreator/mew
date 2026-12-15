@@ -30,7 +30,15 @@ from app.db import async_session_factory
 from app.main import app
 from app.models import Ticket
 from app.prompts.workflow import CHITCHAT_REPLY
-from app.tools import TOOLS_BY_NAME
+from app.tools.catalog import catalog
+
+_LOGISTICS_STATUS = {
+    "PICKED_UP": "已揽收",
+    "SORTING": "到达分拣中心",
+    "IN_TRANSIT": "运输中",
+    "DELIVERING": "派送中",
+    "SIGNED": "已签收",
+}
 
 FAILURES: list[str] = []
 
@@ -58,8 +66,10 @@ async def _ticket_count() -> int:
 
 
 async def _ground_truth(tool_name: str, order_id: str = "1001") -> dict:
-    tool = TOOLS_BY_NAME[tool_name]
-    message = await tool.ainvoke(
+    spec = catalog.get(tool_name)
+    if spec is None:
+        return {}
+    message = await spec.tool.ainvoke(
         {
             "name": tool_name,
             "args": {"order_id": order_id},
@@ -67,7 +77,19 @@ async def _ground_truth(tool_name: str, order_id: str = "1001") -> dict:
             "type": "tool_call",
         }
     )
-    return json.loads(message.content)
+    if isinstance(message.content, str):
+        return json.loads(message.content)
+    data = json.loads(message.content[0]["text"])
+    if "traces" in data:
+        data["traces"] = [
+            {
+                "status": _LOGISTICS_STATUS.get(
+                    trace.get("status_code"), trace.get("status_code")
+                )
+            }
+            for trace in data["traces"]
+        ]
+    return data
 
 
 def _answer_fields(payload: dict) -> list[str]:
@@ -237,6 +259,12 @@ async def main() -> int:
     Path(settings.checkpoint_db_path).parent.mkdir(parents=True, exist_ok=True)
 
     async with app.router.lifespan_context(app):
+        if catalog.get("query_logistics") is None:
+            print(
+                "缺少 MCP 工具 query_logistics：请先启动 "
+                "mcp_servers.logistics 与 mcp_servers.after_sales"
+            )
+            return 1
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(
             transport=transport, base_url="http://ch05-eval", timeout=180

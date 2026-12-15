@@ -46,7 +46,15 @@ from app.db import async_session_factory
 from app.main import app
 from app.memory import get_session_store
 from app.models import Message
-from app.tools import TOOLS_BY_NAME
+from app.tools.catalog import catalog
+
+_LOGISTICS_STATUS = {
+    "PICKED_UP": "已揽收",
+    "SORTING": "到达分拣中心",
+    "IN_TRANSIT": "运输中",
+    "DELIVERING": "派送中",
+    "SIGNED": "已签收",
+}
 
 CASES = [
     {
@@ -125,9 +133,13 @@ async def _tool_ground_truth(tool_name: str, order_id: str) -> str:
 
     mock 工具是确定性的，所以这一步得到的就是模型看到的那份数据。
     回答里至少得出现其中一个字段，才能说"基于工具数据"而不是背课文的巧合。
+    ch08 起 query_logistics 是 MCP 工具，结果是文本块 JSON；把内部
+    status_code 归一成中文，供「回答命中状态/单号」断言复用。
     """
-    tool = TOOLS_BY_NAME[tool_name]
-    message = await tool.ainvoke(
+    spec = catalog.get(tool_name)
+    if spec is None:
+        return "{}"
+    message = await spec.tool.ainvoke(
         {
             "name": tool_name,
             "args": {"order_id": order_id},
@@ -135,7 +147,19 @@ async def _tool_ground_truth(tool_name: str, order_id: str) -> str:
             "type": "tool_call",
         }
     )
-    return message.content if isinstance(message.content, str) else str(message.content)
+    if isinstance(message.content, str):
+        return message.content
+    data = json.loads(message.content[0]["text"])
+    if "traces" in data:
+        data["traces"] = [
+            {
+                "status": _LOGISTICS_STATUS.get(
+                    trace.get("status_code"), trace.get("status_code")
+                )
+            }
+            for trace in data["traces"]
+        ]
+    return json.dumps(data, ensure_ascii=False)
 
 
 async def _rows_for(conversation_id: int) -> list[Message]:
@@ -154,6 +178,12 @@ async def main() -> int:
     stamp = int(time.time())
 
     async with app.router.lifespan_context(app):
+        if catalog.get("query_logistics") is None:
+            print(
+                "缺少 MCP 工具 query_logistics：请先启动 "
+                "mcp_servers.logistics 与 mcp_servers.after_sales"
+            )
+            return 1
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(
             transport=transport, base_url="http://eval", timeout=120

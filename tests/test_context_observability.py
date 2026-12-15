@@ -17,14 +17,14 @@ def _demo_budget() -> ContextBudget:
         output_reserve=2000,
         user_input_reserve=2000,
         react_peak=3600,
-        system_reserve=2480,
+        system_reserve=2640,
         evidence_reserve=1000,
         summary_reserve=400,
         safety_margin=256,
-        window_available=6264,
-        history_budget=6264,
-        layer1_budget=4384,
-        layer2_budget=1879,
+        window_available=6104,
+        history_budget=6104,
+        layer1_budget=4272,
+        layer2_budget=1831,
     )
 
 
@@ -102,6 +102,6 @@ def test_log_budget_contains_demo_numbers(caplog):
         log_budget(_demo_budget())
 
     assert "context_budget" in caplog.text
-    assert "history=6264" in caplog.text
-    assert "layer1=4384" in caplog.text
-    assert "layer2=1879" in caplog.text
+    assert "history=6104" in caplog.text
+    assert "layer1=4272" in caplog.text
+    assert "layer2=1831" in caplog.text

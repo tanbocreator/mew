@@ -41,7 +41,7 @@ async def create_ticket(description: str, ticket_type: TicketType) -> str:
     系统会先把工单预览交给用户确认，确认后才真正创建。
 
     Args:
-        description: 用户问题的简要描述，必须来自用户原话或其概括（保留订单号、时间、现象），不要编造。
+        description: 用户问题的简要描述，必须来自用户原话或其概括（保留用户提到的订单号、时间、现象）；用户没提订单号就不要编造或追问。
         ticket_type: 工单类型，只能是这三个值之一。
     """
     conversation_id = current_conversation_id.get()

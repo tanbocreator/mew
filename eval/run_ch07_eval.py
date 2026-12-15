@@ -8,7 +8,7 @@
     uv run python -m eval.run_ch07_eval --case full
 
 覆盖：
-1. budget：演示配置的预算数字 6264/4384/1879（ch08 重新校准后，零上游）；
+1. budget：演示配置的预算数字 6104/4272/1831（ch08 重新校准后，零上游）；
 2. default-20：默认窗口聊 20+ 轮，全部 200，无降级/摘要/硬溢出；
 3. sidebar-api：两个会话的列表/历史/越权 404。
 
@@ -38,6 +38,7 @@ from app.prompts.summary import SUMMARY_SYSTEM_PROMPT, render_summary_transcript
 from app.prompts.workflow import AGENT_BUDGET_REPLY
 from app.repositories.conversations import create_conversation
 from app.repositories.messages import list_for_conversation
+from app.tools.catalog import catalog
 
 FAILURES: list[str] = []
 
@@ -236,7 +237,7 @@ async def _chat(
 
 async def case_budget() -> None:
     print("\n" + "=" * 60)
-    print("① 预算：演示配置 6264 / 4384 / 1879（ch08 重新校准）")
+    print("① 预算：演示配置 6104 / 4272 / 1831（ch08 重新校准）")
     print("=" * 60)
 
     old = _apply(DEMO_CONFIG)
@@ -250,9 +251,9 @@ async def case_budget() -> None:
         f"history={budget.history_budget} "
         f"layer1={budget.layer1_budget} layer2={budget.layer2_budget}"
     )
-    check("history = 6264", budget.history_budget == 6264)
-    check("layer1 = 4384", budget.layer1_budget == 4384)
-    check("layer2 = 1879", budget.layer2_budget == 1879)
+    check("history = 6104", budget.history_budget == 6104)
+    check("layer1 = 4272", budget.layer1_budget == 4272)
+    check("layer2 = 1831", budget.layer2_budget == 1831)
 
 
 async def case_default_20() -> None:
@@ -595,6 +596,19 @@ async def main() -> int:
 
     sys.stdout.reconfigure(encoding="utf-8")
     _prepare_files()
+
+    http_cases = {"default-20", "sidebar-api", "demo-cascade", "full"}
+    if args.case in http_cases:
+        try:
+            await catalog.refresh()
+        except Exception as exc:  # noqa: BLE001 - 下面按缺工具给清晰提示
+            print(f"  刷新 MCP 工具失败：{exc}")
+        if catalog.get("query_logistics") is None:
+            print(
+                "缺少 MCP 工具 query_logistics：请先启动 "
+                "mcp_servers.logistics 与 mcp_servers.after_sales"
+            )
+            return 1
 
     if args.case in ("budget", "full"):
         await case_budget()

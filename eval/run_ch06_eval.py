@@ -37,6 +37,7 @@ from app.llm import get_chat_model
 from app.main import app
 from app.models import Ticket
 from app.prompts.intent import Intent
+from app.tools.catalog import catalog
 
 FAILURES: list[str] = []
 SAMPLES = Path(__file__).resolve().parent / "ch06_intent_samples.jsonl"
@@ -404,6 +405,15 @@ async def main() -> int:
 
     if args.case != "intent":
         async with app.router.lifespan_context(app):
+            if (
+                args.case in ("multi-turn", "full")
+                and catalog.get("query_logistics") is None
+            ):
+                print(
+                    "缺少 MCP 工具 query_logistics：请先启动 "
+                    "mcp_servers.logistics 与 mcp_servers.after_sales"
+                )
+                return 1
             transport = httpx.ASGITransport(app=app)
             async with httpx.AsyncClient(
                 transport=transport,

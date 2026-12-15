@@ -182,8 +182,8 @@ class Settings(BaseSettings):
 
     # ── ch07 上下文管理 ──
     # 预算从模型窗口倒推，不写死历史 token 数。ch08 按新工具集（4 内置 +
-    # 3 MCP + suggest_actions）与新 Prompt 重新校准 reserve=2480；演示配置
-    # （18000/2000/2000/3/1200/5）得到 history=6264、layer1=4384、layer2=1879。
+    # 3 MCP + suggest_actions）与新 Prompt 重新校准 reserve=2640；演示配置
+    # （18000/2000/2000/3/1200/5）得到 history=6104、layer1=4272、layer2=1831。
     # 默认窗口按 131072 给；实际模型窗口更大/更小时按真实值改。
     model_context_window: int = 131072
     # 这是预算里的「输出预留」，不是单次生成硬上限；生成上限仍是
@@ -196,10 +196,10 @@ class Settings(BaseSettings):
     # 「想留住的轮数 × 每轮稳态占用」；与窗口实际匀出的取较小值。
     context_keep_turns: int = 60
     context_turn_tokens: int = 1000
-    # 静态 system + 工具定义的固定预留（校准值）。ch08 实测 M=2461（7 个
-    # 业务工具 + suggest_actions + 静态 Prompt），按 ceil(M/10)*10+10 = 2480。
+    # 静态 system + 工具定义的固定预留（校准值）。ch08 实测 M=2627（7 个
+    # 业务工具 + suggest_actions + 静态 Prompt），按 ceil(M/10)*10+10 = 2640。
     # 改 Prompt/工具集要重跑 tests/test_context_budget.py 与 demo-cascade 评估。
-    context_system_reserve_tokens: int = 2480
+    context_system_reserve_tokens: int = 2640
     context_evidence_tokens_per_chunk: int = 200
     context_summary_reserve_tokens: int = 400
     context_safety_margin_tokens: int = 256

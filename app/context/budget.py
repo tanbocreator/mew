@@ -9,7 +9,7 @@
     layer1 = int(history × 0.7), layer2 = int(history × 0.3)
 
 演示配置（18000 / 2000 / 2000 / 3 / 1200 / 5）在 ch08 重新校准后的预留
-（2480）下得到 6264 / 4384 / 1879，这组数字在 `tests/test_context_budget.py`
+（2640）下得到 6104 / 4272 / 1831，这组数字在 `tests/test_context_budget.py`
 钉死。
 """
 
