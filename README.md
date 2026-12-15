@@ -440,7 +440,7 @@ START → 指代消解 + Query 改写（一次调用，读最近 N 条纯文本�
 
 | 验证 | 命令 | 结果 |
 |---|---|---|
-| 单测 | `uv run pytest -q` | **634 passed**（不打上游、不打真库） |
+| 单测 | `uv run pytest -q` | **642 passed**（不打上游、不打真库） |
 | 提取准确率 | `uv run python -m eval.run_extraction_eval` | `order_id` 10/10、`issue_type` 10/10（通过线 90%） |
 | System Prompt 硬边界 | `uv run python -m eval.run_prompt_probe` | 8 条探针；硬断言（不得编造）每次都过，软关键词断言有模型随机性（ch08 复跑 3 次第 3 次通过），需人复核 |
 | 验收 1 + 2 | `uv run python -m eval.run_chat_eval` | 20 chunk 流式到达（首 token 0.84s）；第二轮承接第一轮话题 |
@@ -553,7 +553,7 @@ knowledge/          9 篇 Markdown 知识文档（切块前原文，73 个 chunk
 scripts/            build_knowledge / mine_qa / bare_agent_loop / 连通性 smoke
 sql/                建表与种子数据（教程版本 DDL；ch07 两个文件与 05_schema.sql 手动 apply）
 eval/               40 题评估集 + ch06 意图标注集 + ch07 摘要样例 + ch08 验收脚本
-tests/              634 个单测，不打上游、不打真库
+tests/              642 个单测，不打上游、不打真库
 static/index.html   单文件聊天页（侧栏 + 引用 + 反馈 + 双动作 + 订单卡片 + 退款表单 + 工单预览卡）
 data/               本地 LangGraph 检查点（.gitignore，不进 git）
 log/                运行期 app.log（.gitignore，不进 git）

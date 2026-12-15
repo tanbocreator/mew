@@ -68,7 +68,7 @@ uv run uvicorn app.main:app --reload     # 起服务；聊天页在 http://local
 uv run python -m mcp_servers.logistics   # 物流 MCP Server（127.0.0.1:9101/mcp）
 uv run python -m mcp_servers.after_sales # 售后 MCP Server（127.0.0.1:9102/mcp）
 
-uv run pytest -q                         # 全部单测，634 个，不碰真实上游、不碰真库
+uv run pytest -q                         # 全部单测，642 个，不碰真实上游、不碰真库
 uv run pytest tests/test_db.py -q        # 单个文件
 uv run pytest 'tests/test_db.py::test_name' -q   # 单条用例
 
@@ -648,7 +648,7 @@ current_user_msg_id`；`finalize_log` 不再瘦身。`done` 带 `conversation_id
 | `eval.run_ch08_eval --case ticket-cancel` | 预览 → 取消 → `tickets` 不变、审计「权限拒绝」 |
 | `eval.run_ch08_eval --case timeout-read` | 只读工具超时重试 1 次；审计状态超时 / retries=1 / 耗时 > 0 |
 | `eval.run_ch08_eval --case timeout-write` | 写工具超时不重试；审计 retries=0 |
-| `uv run pytest -q` | 634 个单测，不打上游、不打真库 |
+| `uv run pytest -q` | 642 个单测，不打上游、不打真库 |
 
 ## 三十七个坑（都已踩过一次，别再踩）
 
