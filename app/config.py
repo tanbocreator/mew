@@ -140,6 +140,13 @@ class Settings(BaseSettings):
     # 审计的 result_summary 截断长度；审计是旁路，不存全文。
     tool_audit_summary_chars: int = 500
 
+    # ── ch08 MCP 接入 ──
+    # 两个业务 MCP Server 的 Streamable HTTP 端点；服务端默认监听 9101/9102。
+    mcp_logistics_url: str = "http://127.0.0.1:9101/mcp"
+    mcp_after_sales_url: str = "http://127.0.0.1:9102/mcp"
+    # 每轮刷新工具清单的单个 Server 发现超时；失败保留 last-known-good。
+    mcp_discovery_timeout_seconds: float = 3
+
     # ── ch05 LangGraph 编排 ──
     # 检查点落本地 SQLite；MySQL 仍是消息审计与业务事实源。目录不可写
     # 直接报错，不静默退回内存——那会让「重启后状态没了」变成线上偶发。
