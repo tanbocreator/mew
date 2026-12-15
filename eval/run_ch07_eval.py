@@ -8,7 +8,7 @@
     uv run python -m eval.run_ch07_eval --case full
 
 覆盖：
-1. budget：演示配置的预算数字 5650/3954/1695（零上游）；
+1. budget：演示配置的预算数字 6264/4384/1879（ch08 重新校准后，零上游）；
 2. default-20：默认窗口聊 20+ 轮，全部 200，无降级/摘要/硬溢出；
 3. sidebar-api：两个会话的列表/历史/越权 404。
 
@@ -236,7 +236,7 @@ async def _chat(
 
 async def case_budget() -> None:
     print("\n" + "=" * 60)
-    print("① 预算：演示配置 5650 / 3954 / 1695")
+    print("① 预算：演示配置 6264 / 4384 / 1879（ch08 重新校准）")
     print("=" * 60)
 
     old = _apply(DEMO_CONFIG)
@@ -250,9 +250,9 @@ async def case_budget() -> None:
         f"history={budget.history_budget} "
         f"layer1={budget.layer1_budget} layer2={budget.layer2_budget}"
     )
-    check("history = 5650", budget.history_budget == 5650)
-    check("layer1 = 3954", budget.layer1_budget == 3954)
-    check("layer2 = 1695", budget.layer2_budget == 1695)
+    check("history = 6264", budget.history_budget == 6264)
+    check("layer1 = 4384", budget.layer1_budget == 4384)
+    check("layer2 = 1879", budget.layer2_budget == 1879)
 
 
 async def case_default_20() -> None:

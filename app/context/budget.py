@@ -8,8 +8,9 @@
     history_budget = min(想留住的轮数 × 每轮稳态占用, window_available)
     layer1 = int(history × 0.7), layer2 = int(history × 0.3)
 
-演示配置（18000 / 2000 / 2000 / 3 / 1200 / 5）得到 5650 / 3954 / 1695，
-这组数字在 `tests/test_context_budget.py` 钉死。
+演示配置（18000 / 2000 / 2000 / 3 / 1200 / 5）在 ch08 重新校准后的预留
+（2480）下得到 6264 / 4384 / 1879，这组数字在 `tests/test_context_budget.py`
+钉死。
 """
 
 from dataclasses import dataclass
@@ -102,16 +103,20 @@ def compute_budget(summary_text: str = "") -> ContextBudget:
 
 
 def estimate_static_prompt_tokens(max_steps: int) -> int:
-    """估算静态 System + 工具定义的 token，供启动自检对比预留。"""
+    """估算静态 System + 工具定义的 token，供启动自检对比预留。
+
+    ch08 起按当前 catalog（内置 + 已发现的 MCP 工具 + suggest_actions）算；
+    改 Prompt / 工具 schema 都要重跑本函数与预算测试。
+    """
     import json
 
     from langchain_core.utils.function_calling import convert_to_openai_tool
 
-    from app.agent.tools import AGENT_TOOLS
+    from app.agent.tools import agent_tools_for
     from app.context.assembly import build_static_system
 
     total = estimate_text_tokens(build_static_system(max_steps).content)
-    for tool in AGENT_TOOLS:
+    for tool in agent_tools_for(None):
         total += estimate_text_tokens(
             json.dumps(convert_to_openai_tool(tool), ensure_ascii=False)
         )

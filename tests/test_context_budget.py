@@ -1,6 +1,7 @@
 """上下文预算：从模型窗口倒推（ch07 spec §6.2/§6.3）。
 
-演示配置的数字直接来自验收标准：5650 / 3954 / 1695。
+ch08 起按新工具集（4 内置 + 3 MCP + suggest_actions）与新 Prompt 重新
+校准 reserve=2480，演示配置的数字随之变为 6264 / 4384 / 1879。
 """
 
 import pytest
@@ -24,11 +25,11 @@ def test_demo_config_matches_acceptance(monkeypatch):
     b = compute_budget()
 
     assert isinstance(b, ContextBudget)
-    assert b.window_available == 5650
+    assert b.window_available == 6264
     assert (b.history_budget, b.layer1_budget, b.layer2_budget) == (
-        5650,
-        3954,
-        1695,
+        6264,
+        4384,
+        1879,
     )
 
 
@@ -39,7 +40,7 @@ def test_demo_components(monkeypatch):
 
     assert b.react_peak == 3600
     assert b.evidence_reserve == 1000
-    assert b.system_reserve == 3094
+    assert b.system_reserve == 2480
     assert b.summary_reserve == 400
     assert b.safety_margin == 256
 

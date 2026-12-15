@@ -125,7 +125,7 @@ def test_ch07_context_settings_defaults():
         "rerank_top_k": 0,
         "context_keep_turns": 60,
         "context_turn_tokens": 1000,
-        "context_system_reserve_tokens": 3094,
+        "context_system_reserve_tokens": 2480,
         "context_evidence_tokens_per_chunk": 200,
         "context_summary_reserve_tokens": 400,
         "context_safety_margin_tokens": 256,

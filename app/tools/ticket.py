@@ -37,10 +37,11 @@ TicketType = Literal["售后", "投诉", "咨询"]
 async def create_ticket(description: str, ticket_type: TicketType) -> str:
     """为用户创建一张人工客服工单，并把当前会话转给人工。
 
-    用户明确要求转人工、或问题需要电话/售后跟进时使用。
+    只在用户明确要求建工单时使用；问题描述缺失时先追问用户，不要编造。
+    系统会先把工单预览交给用户确认，确认后才真正创建。
 
     Args:
-        description: 用户问题的简要描述，保留关键信息（订单号、时间、现象）。
+        description: 用户问题的简要描述，必须来自用户原话或其概括（保留订单号、时间、现象），不要编造。
         ticket_type: 工单类型，只能是这三个值之一。
     """
     conversation_id = current_conversation_id.get()
