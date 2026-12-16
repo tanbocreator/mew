@@ -862,7 +862,8 @@ current_user_msg_id`；`finalize_log` 不再瘦身。`done` 带 `conversation_id
 - **跳过高层的假替代**：测试用假模型，但假模型吐的是真的 LangChain 消息对象，
   路由、SSE 序列化、裁剪逻辑走的全是生产代码路径。
 - 断连路径的自定义测试**不走 HTTP**——`TestClient` 没法在流中途掐断，
-  所以直接驱动 `_stream_reply` 并让它抛 `asyncio.CancelledError`。
+  所以直接驱动 `stream_turn`（ch08 起经 `contextlib.aclosing` 把 close 转发进
+  `_stream_graph`）并 `aclose()` 模拟客户端断连。
 - ch08 新增两个 autouse stub：`tests/conftest.py` 默认把
   `app.tools.audit.record_tool_audit` 与 `catalog.refresh` 换成 no-op
   （不连真库 / 不连 MCP 端口）；要测真实实现的用例分别加
