@@ -7,8 +7,9 @@ ch08 起真正的执行在 `app/tools/engine.py`：统一校验、权限、超�
   的内容；查不到 ≠ 故障；有候选但证据不足是第三种确定结果）；
 - 会话/引用两个 contextvar（它们不能进工具签名，否则会变成模型要填的
   参数）；
-- `run_tool` 兼容壳：按钮建单（点按钮 = 用户确认）与 ch02–ch07 的旧路径
-  仍走它，内部转调 `engine.execute(..., allow_write=True)`。
+- `run_tool` 兼容壳：`app/routers/actions.py` 的按钮建单 / 退款（点按钮 =
+  用户确认）与旧脚本、既有测试仍走它，内部转调
+  `engine.execute(..., allow_write=True)`。
 
 `run_tool` 里 `allow_write=True` 是刻意的：真正的写权限门在 Agent 循环与
 `confirm_ticket` 节点（ch08 §9）；这条壳只服务「用户已经确认」的入口。

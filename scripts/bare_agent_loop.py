@@ -13,10 +13,10 @@
 用法：
 
     uv run python -m scripts.bare_agent_loop --fake
-    uv run python -m scripts.bare_agent_loop --message "订单 1001 的物流到哪了"
+    uv run python -m scripts.bare_agent_loop --message "订单 1001 的状态"
 
-`--fake` 零成本，用内联假模型演示「先查订单、再查物流、最后收敛」。
-`--message` 打真上游，会花钱。
+`--fake` 零成本，用内联假模型演示「先查订单、再查商品、最后收敛」。
+`--message` 打真上游，会花钱。脚本只绑 4 个内置工具（不含 MCP 工具）。
 """
 
 import argparse
@@ -95,7 +95,7 @@ async def run_loop(
 
 
 class _FakeLoopModel:
-    """`--fake` 用的确定性模型：订单 → 物流 → 答案。"""
+    """`--fake` 用的确定性模型：订单 → 商品 → 答案。"""
 
     def __init__(self) -> None:
         self._script = [
@@ -121,7 +121,7 @@ class _FakeLoopModel:
                     }
                 ],
             ),
-            AIMessage("订单 1001 已发货，物流运输中。"),
+            AIMessage("订单 1001 已发货，商品信息也查到了。"),
         ]
 
     def bind_tools(self, tools):
@@ -151,7 +151,7 @@ def _print_result(result: LoopResult) -> None:
 async def _run(args: argparse.Namespace) -> int:
     if args.fake or not args.message:
         model = _FakeLoopModel()
-        messages: list[BaseMessage] = [HumanMessage("订单 1001 的物流到哪了")]
+        messages: list[BaseMessage] = [HumanMessage("订单 1001 的状态")]
     else:
         model = get_chat_model()
         messages = [HumanMessage(args.message)]

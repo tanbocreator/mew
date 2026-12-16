@@ -134,8 +134,8 @@ class Settings(BaseSettings):
     # 校验失败、权限拒绝、写操作一律不重试。
     tool_timeout_seconds: float = 5
     tool_max_retries: int = 1
-    # MCP 工具一次调用含一次网络往返，超时比内置工具宽。发现超时在
-    # ch08 Task 5 另加（mcp_discovery_timeout_seconds）。
+    # MCP 工具一次调用含一次网络往返，超时比内置工具宽；发现超时见下面的
+    # mcp_discovery_timeout_seconds。
     mcp_tool_timeout_seconds: float = 10
     # 审计的 result_summary 截断长度；审计是旁路，不存全文。
     tool_audit_summary_chars: int = 500

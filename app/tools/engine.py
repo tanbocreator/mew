@@ -1,7 +1,7 @@
 """统一工具执行引擎（ch08 spec §6）。
 
 所有业务工具调用只走 `execute` 一处：查找 → JSON Schema 校验 → 权限门 →
-超时/重试 → 结果格式化。审计在 ch08 Task 4 接入，本文件暂不写库。
+超时/重试 → 结果格式化 → 审计（best-effort，见 `app/tools/audit.py`）。
 
 失败分诊的口径（spec §6.2）：
 
@@ -50,8 +50,7 @@ async def execute(
     """执行一次工具调用，失败也返回 `ToolOutcome`（`ok=False`）。
 
     `spec` 显式传入时优先用它（兼容壳与单测）；否则回 catalog 按名字查。
-    `conversation_id` 暂供审计使用（Task 4 接入），`artifacts` 由工具自己
-    通过 contextvar 读取。
+    `conversation_id` 供审计使用，`artifacts` 由工具自己通过 contextvar 读取。
     """
     tool_call = ensure_tool_call_id(tool_call)
     tool_call_id = tool_call["id"]

@@ -10,7 +10,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 | 章 | 主题 | 状态 |
 |---|---|---|
 | **ch01** | **纯对话链路**：SSE 流式对话 + Prompt 模板 + 结构化提取 + 最简多轮上下文 | ✅ 已完成 |
-| **ch02** | **Function Calling 工具链**：四张表落库 + 五个工具 + 单轮工具链编排 | ✅ **已完成**（12 个任务 + 评审修复） |
+| **ch02** | **Function Calling 工具链**：四张表落库 + 工具链（ch08 起 4 个内置 + 3 个 MCP 工具）+ 单轮编排（ch05 起演进为 ReAct） | ✅ **已完成**（12 个任务 + 评审修复） |
 | **ch03** | **RAG 知识库**：Markdown 切块 + 对话挖掘 + MySQL/Milvus 双写 + 稠密检索 + 灰色区间判定 | ✅ **已完成**（15 个任务 + 评审修复） |
 | **ch04** | **混合检索与重排**：BM25 + dense + RRF + bge-reranker-v2-m3 + 引用/拒答 + 四策略评估 | ✅ **已完成**（20 个任务 + 整分支评审） |
 | **ch05** | **LangGraph Workflow + 主力 ReAct Agent**：七类意图四出口 + 强制检索/证据闸 + 多步工具循环 + AsyncSqliteSaver + 转人工/建工单 | ✅ **已完成**（12 个任务 + 真实验收） |
@@ -92,9 +92,9 @@ uv run python -m scripts.build_knowledge --vectorize-only   # 只补 pending
 uv run python -m scripts.build_knowledge --reset     # 破坏性，只能人手动跑
 uv run python -m scripts.mine_qa --limit 5 --batch-size 5   # 挖掘 QA 到暂存表
 
-# ch05 祛魅热身：不引 LangGraph 的裸 ReAct 循环
-uv run python -m scripts.bare_agent_loop --fake             # 零成本：订单→物流→收敛
-uv run python -m scripts.bare_agent_loop --message "订单 1001 的物流到哪了"  # 打真上游
+# ch05 祛魅热身：不引 LangGraph 的裸 ReAct 循环（只绑 4 个内置工具，不含 MCP）
+uv run python -m scripts.bare_agent_loop --fake             # 零成本：订单→商品→收敛
+uv run python -m scripts.bare_agent_loop --message "订单 1001 的状态"  # 打真上游
 
 # 真实模型验收（会花钱打上游），都必须在仓库根目录用 -m 形式跑
 uv run python -m eval.run_extraction_eval   # 提取准确率，≥90% 才退出码 0
@@ -174,7 +174,7 @@ app/models.py        ← 十张表的 ORM 映射（含 knowledge_chunks / qa_ext
                         tool_audit_logs）
    ↓
 app/repositories/    ← 仓储层（conversations / messages / summaries / faq / tickets /
-                        knowledge / low_confidence / faith_cases / transcripts）
+                        knowledge / low_confidence / faith_cases / transcripts / audit）
    ↓
 app/rag/             ← 切块 / 嵌入 / Milvus / 构建 / 挖掘 / 查询理解 / 混合检索 /
                         重排 / 证据闸门 / 引用 / 低置信度池 / 生命周期
@@ -197,8 +197,8 @@ app/prompts/         ← Prompt 模板（customer_service / extraction / qa_mini
 app/memory.py        ← 会话映射 + 消息行还原（裁剪在 app/context）
 app/schemas.py       ← 请求体与提取结果模型
    ↓
-app/routers/         ← chat.py（SSE 转发）/ extract.py / actions.py（建工单）/
-                        conversations.py（侧栏列表 / 历史）
+app/routers/         ← chat.py（SSE 转发 + /api/chat/resume）/ extract.py /
+                        actions.py（建工单 / 退款）/ conversations.py（侧栏列表 / 历史）
    ↓
 app/main.py          ← 只做装配：建 app、挂路由、异常处理器、静态页
 ```
@@ -225,14 +225,21 @@ app/main.py          ← 只做装配：建 app、挂路由、异常处理器、
   预算/分层 → **`await` 落库本轮 user**。ch07 起旧的 `build_context` 与
   `HISTORY_READ_LIMIT` 已退役，改为三层上下文 + 写队列屏障，见下文 ch07 节。
   超预算返 400，DB 失败返 503。
-- **流式阶段** `_stream_reply`：`astream` 逐 chunk 推 `event: token`；上游异常推
-  `event: error`，正常结束推 `event: done`；收尾统一在 `finally` 投写队列（断连也写）。
+- **流式阶段**（ch05 起）`app/agent/streaming.py::stream_turn` 驱动 LangGraph 图，把
+  `custom/updates` 翻成 `token / tool_start / tool_end / citations / actions / stage /
+  order_select / refund_form / ticket_preview` 等 SSE 事件；上游/图异常推 `event: error`，
+  正常结束推 `event: done`（带 `conversation_id` 与 `interrupted`）。ch01 的
+  `_stream_reply` 已删除。收尾统一在 `finally` 投写队列（断连也写，经
+  `contextlib.aclosing` 把 close 转发进 `_stream_graph`）。ch08 的 `/api/chat/resume`
+  用 `Command(resume=...)` 驱动同一套翻译。
 
 **2. Prompt 模板与能力边界** —— `app/prompts/customer_service.py`
 
 模板化 System Prompt（品牌名 / 类目可注入）。核心不是话术，是**能力边界**：ch02 起从
 「不能查」改成「必须用工具查、只信工具返回、查不到直说」；禁止承诺金额/时效、禁止
-编造单号、不许提工具名。内容正确性由 `eval.run_prompt_probe` 验证，不做单测。
+编造单号、不许提工具名。ch08 起补建单规则：只在用户明确要求时发起，描述清楚就
+直接调 `create_ticket`（订单号可选、不要先查订单），确认由工单预览卡完成，工具返回
+前不许声称已建单。内容正确性由 `eval.run_prompt_probe` 验证，不做单测。
 
 **3. 结构化提取 `POST /api/extract`** —— `app/routers/extract.py`
 
@@ -248,8 +255,8 @@ schema 表达不了的规则（没提订单号必须 null，不许编）。
   重启丢映射是刻意接受的。
 - `rows_to_langchain`：库里原样 OpenAI 线格式 → LangChain 消息，
   `function.arguments` 要 `json.loads` 回对象。
-- `build_context`：`trim_messages` 按预算从尾部裁；**轮次下限优先于预算**，
-  连下限都放不下才 400；当前轮 user 永不参与裁剪。
+- `build_context`：ch01 的 `trim_messages` 裁剪已在 ch07 退役（`app/memory.py` 不再
+  定义它）；当前历史读取、分层与装配见 ch07 §35–§40（`app/context/`）。
 
 ### ch02 · Function Calling 工具链
 
@@ -263,20 +270,21 @@ schema 表达不了的规则（没提订单号必须 null，不许编）。
 - FAQ 检索：`question` / `answer` 任一列 LIKE，通配符必须转义，空关键词返空。
 - 工单号 `T + YYYYMMDD + 3 位当天序号`，并发撞号靠主键约束兜底，rollback 后重试一次。
 
-**6. 五个工具** —— `app/tools/`
+**6. 工具链（ch02 五个内置 → ch08 起 4 内置 + 3 MCP）** —— `app/tools/`
 
 | 工具 | 实现要点 |
 |---|---|
-| `query_order` / `query_product` | 确定性 mock：`hashlib` 播种（不能用内置 `hash()`），同入参同结果 |
-| `query_logistics` | 收**订单号**不收快递单号（单轮约束）；轨迹时序严格递增 |
-| `query_faq` | 真查表；没命中抛 `ToolNotFound` → `ok=True, not_found=True` |
-| `create_ticket` | 真写库：先建单、再置会话「已转人工」；`conversation_id` 走 `ContextVar`，不进签名 |
+| `query_order` / `query_product` | 内置；确定性 mock：`hashlib` 播种，同入参同结果 |
+| `query_faq` | 内置；真查表；没命中抛 `ToolNotFound` → `ok=True, not_found=True` |
+| `create_ticket` | 内置写工具；ch08 起必须经用户确认才执行（`confirm_ticket` + interrupt），先建单、再置会话「已转人工」；`conversation_id` 走 `ContextVar` |
+| `query_logistics` | ch08 起由物流 MCP Server 同名接管；收**订单号**；mock 与订单共用 `mock_data.order` |
+| `query_warranty` / `query_return_progress` | ch08 售后 MCP 工具（在保 / 退货进度），返回内部码由引擎 formatter 翻中文 |
 
-`run_tool` 外壳：超时/异常重试；参数校验失败不重试；`ToolNotFound` 不重试、
-不渲染成故障；所有失败变成一句给模型读的人话（「别凭常识推测」）；缺
-`tool_call_id` 时补一个。
+ch08 起 `run_tool` 只是兼容壳（转调 `engine.execute`，`allow_write=True` 服务按钮/已确认入口）；
+执行管线（JSON Schema 校验 / 读写权限 / 超时与暂时性故障重试 / 格式化 / 审计）见 ch08 §44–§45；
+`ToolNotFound` / `ToolRefusal` / 未知工具 / 故障都变成工具结果回灌，缺 `tool_call_id` 时补一个。
 
-**7. 单轮工具链编排** —— `app/routers/chat.py`
+**7. 单轮工具链编排（ch05 起已被 LangGraph + ReAct 循环取代）** —— `app/routers/chat.py`
 
 ```
 第 1 轮 bind_tools(5 个) → token 照推
@@ -286,8 +294,10 @@ schema 表达不了的规则（没提订单号必须 null，不许编）。
 第 2 轮 不绑工具，回灌结果 → token 流；一个字没吐则按成败说兜底话术
 ```
 
-`invalid_tool_calls` 按**故障**处理（推两个事件 + 回灌「参数无法解析」），否则
-页面是一张空白回复卡。第二轮**摘掉工具**是「只做单轮」最硬的保证。
+> 以上是 ch02 时的单轮实现。**ch05 起 `/api/chat` 改走 LangGraph 图 + 手写 ReAct
+> 循环**（多步工具、预算、续跑，见 ch05–ch08 节）；`invalid_tool_calls` 按故障回灌
+> 的规则保留在 `app/agent/react.py`。`app/routers/chat.py` 现在只做依赖阶段
+> （`_turn_dep` / `_resume_dep`）与流式转发。
 
 **8. 消息落库与写队列** —— `app/write_queue.py`、`app/main.py`
 
@@ -435,11 +445,15 @@ fail-open。投诉、闲聊、弱证据三条固定出口**不调模型**，且�
 `AGENT_TOKEN_BUDGET` / `AGENT_MAX_OUTPUT_TOKENS`，到顶回
 `AGENT_BUDGET_REPLY` + 转人工建议。工具轨迹由 `build_trace_rows` 生成：
 `not_found/refused` 剔除、故障保留、assistant 行的 `tool_calls` 只留落地调用。
+ch08 起：工具取自 `deps.agent_tools_for(state["tool_snapshot"])`；单步含写工具时
+**整步挂起**交 `confirm_ticket`，续跑时模型视图追加「最后一条 Human 之后的消息」；
+工具调用统一经 `app/tools/engine.py`。
 
 **25. `suggest_actions` 元工具** —— `app/agent/tools.py`
 
-不在 `ALL_TOOLS` 里，只对 Agent 可见。不查数据、不写库、不落工具轨迹；
-执行器拦截后推 `actions` 事件，让用户在页面上自己选「转人工 / 建工单」。
+不在 catalog / `ALL_TOOLS` 里，只对 Agent 可见。不查数据、不写库、不落工具轨迹、
+不落审计（引擎 `_done` 按名字跳过）；执行器拦截后推 `actions` 事件，让用户在页面上
+自己选「转人工 / 建工单」。
 
 **26. 流式路由与检查点** —— `app/agent/streaming.py`、`runtime.py`、
 `app/routers/chat.py`、`app/main.py`
@@ -470,8 +484,8 @@ order_id / needs_order`；问题已完整就原样透传；订单号必须在原
 
 **29. 八类意图 + 降级路** —— `app/prompts/intent.py`、`deps.default_classify_intent`
 
-七类 + 「其他」；schema **只有** `intent / confidence`；枚举 + 9 条边界
-few-shot + 拿不准归其他。默认主模型；`INTENT_MODEL` 可配小模型，置信度低于
+七类 + 「其他」；schema **只有** `intent / confidence`；枚举 + 边界 few-shot
+（ch08 增建工单示例：「帮我建个工单」/ 补描述 → 其他）+ 拿不准归其他。默认主模型；`INTENT_MODEL` 可配小模型，置信度低于
 阈值才升级主模型重判一次。分类失败 fail-open 到「其他」（不是售后）。
 `classify_intent` 的 `stage` 在分类**之后**发，必须带 intent/confidence——
 多轮评估按它断言。
@@ -494,7 +508,8 @@ few-shot + 拿不准归其他。默认主模型；`INTENT_MODEL` 可配小模型
 仍 `error`。Agent 结合订单事实与政策证据判断「这一单能不能退」。
 退款退货 + 具体订单 + gate ok 才推 `refund_form`；售后不自动弹。
 
-Mock 订单与物流共用 `_mock.mock_order_timeline`：下单日 6–20 天前，第一条
+Mock 订单与物流共用 `mock_data.order.mock_order_timeline`（`app/tools/_mock.py`
+保留兼容 re-export）：下单日 6–20 天前，第一条
 轨迹在下单后第 1 天；已签收时 `signed_at` = 最后一条轨迹日期。退款端点
 `POST /api/actions/refund` 校验订单归属（用户订单列表或检查点 `refund_order`），
 并按「同会话 + 同订单 + 同原因」幂等：重复提交返回已有工单号，不建新单。
@@ -629,6 +644,7 @@ current_user_msg_id`；`finalize_log` 不再瘦身。`done` 带 `conversation_id
 | `eval.run_rag_bench --case calibrate-rerank` | 打印正/负例 top-1 重排分与建议阈值 |
 | `eval.run_rag_bench --case retrieval` | 四策略 × 40 题的 Recall/MRR 与分桶报告 |
 | `eval.run_rag_bench --case full` | 标定 + 检索 + 生成 + 负例 + 四条验收，退出码即结论 |
+| `eval.run_ch05_eval` | ch05 五条：强制检索 / 物流 / 投诉双按钮+建单 / 闲聊 / 两步 ReAct；ch08 后复跑通过 |
 | `eval.run_ch06_eval --case intent` | 42 条意图标注：解析率 100%、准确率 ≥90%、其他全对 |
 | `eval.run_ch06_eval --case multi-turn` | 物流 → 退款 → 物流：逐轮 stage.intent / resolved |
 | `eval.run_ch06_eval --case refund-coref` | 「这个能退吗」：指代补全 + 退款子流程 |
@@ -698,7 +714,8 @@ current_user_msg_id`；`finalize_log` 不再瘦身。`done` 带 `conversation_id
     目录为空/不存在就抛 `RagConfigError`，**不会退化**。GPU 推理必须
     `asyncio.to_thread` + 锁，否则一次重排卡死整个事件循环。
 
-11. **`query_faq` 的工具超时是 15s，且 `max_retries=0`。** 一次调用里含改写 +
+11. **`query_faq` 的工具超时是 15s，且 `max_retries=0`（ch08 起登记在
+    catalog spec 的 `timeout_seconds` / `max_retries`）。** 一次调用里含改写 +
     嵌入冷启动 + 混合检索 + 重排 + 自评；重试会把 15s 翻倍，还可能重复写
     低置信度池。超时按故障回灌，不重试。
 
@@ -724,8 +741,9 @@ current_user_msg_id`；`finalize_log` 不再瘦身。`done` 带 `conversation_id
     `tool_call`，下一轮喂上游是协议违规；不瘦身则 SQLite 文件随会话无限长。
     `thread_id` 用 `conversation_id`，不要用 `session_id`（重启即换）。
 17. **`suggest_actions` 不是业务工具，`create_ticket` 端点不能重试。**
-    元工具不进 `ALL_TOOLS`、不落 `tool_trace`、不推工具徽章；建单端点
-    `max_retries=0`，因为 `create_ticket` 非幂等，超时重试会重复建单。
+    元工具不进 catalog / `ALL_TOOLS`、不落 `tool_trace`、不推工具徽章、
+    不落审计（ch08 起）；建单端点 `max_retries=0`，因为 `create_ticket`
+    非幂等，超时重试会重复建单。
 
 18. **意图 `stage` 必须在分类之后发，且带 `intent/confidence`。**
     ch06 评估按 `stage.intent` 断言多轮意图；把 `_stage` 放在分类前只剩
@@ -750,8 +768,9 @@ current_user_msg_id`；`finalize_log` 不再瘦身。`done` 带 `conversation_id
     时推，售后不自动弹。
 
 23. **订单与物流共用 mock 时间线。** 各自播种会造出「11-26 下单、11-23
-    已签收」的矛盾，模型会当场指出来；`mock_order_timeline` 保证 created_at
-    早于第一条轨迹，已签收时 signed_at = 最后一条轨迹日期。
+    已签收」的矛盾，模型会当场指出来；`mock_data.order.mock_order_timeline`
+    保证 created_at 早于第一条轨迹，已签收时 signed_at = 最后一条轨迹日期
+    （ch08 起 `app/tools/_mock.py` 只是兼容 re-export）。
 
 24. **退款端点校验订单归属并做幂等。** 订单必须属于用户订单列表，或正是
     当前会话检查点的 `refund_order`；同会话 + 同订单 + 同原因返回已有工单号。

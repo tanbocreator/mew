@@ -2,9 +2,10 @@
 
 按章推进的智能客服系统。每一章是一个能独立验收的闭环。
 
-**当前：ch08 即插即用工具系统** —— ch01 的纯对话链路、ch02 的四张表 / 五个工具、
-ch03 的 RAG 知识库、ch04 的混合检索与重排、ch05 的 LangGraph Workflow、
-ch06 的正式分流器、ch07 的三层上下文管理都已完成。ch08 把写死的工具清单升级成
+**当前：ch08 即插即用工具系统** —— ch01 的纯对话链路、ch02 的四张表 / 工具链
+（ch08 起内置 4 个 + 3 个 MCP 工具）、ch03 的 RAG 知识库、ch04 的混合检索与重排、
+ch05 的 LangGraph Workflow、ch06 的正式分流器、ch07 的三层上下文管理都已完成。
+ch08 把写死的工具清单升级成
 工具注册中心 + 统一执行引擎 + 权限/审计 + 两个业务 MCP Server + 建工单
 interrupt 确认流：JSON Schema 前置校验、读写权限门、超时/重试分诊、结果格式化、
 `tool_audit_logs` 审计，物流/售后工具走独立进程的 MCP Server，建工单先弹预览卡
@@ -79,30 +80,37 @@ GPT / Claude / DeepSeek / Ollama 之间切换，**代码一行不动**。
 | 1 | 对话接口，SSE 流式逐 token 推送 | `app/routers/chat.py` + `fastapi.sse` | curl 能看到流式回复 ✅ |
 | 2 | Prompt 管理，模板化 + 客服角色与行为约束 | `app/prompts/customer_service.py` | — |
 | 3 | 售后描述 → 结构化字段（订单号 / 诉求类型 / 期望方案） | `app/routers/extract.py` + `with_structured_output` | 发一段描述拿到结构化 JSON ✅ |
-| 4 | 多轮上下文，历史裁剪 + token 预算 | `app/memory.py` | 连问两轮，第二轮续上第一轮 ✅ |
+| 4 | 多轮上下文，历史裁剪 + token 预算 | `app/memory.py` + `app/context/`（ch07 三层上下文） | 连问两轮，第二轮续上第一轮 ✅ |
 
 ### 两条请求链路
 
+> 下面是**当前**两条请求链路。ch01 初版只有「拼 Prompt → trim_messages → astream → 写回」；
+> ch02 起写队列、ch05 起改由 LangGraph 图驱动、ch07 起三层上下文、ch08 起每轮刷新
+> MCP 工具清单并在写工具时中断等确认。
+
 ```
 POST /api/chat                               POST /api/extract
-─────────────────                            ──────────────────
+──────────────────────────────────           ──────────────────
 依赖阶段（响应流开始前）                        请求体校验（空白串 → 400）
-  ├ 会话不存？→ 空历史                            
-  ├ 拼 System Prompt                            
-  ├ trim_messages 按预算裁剪历史                 
-  └ 连最少轮次都放不下 → HTTP 400 ────┐           with_structured_output(
-                                      │             AfterSalesInfo,
-流式阶段                               │             function_calling)
-  ├ 上游 astream → event: token      │                  ↓
-  ├ 上游异常     → event: error      │           校验回来的不是 schema → 500
-  └ 正常结束     → event: done       │           上游失败              → 502
-                                      │                  ↓
-  finally：把 user + 已生成的回复                  {"order_id": …,
-            写回会话（断连也写）◄──────┘              "issue_type": "换货",
-                                                     "expected_resolution": …}
+  ├ 定会话（显式 id 或 session 映射）
+  ├ 写队列屏障（等上一轮落库）                    with_structured_output(
+  ├ 读历史 / 预算 / 分层（ch07）                    AfterSalesInfo,
+  ├ catalog.refresh()（ch08 MCP 工具）              function_calling)
+  ├ 检查点 / 种子；写 user（拿 id）                     ↓
+  └ 超预算 → 400；DB 失败 → 503                 校验回来的不是 schema → 500
+                                              上游失败              → 502
+流式阶段（ch05+ LangGraph 图）                       ↓
+  ├ resolve → classify → route → 检索/闸门/Agent   {"order_id": …,
+  ├ 流式 token / tool_start / tool_end / stage     "issue_type": "换货",
+  ├ 写工具 → interrupt → ticket_preview            "expected_resolution": …}
+  │         → POST /api/chat/resume
+  ├ 上游/图异常 → event: error
+  └ 正常结束 → event: done（conversation_id / interrupted）
+收尾 finally：把最终 assistant 文本投写队列（断连也写）
 ```
 
-> ch02 起，user 消息改在依赖阶段就落库，回复改走写队列（见下文「ch02 的三个刻意的选择」）。
+> ch02 起 user 消息在依赖阶段就落库，回复走写队列；ch08 的写工具中断流在 resume 时
+> 才把前言与工具轨迹一起落库，避免重复落库。
 
 设计上有两个刻意的选择：
 
@@ -119,8 +127,8 @@ data: {"text":"你"}
 event: tool_start                     ← ch02
 data: {"name":"query_logistics","args":{"order_id":"1001"}}
 
-event: tool_end                       ← ch02
-data: {"name":"query_logistics","ok":true,"not_found":false,"elapsed_ms":3}
+event: tool_end                       ← ch02（ch04 起带 refused；ch08 起带 denied）
+data: {"name":"query_logistics","ok":true,"not_found":false,"refused":false,"denied":false,"elapsed_ms":3}
 
 event: stage                          ← ch05：节点可见性（排查/评估用）
 data: {"node":"retrieve_knowledge"}
@@ -137,11 +145,14 @@ data: {"items":[{"order_id":"SO111111","product":"全价冻干猫粮","status":"
 event: refund_form                    ← ch06：退款表单（固定类目下拉）
 data: {"order_id":"SO111111","reasons":["质量问题","七天无理由","其他"],"note":"提交后由人工审核，最终结果以审核为准。"}
 
+event: ticket_preview                 ← ch08：写操作确认（LangGraph interrupt）
+data: {"tool_call_id":"c1","ticket_type":"售后","description":"屏幕坏了"}
+
 event: error
 data: {"message":"上游 500"}
 
 event: done
-data: {"session_id":"demo"}
+data: {"session_id":"demo","conversation_id":42,"interrupted":false}
 ```
 
 ## ch02 干了什么
@@ -149,13 +160,14 @@ data: {"session_id":"demo"}
 | # | 功能 | 实现 | 验收 |
 |---|---|---|---|
 | 1 | 四张表：会话 / 消息 / FAQ / 工单 | `app/models.py` + `sql/01_schema.sql` | `scripts.smoke_db` ✅ |
-| 2 | 五个工具：订单 / 商品 / 物流 / FAQ / 工单 | `app/tools/` | 单测 + `eval.run_tool_eval` ✅ |
-| 3 | 单轮工具链编排 | `app/routers/chat.py` | 三条真实用例 ✅ |
+| 2 | 工具链：订单 / 商品 / 物流 / FAQ / 工单（ch08 起内置 4 个 + 物流/售后 3 个 MCP 工具） | `app/tools/` | 单测 + `eval.run_tool_eval` ✅ |
+| 3 | 单轮工具链编排（ch05 起由 LangGraph + ReAct 循环取代） | `app/routers/chat.py` → `app/agent/` | 三条真实用例 ✅ |
 | 4 | 消息落库，响应开始后的写入走队列 | `app/repositories/` + `app/write_queue.py` | 命中 4 条 / 没找到 2 条 ✅ |
 
-**单轮编排**：第一轮绑工具、token 照推 → 模型若调工具，执行并推 `tool_start` /
-`tool_end` → **摘掉工具**把结果回灌，第二轮出最终回答。不是 Agent 循环——第二轮
-模型压根无从再调，这是"只做单轮"最硬的保证。
+**单轮编排（历史）**：第一轮绑工具、token 照推 → 模型若调工具，执行并推 `tool_start` /
+`tool_end` → **摘掉工具**把结果回灌，第二轮出最终回答。ch05 起改为 LangGraph 图 +
+手写 ReAct 循环（见 ch05 节），ch08 起所有工具调用走统一执行引擎（校验 / 权限 /
+重试 / 格式化 / 审计）。
 
 ### ch02 的三个刻意的选择
 
@@ -332,7 +344,7 @@ START → 指代消解 + Query 改写（一次调用，读最近 N 条纯文本�
 | # | 功能 | 实现 | 验收 |
 |---|---|---|---|
 | 1 | 指代消解 + Query 改写 | `app/agent/understanding.py`、`app/prompts/coreference.py` | 多轮「这个能退吗」补成「订单 1001 能退吗」✅ |
-| 2 | 八类意图 + 降级路 | `app/prompts/intent.py`、`deps.default_classify_intent` | 42 条标注准确率 97.6%、unseen 97.0% ✅ |
+| 2 | 八类意图 + 降级路（ch08 增建工单边界 few-shot） | `app/prompts/intent.py`、`deps.default_classify_intent` | 42 条标注准确率 100%、unseen 100%（ch08 复跑） ✅ |
 | 3 | Query 扩写 + 多查询 RRF | `app/rag/query_understanding.py`、`retrieval.retrieve_multi` | 部分失败/全失败/一次回填+重排单测 ✅ |
 | 4 | 退款确定性子流程 | `acquire_order`、`retrieve_policy`、`offer_refund` | 「这个能退吗」走完子流程并出表单 ✅ |
 | 5 | 槽位续跑 | `ChatRequest.selected_order_id` + 检查点 pending | 选择器点选后 `resume=True`、跳过分类 ✅ |
@@ -529,7 +541,7 @@ app/
                    low_confidence_questions / faith_cases / conversation_summaries /
                    tool_audit_logs）
   repositories/    conversations / messages / summaries / faq / tickets / knowledge /
-                   low_confidence / faith_cases
+                   low_confidence / faith_cases / transcripts / audit
   context/         ch07 三层上下文：tokens / budget / layers / assembly /
                    summary / observability
   tools/           ch08 工具系统：spec / registry / builtins / catalog / mcp_client /
@@ -544,8 +556,8 @@ app/
   agent/           LangGraph：state / graph / nodes（含 confirm_ticket）/ react /
                    tool_exec / streaming / runtime / deps / tools / understanding
   prompts/         客服 / 提取 / 挖掘 / 意图 / 固定话术 / 指代 / 扩写 / 退款 / 摘要 Prompt
-  routers/         chat.py（SSE 转发）、actions.py（建工单 / 退款）、extract.py、
-                   conversations.py（侧栏列表 / 历史）
+  routers/         chat.py（SSE 转发 + /api/chat/resume）、actions.py（建工单 / 退款）、
+                   extract.py、conversations.py（侧栏列表 / 历史）
   main.py          只做装配
 mock_data/          纯 stdlib 确定性 mock（order / warranty / return_flow）
 mcp_servers/        两个业务 MCP Server（logistics / after_sales，FastMCP，独立进程）

@@ -3,7 +3,7 @@
 **工具清单本身就是 Prompt 的一部分**：加一个工具等于给模型多一个选择，
 所以加工具要连同评估集一起改，不能只改代码。
 
-ch08 起清单不再手写：`register_builtins()` 登记五个内置工具，
+ch08 起清单不再手写：`register_builtins()` 登记内置工具（当前四个），
 `load_plugins()` 扫 `app/tools/plugins/`，`catalog` 合并内置与 MCP。
 `ALL_TOOLS` / `TOOLS_BY_NAME` 保留给旧调用点（脚本、既有测试）；Agent
 运行时用的是 per-turn 的 `catalog.snapshot()`。
