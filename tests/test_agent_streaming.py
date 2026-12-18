@@ -17,7 +17,6 @@ from app.models import Message
 from app.prompts.intent import IntentClassification
 from app.prompts.refund import ORDER_SELECT_REPLY
 from app.prompts.workflow import CHITCHAT_REPLY, COMPLAINT_REPLY
-from app.rag.gate import EvidenceDecision
 from app.rag.retrieval import RetrievedChunk
 from tests.agent_fakes import (
     ScriptedChatModel,
@@ -115,8 +114,6 @@ async def test_stream_forwards_refund_form(write_queue):
     async def retrieve_multi(queries, plan):
         return [_chunk()]
 
-    async def assess(question, hits, *, context=None):
-        return EvidenceDecision(status="ok", reason="够", hits=[_chunk()])
 
     graph = _graph(
         ScriptedChatModel([text_chunks("按退货政策，这一单可以退。")]),
@@ -124,7 +121,6 @@ async def test_stream_forwards_refund_form(write_queue):
         classify_intent=classify,
         expand_queries=expand,
         retrieve_multi=retrieve_multi,
-        assess=assess,
     )
 
     events = await _collect(graph, _turn("订单 1001 能退吗"), write_queue)
@@ -171,13 +167,10 @@ async def test_knowledge_stream_has_stage_events_and_citations(write_queue):
     async def retrieve(question: str, plan):
         return [_chunk()]
 
-    async def assess(question: str, hits, *, context=None):
-        return EvidenceDecision(status="ok", reason="够", hits=[_chunk()])
 
     graph = _graph(
         ScriptedChatModel([text_chunks("满 99 包邮")]),
         retrieve=retrieve,
-        assess=assess,
     )
 
     events = await _collect(graph, _turn("这个型号支持快充吗"), write_queue)

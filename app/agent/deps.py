@@ -23,7 +23,6 @@ from app.prompts.intent import (
     IntentClassification,
     render_intent_input,
 )
-from app.rag.gate import EvidenceDecision
 from app.rag.query_understanding import QueryPlan
 from app.rag.retrieval import RetrievedChunk
 
@@ -46,9 +45,6 @@ class AgentDeps:
     retrieve: Callable[[str, QueryPlan], Awaitable[list[RetrievedChunk]]]
     retrieve_multi: Callable[
         [Sequence[str], QueryPlan], Awaitable[list[RetrievedChunk]]
-    ]
-    assess: Callable[
-        [str, Sequence[RetrievedChunk]], Awaitable[EvidenceDecision]
     ]
     record_low_confidence: Callable[..., Awaitable[bool]]
     # ch07：Agent 从 MySQL 读层 2/层 1 历史；None = 没有历史（单测默认）。
@@ -150,7 +146,6 @@ def default_deps(model: BaseChatModel) -> AgentDeps:
     from app.db import async_session_factory
     from app.llm import get_chat_model
     from app.memory import rows_to_langchain
-    from app.rag.gate import assess_evidence
     from app.rag.low_confidence import record_low_confidence
     from app.rag.query_understanding import build_expanded_queries
     from app.rag.retrieval import (
@@ -222,11 +217,6 @@ def default_deps(model: BaseChatModel) -> AgentDeps:
             )
         return rows_to_langchain(rows)
 
-    async def assess(
-        question: str, hits: Sequence[RetrievedChunk]
-    ) -> EvidenceDecision:
-        return await assess_evidence(question, hits)
-
     primary = model
     if settings.intent_model:
         primary = get_chat_model(settings.intent_model)
@@ -247,7 +237,6 @@ def default_deps(model: BaseChatModel) -> AgentDeps:
         expand_queries=expand_queries,
         retrieve=retrieve,
         retrieve_multi=retrieve_multi,
-        assess=assess,
         record_low_confidence=record_low_confidence,
         load_history=load_history,
     )

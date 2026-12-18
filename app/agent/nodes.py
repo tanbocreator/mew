@@ -37,8 +37,8 @@ from app.prompts.workflow import (
 )
 from app.agent.react import _merge_actions, run_react_loop
 from app.agent.tool_exec import build_trace_rows, execute_tool
-from app.rag.evidence import build_citations, render_evidence
-from app.rag.gate import EvidenceDecision
+from app.rag.confidence import compute_evidence_confidence, describe_confidence
+from app.rag.evidence import build_citations, render_evidence, snapshot_hits
 from app.rag.query_understanding import QueryPlan
 from app.rag.retrieval import RetrievedChunk
 from app.tools import audit
@@ -445,9 +445,12 @@ class Nodes:
         return {}
 
     async def confidence_gate(self, state: ChatState) -> dict:
-        """三档：ok / not_found / refused；检索故障单独 error。
+        """知识类闸门：evidence_confidence 阈值判定；退款子流程照 ch06 规则。
 
-        自评异常一律 fail-open 放行——裁判挂掉不能把「检索成功」变成拒答。
+        三档：ok / not_found / refused；检索故障单独 error（不写池）。
+        无候选 → not_found；分数 < 阈值 → refused 并写 retrival_low_conf 落池
+        （带 Top 召回快照）；≥ 阈值 → ok 交 Agent。退款子流程有政策证据时
+        不看分数直接放行（由 Agent 结合订单事实判断）。
         """
         turn = state.get("turn_id")
         question = state.get("resolved_query") or state.get("user_message", "")
@@ -455,7 +458,11 @@ class Nodes:
         retrieval_error = state.get("retrieval_error")
         if retrieval_error:
             self._stage(
-                "confidence_gate", turn=turn, gate="error", candidates=0
+                "confidence_gate",
+                turn=turn,
+                gate="error",
+                candidates=0,
+                evidence_confidence=None,
             )
             return {
                 "gate_status": "error",
@@ -468,28 +475,11 @@ class Nodes:
             RetrievedChunk(**candidate)
             for candidate in state.get("candidates", [])
         ]
-
         order = state.get("refund_order")
         if order and hits:
             # 退款子流程：政策证据已检索到，是否够用来判「这一单能不能退」
-            # 交给 Agent（它同时有订单事实）。不让 ch04 的「能否直接回答」
-            # 自评在这里误拒——实测它要求政策证据重复订单字段。
-            decision = EvidenceDecision(
-                status="ok",
-                reason="退款子流程：已检索到政策证据，交由 Agent 结合订单事实判断",
-                hits=hits,
-            )
-        else:
-            try:
-                decision = await self._deps.assess(question, hits)
-            except Exception as exc:  # noqa: BLE001 - 自评失败必须 fail-open
-                logger.warning("证据闸门异常，fail-open 放行：%s", exc)
-                decision = EvidenceDecision(
-                    status="ok", reason=f"闸门异常，放行：{exc}", hits=hits
-                )
-
-        if decision.status == "ok":
-            citations = build_citations(decision.hits or hits)
+            # 交给 Agent（它同时有订单事实），不按知识类阈值拦。
+            citations = build_citations(hits)
             evidence = render_evidence(citations)
             payload = _citation_payload(citations)
             if payload:
@@ -499,38 +489,84 @@ class Nodes:
                 turn=turn,
                 gate="ok",
                 candidates=len(hits),
-                reason=decision.reason,
+                evidence_confidence=None,
             )
             return {
                 "gate_status": "ok",
-                "gate_reason": decision.reason,
+                "gate_reason": "退款子流程：已检索到政策证据，交由 Agent 结合订单事实判断",
                 "evidence": evidence,
                 "citations": payload,
             }
 
-        if decision.status == "not_found":
-            source = "retrieval_low_conf"
-        else:
-            source = decision.source or "self_check"
+        if not hits:
+            reason = "hybrid_rerank 无命中"
+            await self._deps.record_low_confidence(
+                raw_question=question,
+                source="retrieval_low_conf",
+                reason=reason,
+                conversation_id=state.get("conversation_id"),
+                retrieved_chunks=[],
+            )
+            self._stage(
+                "confidence_gate",
+                turn=turn,
+                gate="not_found",
+                candidates=0,
+                reason=reason,
+                evidence_confidence=None,
+            )
+            return {
+                "gate_status": "not_found",
+                "gate_reason": reason,
+                "evidence": None,
+                "citations": [],
+            }
 
-        await self._deps.record_low_confidence(
-            raw_question=question,
-            source=source,
-            reason=decision.reason,
-            conversation_id=state.get("conversation_id"),
-        )
+        conf = compute_evidence_confidence(hits)
+        reason = describe_confidence(conf)
+        if conf.score < conf.threshold:
+            await self._deps.record_low_confidence(
+                raw_question=question,
+                source="retrieval_low_conf",
+                reason=reason,
+                conversation_id=state.get("conversation_id"),
+                retrieved_chunks=snapshot_hits(
+                    hits, settings.low_confidence_snapshot_top_n
+                ),
+            )
+            self._stage(
+                "confidence_gate",
+                turn=turn,
+                gate="refused",
+                candidates=len(hits),
+                reason=reason,
+                evidence_confidence=conf.score,
+            )
+            return {
+                "gate_status": "refused",
+                "gate_reason": reason,
+                "evidence": None,
+                "citations": [],
+            }
+
+        citations = build_citations(hits)
+        evidence = render_evidence(citations)
+        payload = _citation_payload(citations)
+        if payload:
+            self._emit({"type": "citations", "items": payload})
         self._stage(
             "confidence_gate",
             turn=turn,
-            gate=decision.status,
+            gate="ok",
             candidates=len(hits),
-            reason=decision.reason,
+            reason=reason,
+            evidence_confidence=conf.score,
         )
         return {
-            "gate_status": decision.status,
-            "gate_reason": decision.reason,
-            "evidence": None,
-            "citations": [],
+            "gate_status": "ok",
+            "gate_reason": reason,
+            "evidence": evidence,
+            "citations": payload,
         }
 
     async def complaint_reply(self, state: ChatState) -> dict:

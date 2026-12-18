@@ -12,7 +12,6 @@ from app.agent.deps import AgentDeps
 from app.agent.state import Intent
 from app.agent.understanding import QueryUnderstanding
 from app.prompts.intent import IntentClassification
-from app.rag.gate import EvidenceDecision
 from app.rag.query_understanding import QueryPlan
 from app.rag.retrieval import RetrievedChunk
 
@@ -71,12 +70,6 @@ async def _empty_retrieve_multi(
     return []
 
 
-async def _assess_ok(
-    question: str, hits: list[RetrievedChunk], *, context=None
-) -> EvidenceDecision:
-    return EvidenceDecision(status="ok", reason="测试放行", hits=list(hits))
-
-
 async def _record_ok(**kwargs: Any) -> bool:
     return True
 
@@ -89,7 +82,6 @@ def make_deps(
     expand_queries: Callable[[str, dict | None], Awaitable[list[str]]] | None = None,
     retrieve: Callable[[str, QueryPlan], Awaitable[list[RetrievedChunk]]] | None = None,
     retrieve_multi: Callable[[object, QueryPlan], Awaitable[list[RetrievedChunk]]] | None = None,
-    assess: Callable[[str, list[RetrievedChunk]], Awaitable[EvidenceDecision]] | None = None,
     record_low_confidence: Callable[..., Awaitable[bool]] | None = None,
     load_history: Callable[..., Awaitable[list]] | None = None,
 ) -> AgentDeps:
@@ -102,7 +94,6 @@ def make_deps(
         expand_queries=expand_queries or _single_query,
         retrieve=retrieve or _empty_retrieve,
         retrieve_multi=retrieve_multi or _empty_retrieve_multi,
-        assess=assess or _assess_ok,
         record_low_confidence=record_low_confidence or _record_ok,
         load_history=load_history or _empty_history,
     )

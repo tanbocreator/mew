@@ -12,7 +12,6 @@ from app.agent.state import Intent
 from app.agent.understanding import QueryUnderstanding
 from app.prompts.intent import IntentClassification
 from app.prompts.workflow import CHITCHAT_REPLY, COMPLAINT_REPLY
-from app.rag.gate import EvidenceDecision
 from app.rag.retrieval import RetrievedChunk
 from app.tools.order import list_orders_for_user
 from tests.agent_fakes import (
@@ -78,14 +77,11 @@ async def test_knowledge_route_visits_retrieve_and_gate_then_agent():
     async def retrieve(question: str, plan):
         return [_chunk()]
 
-    async def assess(question: str, hits, *, context=None):
-        return EvidenceDecision(status="ok", reason="够", hits=[_chunk()])
 
     graph = build_graph(
         make_deps(
             model=model,
             retrieve=retrieve,
-            assess=assess,
             classify_intent=lambda q, history_ctx=None: _intent(Intent.PRODUCT),
         ),
         InMemorySaver(),
@@ -116,10 +112,19 @@ async def test_knowledge_route_visits_retrieve_and_gate_then_agent():
 async def test_weak_evidence_routes_to_fallback_without_agent():
     model = ScriptedChatModel([])  # 被调用就 AssertionError
 
-    async def assess(question: str, hits, *, context=None):
-        return EvidenceDecision(
-            status="refused", reason="不够", hits=[_chunk()], source="self_check"
+    def low_chunk() -> RetrievedChunk:
+        return RetrievedChunk(
+            chunk_id=1,
+            score=0.9,
+            rerank_score=0.1,
+            category="配送与运费",
+            questions="邮费是多少",
+            answer="满 99 包邮",
+            section_path="配送与运费 > 邮费",
+            content_type="faq",
+            is_key_clause=False,
         )
+
 
     recorded: list[dict] = []
 
@@ -127,11 +132,13 @@ async def test_weak_evidence_routes_to_fallback_without_agent():
         recorded.append(kwargs)
         return True
 
+    async def retrieve(question, plan):
+        return [low_chunk()]
+
     graph = build_graph(
         make_deps(
             model=model,
-            retrieve=lambda q, plan: _hits(),
-            assess=assess,
+            retrieve=retrieve,
             record_low_confidence=record,
             classify_intent=lambda q, history_ctx=None: _intent(Intent.PRODUCT),
         ),
@@ -143,7 +150,8 @@ async def test_weak_evidence_routes_to_fallback_without_agent():
     assert final.values["gate_status"] == "refused"
     assert final.values["reply"]
     assert "agent" not in _stages(chunks)
-    assert recorded[0]["source"] == "self_check"
+    assert recorded[0]["source"] == "retrieval_low_conf"
+    assert "evidence_confidence=" in recorded[0]["reason"]
 
 
 @pytest.mark.asyncio
@@ -337,8 +345,6 @@ async def test_refund_route_with_order_retrieves_policy_and_agent():
     async def retrieve_multi(queries, plan):
         return [_chunk()]
 
-    async def assess(question, hits, *, context=None):
-        return EvidenceDecision(status="ok", reason="够", hits=[_chunk()])
 
     graph = build_graph(
         make_deps(
@@ -347,7 +353,6 @@ async def test_refund_route_with_order_retrieves_policy_and_agent():
             classify_intent=lambda q, history_ctx=None: _intent(Intent.REFUND),
             expand_queries=expand,
             retrieve_multi=retrieve_multi,
-            assess=assess,
         ),
         InMemorySaver(),
     )
@@ -394,8 +399,6 @@ async def test_resume_turn_skips_classifier():
     async def retrieve_multi(queries, plan):
         return [_chunk()]
 
-    async def assess(question, hits, *, context=None):
-        return EvidenceDecision(status="ok", reason="够", hits=[_chunk()])
 
     graph = build_graph(
         make_deps(
@@ -404,7 +407,6 @@ async def test_resume_turn_skips_classifier():
             classify_intent=lambda q, history_ctx=None: _intent(Intent.REFUND),
             expand_queries=expand,
             retrieve_multi=retrieve_multi,
-            assess=assess,
         ),
         InMemorySaver(),
     )
@@ -463,8 +465,6 @@ async def test_refund_policy_without_order_skips_selector_and_form():
     async def retrieve_multi(queries, plan):
         return [_chunk()]
 
-    async def assess(question, hits, *, context=None):
-        return EvidenceDecision(status="ok", reason="够", hits=[_chunk()])
 
     graph = build_graph(
         make_deps(
@@ -473,7 +473,6 @@ async def test_refund_policy_without_order_skips_selector_and_form():
             classify_intent=lambda q, history_ctx=None: _intent(Intent.REFUND),
             expand_queries=expand,
             retrieve_multi=retrieve_multi,
-            assess=assess,
         ),
         InMemorySaver(),
     )
