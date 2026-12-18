@@ -172,6 +172,26 @@ async def insert_single_chunks(
     return [row.id for row in rows]
 
 
+async def find_chunk_by_key(
+    session: AsyncSession,
+    *,
+    category: str,
+    questions: str,
+    answer: str,
+) -> tuple[int, str | None, str] | None:
+    """按 `(category, questions, answer)` 精确查一行，返回 `(id, vector_id, 状态)`。"""
+    row = await session.scalar(
+        select(KnowledgeChunk)
+        .where(KnowledgeChunk.category == category)
+        .where(KnowledgeChunk.questions == questions)
+        .where(KnowledgeChunk.answer == answer)
+        .limit(1)
+    )
+    if row is None:
+        return None
+    return row.id, row.vector_id, row.vectorize_status
+
+
 async def pending_chunks(session: AsyncSession, limit: int) -> list[ChunkRow]:
     """按 id 升序取待向量化的块——最老的先做，续做时顺序可复现。"""
     rows = await session.scalars(

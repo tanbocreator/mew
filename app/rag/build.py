@@ -21,7 +21,9 @@ from app.repositories.knowledge import (
     ChunkRow,
     clear_chunks,
     count_pending,
+    delete_chunks_by_ids,
     existing_chunk_keys,
+    find_chunk_by_key,
     insert_document_chunks,
     insert_single_chunks,
     kept_staging_rows,
@@ -288,3 +290,74 @@ async def vectorize_pending(
         total += len(rows)
 
     return total
+
+
+REVIEW_CATEGORY = "人工审核"
+
+
+async def add_reviewed_chunk(
+    *,
+    question: str,
+    answer: str,
+    session_factory: async_sessionmaker[AsyncSession] | None = None,
+    embedder: EmbeddingClient | None = None,
+    store: VectorStore | None = None,
+) -> tuple[int, str]:
+    """审核通过的 FAQ 走 ch03 落库流程：MySQL pending → 嵌入 → Milvus → done。
+
+    按 `(category, questions, answer)` 精确去重：已 done 直接返回（幂等）；
+    已有 pending 复用它继续向量化；否则新插 pending。嵌入/upsert 失败时：
+    本次新建的 pending 行删掉后重抛（不留半截垃圾），复用的旧 pending 保留
+    给 `build_knowledge --vectorize-only` 续做。返回 `(chunk_id, vector_id)`。
+    """
+    factory = session_factory or async_session_factory
+    category = REVIEW_CATEGORY
+    created_new = False
+
+    async with factory() as session:
+        existing = await find_chunk_by_key(
+            session, category=category, questions=question, answer=answer
+        )
+    if existing is not None and existing[2] == "done":
+        return existing[0], existing[1] or str(existing[0])
+    if existing is not None:
+        row_id = existing[0]
+    else:
+        draft = ChunkDraft(
+            category=category,
+            questions=question,
+            answer=answer,
+            section_path=None,
+            content_type="faq",
+            is_key_clause=False,
+        )
+        async with factory() as session:
+            ids = await insert_single_chunks(session, [draft])
+        row_id = ids[0]
+        created_new = True
+
+    embedder = embedder or get_embedder()
+    store = store or get_vector_store()
+    text = vector_text(category, question, answer)
+    try:
+        await store.ensure_collection()
+        vectors = await embedder.embed_documents([text])
+        await store.upsert(
+            [
+                VectorDocument(
+                    id=row_id,
+                    vector=vectors[0],
+                    text=text,
+                    category=category,
+                    content_type="faq",
+                )
+            ]
+        )
+        async with factory() as session:
+            await mark_vectorized(session, [(row_id, str(row_id))])
+    except Exception:
+        if created_new:
+            async with factory() as session:
+                await delete_chunks_by_ids(session, [row_id])
+        raise
+    return row_id, str(row_id)
