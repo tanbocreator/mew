@@ -353,3 +353,49 @@ async def test_lifespan_starts_and_stops_flywheel_worker(monkeypatch):
     assert "worker_start" in order
     assert order.count("worker_stop") == 1
     assert order.index("worker_stop") < order.index("engine")
+
+
+@pytest.mark.asyncio
+async def test_lifespan_starts_and_stops_eval_scheduler(monkeypatch):
+    order: list[str] = []
+
+    class FakeQueue:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def start(self):
+            pass
+
+        async def drain(self):
+            pass
+
+    class FakeEngine:
+        async def dispose(self):
+            order.append("engine")
+
+    class FakeScheduler:
+        def __init__(self, *args, **kwargs):
+            self.kwargs = kwargs
+            order.append("scheduler_init")
+
+        def start(self):
+            order.append("scheduler_start")
+
+        async def stop(self):
+            order.append("scheduler_stop")
+
+    async def noop():
+        return None
+
+    monkeypatch.setattr("app.main.WriteQueue", FakeQueue)
+    monkeypatch.setattr("app.main.engine", FakeEngine())
+    monkeypatch.setattr("app.main.EvalScheduler", FakeScheduler, raising=False)
+    monkeypatch.setattr("app.main.close_rag_clients", noop)
+    monkeypatch.setattr(settings, "eval_schedule_enabled", True)
+
+    async with app.router.lifespan_context(app):
+        pass
+
+    assert "scheduler_start" in order
+    assert order.count("scheduler_stop") == 1
+    assert order.index("scheduler_stop") < order.index("engine")

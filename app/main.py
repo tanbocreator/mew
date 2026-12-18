@@ -25,11 +25,20 @@ from app.context.budget import (
 from app.context.observability import log_budget
 from app.context.summary import SummaryTaskManager
 from app.db import async_session_factory, engine
+from app.eval_scheduler import EvalScheduler
 from app.flywheel import FlywheelWorker
 from app.llm import get_chat_model
 from app.logging_setup import configure_logging
 from app.rag.lifecycle import close_rag_clients, warmup_rag
-from app.routers import actions, chat, conversations, extract, feedback, review
+from app.routers import (
+    actions,
+    chat,
+    conversations,
+    eval_runs,
+    extract,
+    feedback,
+    review,
+)
 from app.tools.catalog import catalog
 from app.tracing import flush_tracing
 from app.write_queue import WriteQueue
@@ -93,6 +102,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.summary_manager = summary_manager
 
     flywheel_worker = None
+    eval_scheduler = None
     checkpointer_stack = AsyncExitStack()
     try:
         if settings.flywheel_enabled:
@@ -105,6 +115,12 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             )
             app.state.flywheel_worker = flywheel_worker
             flywheel_worker.start()
+        if settings.eval_schedule_enabled:
+            eval_scheduler = EvalScheduler(
+                interval_hours=settings.eval_schedule_interval_hours
+            )
+            app.state.eval_scheduler = eval_scheduler
+            eval_scheduler.start()
         # 检查点/图先建：建不起来是配置错误，应该当场暴露。测试用 patch
         # `app.main.agent_runtime` 绕开真模型与 data/ 文件。
         app.state.agent_graph = await checkpointer_stack.enter_async_context(
@@ -125,12 +141,17 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         await warmup_rag()
         yield
     finally:
-        # 关闭顺序：飞轮 worker → 写队列 → 摘要任务 → 关 Milvus/嵌入 →
-        # 关检查点 → flush tracing → dispose。后台任务要写库，必须赶在引擎
-        # dispose 之前收尾；多层 finally 保证任何一步抛异常，后面几步都照跑。
+        # 关闭顺序：飞轮 worker → 评估定时器 → 写队列 → 摘要任务 → 关
+        # Milvus/嵌入 → 关检查点 → flush tracing → dispose。后台任务要写库，
+        # 必须赶在引擎 dispose 之前收尾；多层 finally 保证任何一步抛异常，
+        # 后面几步都照跑。
         try:
-            if flywheel_worker is not None:
-                await flywheel_worker.stop()
+            try:
+                if flywheel_worker is not None:
+                    await flywheel_worker.stop()
+            finally:
+                if eval_scheduler is not None:
+                    await eval_scheduler.stop()
         finally:
             try:
                 await queue.drain()
@@ -157,6 +178,7 @@ app.include_router(actions.router)
 app.include_router(conversations.router)
 app.include_router(feedback.router)
 app.include_router(review.router)
+app.include_router(eval_runs.router)
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
 
