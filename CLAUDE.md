@@ -17,7 +17,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 | **ch06** | **正式分流器**：指代消解 + Query 改写/扩写 + 八类意图 + 退款确定性子流程 + 订单选择器/退款表单 | ✅ **已完成**（13 个任务 + 真实验收） |
 | **ch07** | **会话上下文管理**：三层历史（原文/截短/后台摘要）+ 窗口倒推预算 + `model_ctx`/`history_ctx` + 多会话侧栏 | ✅ **已完成**（17 个任务 + 真实验收） |
 | **ch08** | **即插即用工具系统**：工具注册中心 + 插件自动发现 + 统一执行引擎（JSON Schema 校验/读写权限/重试/格式化）+ `tool_audit_logs` 审计 + 两个业务 MCP Server + 建工单 interrupt 确认流 + 前端预览卡 | ✅ **已完成**（14 个任务 + 真实验收） |
-| ch09+ | Langfuse / 可观测平台 / 跨会话记忆 / 真实退款系统 | 未开始 |
+| **ch09** | **可观测性与数据飞轮**：Langfuse 全链路 trace + 按意图 token 统计 + `evidence_confidence` 确定性闸（ch04 评估集校准）+ 三入口落池（带召回快照/👎 检查点回捞）+ 飞轮流水线（标准化/查重/待审队列）+ 审核写回知识库 + 评估流水线（`eval_runs` 趋势）+ `/admin` 管理页 | ✅ **已完成**（19 个任务 + 真实验收） |
+| ch10+ | 跨会话记忆 / 真实退款系统 / 主题归类微调分类器 | 未开始 |
 
 ### 分支现状（远程 `origin`：`git@github.com:tanbocreator/mew.git`，2026-12-01 添加）
 
@@ -58,7 +59,10 @@ SSH。不要设置带空格的 `GIT_SSH_COMMAND`（本机 Git 会段错误），
 | `docs/superpowers/plans/2026-12-06-ch07-context-management.md` | 17 个任务的实施计划 |
 | `docs/superpowers/specs/2026-12-10-ch08-tool-system-design.md` | ch08 工具系统 / MCP / 审计 / 确认流 spec，**ch08 冲突时以它为准** |
 | `docs/superpowers/plans/2026-12-10-ch08-tool-system.md` | 14 个任务的实施计划 |
-| `dev-notes/ch01.md` · `ch02.md` · `ch03.md` · `ch04.md` · `ch05.md` · `ch06.md` · `ch07.md` · `ch08.md` | 逐阶段开发留痕，翻车与返工都在里面，**排查问题先看它** |
+| `docs/superpowers/specs/2026-12-18-ch09-observability-flywheel-design.md` | ch09 可观测性 / 置信度闸 / 飞轮 / 评估流水线 spec，**ch09 冲突时以它为准** |
+| `docs/superpowers/plans/2026-12-18-ch09-observability-flywheel.md` | 19 个任务的实施计划 |
+| `deploy/langfuse.md` | Langfuse v4.99.0 自部署记录（官方 compose、端口覆盖、events_only 注意） |
+| `dev-notes/ch01.md` · `ch02.md` · `ch03.md` · `ch04.md` · `ch05.md` · `ch06.md` · `ch07.md` · `ch08.md` · `ch09.md` | 逐阶段开发留痕，翻车与返工都在里面，**排查问题先看它** |
 
 ## 常用命令
 
@@ -68,7 +72,7 @@ uv run uvicorn app.main:app --reload     # 起服务；聊天页在 http://local
 uv run python -m mcp_servers.logistics   # 物流 MCP Server（127.0.0.1:9101/mcp）
 uv run python -m mcp_servers.after_sales # 售后 MCP Server（127.0.0.1:9102/mcp）
 
-uv run pytest -q                         # 全部单测，642 个，不碰真实上游、不碰真库
+uv run pytest -q                         # 全部单测，741 个，不碰真实上游、不碰真库
 uv run pytest tests/test_db.py -q        # 单个文件
 uv run pytest 'tests/test_db.py::test_name' -q   # 单条用例
 
@@ -125,9 +129,22 @@ uv run python -m eval.run_ch08_eval --case ticket-cancel   # 取消 + 权限拒�
 uv run python -m eval.run_ch08_eval --case timeout-read    # 读工具超时重试（零上游）
 uv run python -m eval.run_ch08_eval --case timeout-write   # 写工具超时不重试（零上游）
 
+# ch09 可观测性与数据飞轮（前置：Langfuse 自部署见 deploy/langfuse.md；
+# sql/06_schema.sql 已跑；trace/cost/loop/feedback/eval-trend 需服务在 :8000）
+uv run python -m scripts.calibrate_evidence_confidence   # 阈值校准（无 CUDA 加 RERANK_DEVICE=cpu）
+uv run python -m scripts.cost_by_intent --days 7         # 按意图汇总 token 花销
+uv run python -m eval.run_eval_pipeline --manual         # 手动跑一轮评估落 eval_runs
+uv run python -m eval.run_ch09_eval --case flywheel
+uv run python -m eval.run_ch09_eval --case trace
+uv run python -m eval.run_ch09_eval --case cost-by-intent
+uv run python -m eval.run_ch09_eval --case loop          # 验收 2+3（会写知识库，可重复运行）
+uv run python -m eval.run_ch09_eval --case feedback      # 验收 4
+uv run python -m eval.run_ch09_eval --case eval-trend    # 验收 6（两轮真评估，较慢）
+
 # 完整验收前确保 Ollama 在跑（本机：D:\ollama-0.40.11\ollama.exe serve）
 # ch08 评估前置：两个 MCP Server 在跑 + MySQL 已跑 sql/05_schema.sql
-uv run python -m <任何脚本>                 # ⚠️ 一律用 -m，见下「三十七个坑」
+# ch09 评估前置：Langfuse 自部署 + sql/06_schema.sql + 服务在 :8000
+uv run python -m <任何脚本>                 # ⚠️ 一律用 -m，见下「四十四个坑」
 ```
 
 **建库灌数据**（库在 Docker @192.168.172.130，口令只在本机 `.env`）：
@@ -140,6 +157,7 @@ mysql -h 192.168.172.130 -u root -p --default-character-set=utf8mb4 < sql/04_sch
 mysql -h 192.168.172.130 -u root -p --default-character-set=utf8mb4 < sql/ch07-context.sql # ch07 summary 投影 + 锚点
 mysql -h 192.168.172.130 -u root -p --default-character-set=utf8mb4 < sql/ch07-layers.sql  # ch07 层锚点 + 分段摘要表
 mysql -h 192.168.172.130 -u root -p --default-character-set=utf8mb4 < sql/05_schema.sql  # ch08 tool_audit_logs 审计表
+mysql -h 192.168.172.130 -u root -p --default-character-set=utf8mb4 < sql/06_schema.sql  # ch09 review_queue/eval_runs + low_confidence 两列
 ```
 
 ## 硬约束
@@ -169,15 +187,16 @@ app/config.py        ← 配置唯一来源（pydantic-settings）
    ↓
 app/db.py            ← 全仓库唯一的建引擎处 + Base + get_session 依赖
    ↓
-app/models.py        ← 十张表的 ORM 映射（含 knowledge_chunks / qa_extraction_staging /
+app/models.py        ← 十二张表的 ORM 映射（含 knowledge_chunks / qa_extraction_staging /
                         low_confidence_questions / faith_cases / conversation_summaries /
-                        tool_audit_logs）
+                        tool_audit_logs / review_queue / eval_runs）
    ↓
 app/repositories/    ← 仓储层（conversations / messages / summaries / faq / tickets /
-                        knowledge / low_confidence / faith_cases / transcripts / audit）
+                        knowledge / low_confidence / faith_cases / transcripts / audit /
+                        review_queue / eval_runs）
    ↓
 app/rag/             ← 切块 / 嵌入 / Milvus / 构建 / 挖掘 / 查询理解 / 混合检索 /
-                        重排 / 证据闸门 / 引用 / 低置信度池 / 生命周期
+                        重排 / 证据闸门 / 引用 / 低置信度池 / 生命周期 / ch09 confidence
    ↓
 app/context/         ← ch07 上下文：tokens / budget / layers / assembly /
                         summary / observability
@@ -191,16 +210,23 @@ app/tools/           ← ch08 工具系统：spec / registry / builtins / catalo
 mock_data/           ← 纯 stdlib 确定性 mock（order / warranty / return_flow），app 与 MCP Server 共用
 mcp_servers/         ← 两个独立进程业务 MCP Server（logistics / after_sales，FastMCP，不 import app）
 app/write_queue.py   ← 响应开始后的写入队列（后台 worker 落库）
-app/llm.py           ← 模型工厂，把配置翻译成一个 ChatOpenAI（支持 model 覆盖）
+app/llm.py           ← 模型工厂，把配置翻译成一个 ChatOpenAI（支持 model 覆盖、stream_usage=True）
+app/tracing.py       ← ch09 Langfuse：client / CallbackHandler / turn_trace / trace_span / flush
+app/flywheel.py      ← ch09 飞轮流水线 + FlywheelWorker 后台轮询
+app/eval_scheduler.py ← ch09 评估定时器（先睡后跑）
 app/prompts/         ← Prompt 模板（customer_service / extraction / qa_mining / rag /
-                        intent / workflow / coreference / expansion / refund / summary）
+                        intent / workflow / coreference / expansion / refund / summary /
+                        flywheel）
 app/memory.py        ← 会话映射 + 消息行还原（裁剪在 app/context）
 app/schemas.py       ← 请求体与提取结果模型
    ↓
 app/routers/         ← chat.py（SSE 转发 + /api/chat/resume）/ extract.py /
-                        actions.py（建工单 / 退款）/ conversations.py（侧栏列表 / 历史）
+                        actions.py（建工单 / 退款）/ conversations.py（侧栏列表 / 历史）/
+                        feedback.py（👎 落池）/ review.py（审核队列 API）/
+                        eval_runs.py（评估趋势 API）
    ↓
-app/main.py          ← 只做装配：建 app、挂路由、异常处理器、静态页
+app/main.py          ← 只做装配：建 app、挂路由、异常处理器、静态页、/admin、
+                        lifespan 启停 flywheel worker / eval scheduler / flush tracing
 ```
 
 `knowledge/` 是切块前的 Markdown 原文，`scripts/` 是构建、挖掘与连通性入口。
@@ -627,6 +653,73 @@ current_user_msg_id`；`finalize_log` 不再瘦身。`done` 带 `conversation_id
 
 `register` / `mcp-logistics` / `mcp-after-sales` / `mcp-refresh` / `ticket-confirm` / `ticket-cancel` / `timeout-read` / `timeout-write`；前置：两个 MCP Server + MySQL（`sql/05_schema.sql`）+ 真上游；售后/退款类完整对话还需要 RAG。
 
+### ch09 · 可观测性与数据飞轮
+
+**49. Langfuse 可观测性** —— `app/tracing.py`、`app/agent/graph.py`、`app/agent/streaming.py`
+
+- 三项 `LANGFUSE_BASE_URL/PUBLIC_KEY/SECRET_KEY` 都非空才启用，否则全 no-op；client 显式传参
+  （pydantic-settings 不写 `os.environ`）。`build_graph` 编译后 `with_config({"callbacks": [handler]})`
+  挂一次 `CallbackHandler`。
+- `turn_trace` 在 `stream_turn`/`stream_resume` 外层 `propagate_attributes(user_id, session_id=str(conversation_id),
+  trace_name="chat_turn")` + 根 span `chat_turn`（input=用户消息，metadata 初始含 conversation_id/turn_id），
+  根 span 句柄 + metadata 存 ContextVar；`classify_intent` 写 `intent/intent_confidence`（成功与 fail-open 都写），
+  `confidence_gate` 写 `gate_status/evidence_confidence`，`confirm_ticket` 在 interrupt **之后**补写 state 的 intent；
+  `update_trace_metadata` 每次传完整 metadata 字典（SDK update 覆盖 key）。
+- `trace_span` 只在活跃 turn trace 内生效：`retrieval.retrieve` 包 `retrieve` span（input 查询/策略/top_k/category，
+  output Top 命中+answer 截 300 字）；`confidence_gate` 包 `evidence_confidence` 子 span（三信号+总分）；工具调用经
+  `tool.ainvoke` 自动成 TOOL span。所有 tracing 异常吞掉只 warning；`stream_usage=True` 让流式 generation 带 token usage；
+  探测到 `flush_tracing()` 在 lifespan 关停 engine.dispose 之前。
+
+**50. 按意图成本统计** —— `scripts/cost_by_intent.py`
+
+- Langfuse v4 events_only：读路径走 **Observations API v2**（`/api/public/v2/observations`，
+  `fields=core,basic,usage,metadata,trace_context`，cursor 翻页）；按 trace 归并根 span metadata.intent 与
+  GENERATION usageDetails/totalCost，按意图降序打印 traces/tokens/占比/cost/平均 tokens。
+- Metrics API v2 不支持按 metadata 分组且子 observation 不继承根 metadata，所以不走它。
+
+**51. 证据置信度闸** —— `app/rag/confidence.py`、`app/agent/nodes.py::confidence_gate`
+
+- `evidence_confidence = 0.5·top1 + 0.25·(min(有效证据数,3)/3) + 0.25·相对分差`（有效证据 = rerank≥top1×0.5；
+  分差=(top1−top2)/top1；无候选/top1≤0 全 0）。阈值 0.41 由 `scripts/calibrate_evidence_confidence` 在 ch04 评估集
+  40 题上校准（32/34 正例通过、6/6 负例拦截、Youden J=0.941）。
+- 知识类 `confidence_gate`：无 hits→`not_found`（池 `retrieved_chunks=[]`）；分数<阈值→`refused`（池带快照，
+  reason 含分数/阈值/三信号）；≥阈值→`ok`；退款 `refund_order+hits` 仍直接 ok；`retrieval_error`→error 不写池；
+  stage 带 `evidence_confidence`。不再调 LLM 自评（`AgentDeps.assess` 已删）；`app/rag/gate.py::assess_evidence`
+  保留给 `query_faq` 工具路径（`self_check` 入口）与评估脚本。
+
+**52. 三入口入池、召回快照与 👎** —— `app/rag/evidence.py::snapshot_hits`、`app/routers/feedback.py`
+
+- `retrieved_chunks` 三态：NULL=没走检索；`[]`=检索过但零命中；list=Top5 快照（`chunk_id/section_path/question/answer/score/rerank_score`，原文不截断）。
+- 三入口：`retrieval_low_conf`（知识类闸门 + query_faq 无命中）、`self_check`（query_faq 自评拒绝）、
+  `user_feedback`（`POST /api/feedback` rating=down）。
+- `ChatState.retrieval_snapshot`：`retrieve_knowledge`/`retrieve_policy` 写入；`query_faq` 经 `TurnArtifacts` 回带，
+  `run_react_loop` 所有 return 经 `_with_snapshot` 带进 state；`resolve_coreference` 每轮入口清空
+  `candidates/citations/retrieval_snapshot/retrieval_error` 防串轮。SSE `done` 带服务端 `turn_id`（resume 从检查点取原轮编号）。
+- 👎 接口：校验会话归属（404）；👍 不落池不读检查点；👎 读检查点，`state.turn_id == turn_id` 才用
+  `user_message` + `retrieval_snapshot`（对不上用请求 question 且快照 NULL；检查点异常降级仍落池）；
+  前端 👎 保存 `serverTurnId` 并 POST `/api/feedback`（失败静默、仍写 localStorage 台账与锁定）。
+
+**53. 飞轮流水线与审核写回** —— `app/flywheel.py`、`app/routers/review.py`、`app/rag/build.py::add_reviewed_chunk`
+
+- `FlywheelWorker` 每 `FLYWHEEL_POLL_INTERVAL_SECONDS` 扫 `matched_review_id IS NULL` 原话：标准化
+  （`GapNormalization`：标准问题 + 示例答案）→ 对待审 `review_queue` 查重（`GapDedupe`，非法 id 当新问题）→
+  `merge_and_link`（occurrence_count+1）/ `create_and_link`（新建缺口）同事务回写 `matched_review_id`；失败退避
+  `min(10·2^(n-1),300)` 秒。lifespan 启动并在关停最先停。
+- 审核 API：`GET /api/review/queue?status=`、`GET .../{id}`（带归并原话与快照）、`POST .../{id}/approve`
+  （`approved_answer` 必填、可改 `normalized_question`；仅待审可操作；`add_reviewed_chunk` 走 ch03 落库：
+  MySQL pending → 嵌入 → Milvus upsert → done，同 key 幂等、失败清新建 pending/保留复用 pending，失败返 502
+  审核状态仍待审）、`POST .../{id}/reject`。
+- `/admin` 管理页（`static/admin.html` 零依赖）：待审列表/详情/原话+快照/编辑通过驳回 + 评估趋势表（最新轮
+  对比上一轮 ▼/▲ 下滑标红 + 内联 SVG 迷你折线）。
+
+**54. 自动化评估流水线** —— `eval/run_eval_pipeline.py`、`app/eval_scheduler.py`、`app/routers/eval_runs.py`
+
+- `run_round("定时"|"手动")`：复用 ch04 评估集 40 题/plan 缓存/指标函数，只跑生产策略 `hybrid_rerank` 检索 +
+  生成段 Faithfulness（同 ch04 口径，拒答不计入均值；不写 faith_cases）；任一卷题失败整轮不写 `eval_runs`；
+  写六指标 `recall_at_1/3/5/10, mrr_at_10, faithfulness`。
+- `--manual` CLI；lifespan 里 `EvalScheduler` 先睡 `EVAL_SCHEDULE_INTERVAL_HOURS`（默认 24h）再跑 `定时`，
+  异常 warning 继续；`GET /api/eval/runs?limit=30`（1..100，升序旧→新）。
+
 ### 验收脚本各自验什么
 
 | 脚本 | 验什么 |
@@ -664,9 +757,18 @@ current_user_msg_id`；`finalize_log` 不再瘦身。`done` 带 `conversation_id
 | `eval.run_ch08_eval --case ticket-cancel` | 预览 → 取消 → `tickets` 不变、审计「权限拒绝」 |
 | `eval.run_ch08_eval --case timeout-read` | 只读工具超时重试 1 次；审计状态超时 / retries=1 / 耗时 > 0 |
 | `eval.run_ch08_eval --case timeout-write` | 写工具超时不重试；审计 retries=0 |
-| `uv run pytest -q` | 642 个单测，不打上游、不打真库 |
+| `scripts.calibrate_evidence_confidence` | 40 题真检索校准 `evidence_confidence` 阈值（0.41）与混淆矩阵 |
+| `scripts.cost_by_intent --days N` | Observations API v2 按根 span intent 汇总 token 花销 |
+| `eval.run_eval_pipeline --manual` | 一轮评估（hybrid_rerank 检索 + Faithfulness）写 `eval_runs` |
+| `eval.run_ch09_eval --case flywheel` | 8 条标准化 + 6 条判重标注样例真上游验证（14/14） |
+| `eval.run_ch09_eval --case trace` | 真 HTTP + Langfuse：根 metadata.intent/turn_id、图节点/retrieve span、generation token |
+| `eval.run_ch09_eval --case cost-by-intent` | 三种意图各一轮 → 脚本输出按意图 token 表 |
+| `eval.run_ch09_eval --case loop` | 验收 2+3：兜底 → 待审队列详情（原话+快照）→ 通过写库 → 再问答对 |
+| `eval.run_ch09_eval --case feedback` | 验收 4：👎 落池带快照 / 无检索轮 NULL → 流水线归并进待审队列 |
+| `eval.run_ch09_eval --case eval-trend` | 验收 6：两轮真评估落表 → 趋势 API 对比 |
+| `uv run pytest -q` | 741 个单测，不打上游、不打真库 |
 
-## 三十七个坑（都已踩过一次，别再踩）
+## 四十四个坑（都已踩过一次，别再踩）
 
 1. **`fastapi.sse` 的两种用法只有一种对。**
    必须用装饰器形式 `@router.post(..., response_class=EventSourceResponse)` + async generator
@@ -851,6 +953,51 @@ current_user_msg_id`；`finalize_log` 不再瘦身。`done` 带 `conversation_id
     测量与三个预算测试 + `run_ch07_eval --case budget`；更新断言时
     别漏 `test_config.py`、`test_context_observability.py`。
 
+38. **Langfuse v4 是 events_only 模式，旧 REST 读接口不可用。** `GET /api/public/traces`
+    会返回 "events_only mode" 提示；读 observation 走 `/api/public/v2/observations`
+    （`fields=core,basic,usage,metadata,trace_context`，cursor 翻页），自部署实例的 OpenAPI 在
+    `/api/openapi.yaml`。Metrics API v2 支持 `metadata` 过滤但**没有 metadata 分组维度**，且
+    子 observation 不继承根 span 后置 metadata——按意图统计 token 只能走 Observations API
+    本地按 trace 归并（`scripts/cost_by_intent.py`）。自部署端口/部署记录见 `deploy/langfuse.md`
+    （VM 上 Redis/ClickHouse/MinIO 端口与 realtimehub-redis、milvus 冲突已用 override 挪开）。
+
+39. **Langfuse 根 span 后置 metadata 必须传完整字典。** `update_trace_metadata` 每次都把合并后的
+    整个 metadata 传给根 span `.update(metadata=...)`（SDK 覆盖该 key）；v4 没有
+    `update_current_trace`，靠自建根 span `chat_turn` + `propagate_attributes(user_id/session_id/
+    trace_name)` 才能让 LangGraph 树正确嵌套并在 `classify_intent` 后置写 intent。
+    `trace_span` 只在活跃 turn trace 内生效（评估脚本检索不污染 Langfuse）；所有 tracing 函数
+    try/except 吞掉 SDK 异常只 warning。流式 token usage 需要 `ChatOpenAI(stream_usage=True)`
+    （真上游已验，trace 合计 4912 tokens）；不支持就停下问用户，别改估算。
+
+40. **`evidence_confidence` 阈值 0.41 是校准产物，不许拍脑袋改。** 公式权重固定
+    （0.5/0.25/0.25），阈值由 `scripts/calibrate_evidence_confidence` 在 ch04 评估集上按
+    Youden J 选（正例 32/34 过、A01/A02 被拦；负例 6/6 拦；J=0.941）；改信号/权重/评估集要重跑。
+    知识类闸门已不再调 LLM 自评（`AgentDeps.assess` 已删），`self_check` 入口只在
+    `query_faq` 工具路径 / ch04 `assess_evidence`；退款子流程 `refund_order+hits` 仍直接 ok。
+
+41. **落池 `retrieved_chunks` 三态与 👎 回捞。** NULL=没走检索、`[]`=检索过但零命中、
+    list=Top5 快照（原文不截断）。`done` 带服务端 `turn_id`（resume 从检查点取原轮编号）；
+    每轮入口 `resolve_coreference` 清空 `candidates/citations/retrieval_snapshot/retrieval_error`
+    防串轮；`query_faq` 的检索快照经 `TurnArtifacts.retrieval_snapshot` 回到 state（业务轮也
+    能回捞）。👎 检查点读失败只降级为快照 NULL 仍落池；`turn_id` 对不上用请求 question 且快照 NULL。
+
+42. **ch09 后台任务与关停顺序。** lifespan `finally`：停 flywheel worker → 停 eval scheduler →
+    写队列 drain → 摘要 drain → 关 RAG → 关检查点 → `flush_tracing()` → `engine.dispose()`。
+    conftest autouse 默认关闭 tracing / flywheel / eval scheduler（`_no_langfuse_tracing` /
+    `_no_ch09_background`）。飞轮失败冷却 `min(10·2^(n-1), 300)` 秒、模型幻觉 `matched_id`
+    当新问题；评估任一卷题失败整轮不写 `eval_runs`（半截趋势会误导）。
+
+43. **SQLite 测试库的索引名全局唯一。** 新 ORM 索引名用 `idx_review_queue_status` /
+    `idx_eval_runs_created_at` / `idx_lcq_matched_review_id`（MySQL DDL 里仍是
+    idx_review_status / idx_created_at / idx_matched_review_id）；与既有 `idx_created_at` 撞名会让
+    `Base.metadata.create_all` 在 SQLite 直接报错。
+
+44. **ch09 真实验收会改共享库/真上游。** `eval.run_ch09_eval --case loop` 会写审核队列与知识库，
+    所以随机挑一个 `review_queue` 里没出现过的冷门商品问「你们有卖 X 吗？」，审核时覆盖
+    `normalized_question=原问句`——否则同一问题通过后第二轮就不会再兜底。`cost-by-intent`
+    需轮询等 Langfuse ingest（旧 trace 会提前满足 token>0）；子进程输出在 Windows 可能混入
+    非 UTF-8 字节，`subprocess.run(..., encoding="utf-8", errors="replace")`。
+
 ## 测试约定
 
 - `pytest`，配置在 `pyproject.toml` 的 `[tool.pytest.ini_options]`，`testpaths = ["tests"]`。
@@ -868,6 +1015,10 @@ current_user_msg_id`；`finalize_log` 不再瘦身。`done` 带 `conversation_id
   `app.tools.audit.record_tool_audit` 与 `catalog.refresh` 换成 no-op
   （不连真库 / 不连 MCP 端口）；要测真实实现的用例分别加
   `@pytest.mark.real_tool_audit` / `@pytest.mark.real_catalog_refresh`。
+- ch09 新增三个 autouse 开关：`_no_langfuse_tracing`（清空三项 Langfuse 配置，单测不发 trace）、
+  `_no_ch09_background`（关 flywheel worker 与 eval scheduler，单测不启后台任务）；启用分支的用例
+  自行 monkeypatch 覆盖。前端管理页/👎 用 Node 最小 DOM 桩（`tests/dom/admin_check.mjs`、
+  `feedback_check.mjs`），Node 不在 PATH 时 skip。
 
 ## 已经定下来的设计决策（改之前先读理由）
 
@@ -960,6 +1111,14 @@ current_user_msg_id`；`finalize_log` 不再瘦身。`done` 带 `conversation_id
 | **MCP 结果翻人话放引擎** | 需求要求执行引擎统一格式化；Server 只给结构化数据 + 内部码 |
 | **`handle_tool_errors=False`** | 默认 True 会把 MCP 错误包成成功 ToolMessage，绕过重试/审计 |
 | **预算常量随工具体重新校准（2640 / 6104 / 4272 / 1831）** | 静态 schema 变了旧预留不再准确；演示数字是校准产物（用户 2026-12-09 拍板） |
+| **Langfuse 自部署 + 编译时挂回调 + 自建根 span `chat_turn`** | 数据不出自家服务器；实测只有自建根 span 才能让 `intent` 后置写进 trace 级 metadata 且 LangGraph 树嵌套正确 |
+| **按意图 token 走 Observations API v2 本地归并** | Metrics API v2 没有 metadata 分组维度，子 observation 也不继承根 metadata |
+| **`evidence_confidence` 确定性多信号闸（用户选 A）** | ch04 已证单看 top1 不可分；单分数可记录可比较；省掉知识类每问一次 LLM 自评；权重先验固定只校准阈值防小样本过拟合 |
+| **快照三态 + 👎 读 LangGraph 检查点（用户选 A）** | 零新表；`done` 带 `turn_id` 对齐当轮；区分「没走检索」NULL 与「检索无结果」`[]` |
+| **飞轮应用内后台轮询（用户选 A）** | 问完自动出现在待审队列；重启可续、失败退避重试、对话零延迟；模型非法 `matched_id` 当新问题防误合并 |
+| **审核通过复用 ch03 原语 `add_reviewed_chunk`** | 走同一条 pending→嵌入→Milvus→done 状态机；精确去重幂等、失败清新建 pending 留待审可重试 |
+| **评估只跑生产策略 `hybrid_rerank` + 应用内定时/CLI 手动（用户选 A）** | 控制时间与费用；与 ch04 报告口径可比；任一卷题失败整轮不写表防半截趋势 |
+| **管理页 `/admin` 无鉴权** | 沿用当前系统无登录、内部工具口径；本章不做鉴权 |
 
 ## 工作方式
 
