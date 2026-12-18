@@ -199,6 +199,7 @@ async def run_round(
 
 def main(argv: list[str] | None = None) -> int:
     sys.stdout.reconfigure(encoding="utf-8")
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
     parser = argparse.ArgumentParser(
         description="ch09 自动化评估流水线（手动跑一轮）"
     )

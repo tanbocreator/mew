@@ -24,8 +24,12 @@ from types import SimpleNamespace
 
 import httpx
 from langchain_core.messages import HumanMessage, SystemMessage
+from sqlalchemy import select
 
 from app.config import settings
+from app.db import async_session_factory, engine
+from app.models import LowConfidenceQuestion
+from app.prompts.customer_service import REFUSAL_REPLY
 from app.llm import get_chat_model
 from app.prompts.flywheel import (
     NORMALIZE_SYSTEM_PROMPT,
@@ -123,6 +127,18 @@ async def _wait_trace(session_id: int, timeout: float = 30.0) -> list[dict]:
         if asyncio.get_event_loop().time() >= deadline:
             return observations
         await asyncio.sleep(1.0)
+
+
+async def _pool_row(pool_id: int):
+    async with async_session_factory() as session:
+        return await session.get(LowConfidenceQuestion, pool_id)
+
+
+async def _review_items(client: httpx.AsyncClient) -> list[dict]:
+    resp = await client.get("/api/review/queue")
+    if resp.status_code != 200:
+        raise RuntimeError(f"review queue {resp.status_code}: {resp.text[:200]}")
+    return resp.json().get("items") or []
 
 
 async def case_flywheel() -> bool:
@@ -260,6 +276,7 @@ async def case_cost_by_intent() -> bool:
             capture_output=True,
             text=True,
             encoding="utf-8",
+            errors="replace",
         )
         output = proc.stdout + proc.stderr
         if proc.returncode == 0 and len(_intents_with_tokens(proc.stdout)) >= 2:
@@ -274,10 +291,248 @@ async def case_cost_by_intent() -> bool:
     return not FAILURES
 
 
+async def case_loop() -> bool:
+    """验收 2+3：知识库没有的问题 → 兜底 + 待审队列 + 审核通过 → 再问答对。"""
+    question = "支持用数字人民币支付吗？"
+    approved_answer = "支持，本店已开通数字人民币支付，可在结算页选择数字人民币钱包付款。"
+    marker = "数字人民币"
+    async with httpx.AsyncClient(base_url=BASE_URL, timeout=120.0) as client:
+        try:
+            resp = await client.get("/health")
+        except Exception as exc:  # noqa: BLE001
+            print(f"  无法连接 {BASE_URL}/health：{exc}")
+            return False
+        check("服务 /health 200", resp.status_code == 200)
+        before = await _review_items(client)
+        start_max = max((item["id"] for item in before), default=0)
+
+        reply, events, done = await _chat(
+            client, f"ch09-loop-{uuid.uuid4().hex}", question
+        )
+        check("兜底轮拿到 done", done is not None)
+        if done is None:
+            return False
+        print(f"  第一轮回复：{reply!r}")
+        check("拿到兜底话术", reply.strip() == REFUSAL_REPLY.strip())
+
+        gap = None
+        for attempt in range(30):
+            await asyncio.sleep(2.0)
+            items = await _review_items(client)
+            candidates = [
+                item
+                for item in items
+                if item["id"] > start_max
+                and any(
+                    kw in (item.get("normalized_question") or "")
+                    for kw in ("数字人民币", "支付")
+                )
+            ]
+            if candidates:
+                gap = max(candidates, key=lambda x: x["id"])
+                break
+        check("待审队列出现新标准化问题", gap is not None)
+        if gap is None:
+            return False
+        print(
+            f"  gap #{gap['id']} normalized={gap['normalized_question']!r} "
+            f"occurrence={gap['occurrence_count']}"
+        )
+
+        detail_resp = await client.get(f"/api/review/queue/{gap['id']}")
+        detail = detail_resp.json()
+        raw_rows = detail.get("raw_questions") or []
+        raw = next(
+            (r for r in raw_rows if marker in (r.get("raw_question") or "")),
+            None,
+        )
+        check("详情归并了用户原话", raw is not None)
+        if raw is not None:
+            check(
+                "原话来源为 retrieval_low_conf",
+                raw.get("source") == "retrieval_low_conf",
+            )
+            chunks = raw.get("retrieved_chunks")
+            check("原话记录为召回片段快照 list", isinstance(chunks, list))
+            print(f"  原话={raw.get('raw_question')!r} 快照条数={len(chunks) if isinstance(chunks, list) else chunks}")
+
+        approve_resp = await client.post(
+            f"/api/review/queue/{gap['id']}/approve",
+            json={"approved_answer": approved_answer},
+        )
+        check("审核通过 200", approve_resp.status_code == 200)
+        if approve_resp.status_code != 200:
+            print(f"  approve 失败：{approve_resp.text[:300]}")
+            return False
+        approved = approve_resp.json()
+        check("审核状态变通过且返回 chunk_id", approved.get("review_status") == "通过" and bool(approved.get("chunk_id")))
+        print(f"  approved chunk_id={approved.get('chunk_id')}")
+
+        reply2, events2, done2 = await _chat(
+            client, f"ch09-loop-{uuid.uuid4().hex}", question
+        )
+        check("再问拿到 done", done2 is not None)
+        print(f"  再问回复：{reply2!r}")
+        check("再问不再兜底", reply2.strip() != REFUSAL_REPLY.strip())
+        check("再问回答含核准答案要点（数字人民币）", marker in reply2)
+        citations = [data for name, data in events2 if name == "citations"]
+        check("再问带 citations 事件", bool(citations))
+        return not FAILURES
+
+
+async def case_feedback() -> bool:
+    """验收 4：👎 → 落池（带/不带召回快照）→ 流水线进待审队列。"""
+    async with httpx.AsyncClient(base_url=BASE_URL, timeout=120.0) as client:
+        try:
+            resp = await client.get("/health")
+        except Exception as exc:  # noqa: BLE001
+            print(f"  无法连接 {BASE_URL}/health：{exc}")
+            return False
+        check("服务 /health 200", resp.status_code == 200)
+
+        reply, _events, done = await _chat(
+            client, f"ch09-fb-{uuid.uuid4().hex}", "邮费怎么算？"
+        )
+        check("知识类轮拿到 done", done is not None)
+        if done is None:
+            return False
+        cid, turn_id = done["conversation_id"], done["turn_id"]
+        resp = await client.post(
+            "/api/feedback",
+            json={
+                "conversation_id": cid,
+                "user_id": "ch09-eval",
+                "turn_id": turn_id,
+                "rating": "down",
+                "question": "邮费怎么算？",
+            },
+        )
+        check("👎 接口 200", resp.status_code == 200)
+        if resp.status_code != 200:
+            print(f"  feedback 失败：{resp.text[:300]}")
+            return False
+        body = resp.json()
+        check("👎 recorded=True", body.get("recorded") is True and bool(body.get("pool_id")))
+        pool_id = body["pool_id"]
+        row = await _pool_row(pool_id)
+        check("池行 source=user_feedback", row is not None and row.source == "user_feedback")
+        if row is not None:
+            check("知识类轮 question 非空", bool((row.raw_question or "").strip()))
+            check(
+                "知识类轮回捞到召回快照 list",
+                isinstance(row.retrieved_chunks, list) and len(row.retrieved_chunks) > 0,
+            )
+            print(f"  池行 #{pool_id}: result={row.raw_question!r} 快照条数={len(row.retrieved_chunks or [])}")
+
+        reply2, _ev2, done2 = await _chat(
+            client, f"ch09-fb-{uuid.uuid4().hex}", "你好"
+        )
+        check("闲聊轮拿到 done", done2 is not None)
+        if done2 is None:
+            return False
+        resp2 = await client.post(
+            "/api/feedback",
+            json={
+                "conversation_id": done2["conversation_id"],
+                "user_id": "ch09-eval",
+                "turn_id": done2["turn_id"],
+                "rating": "down",
+                "question": "你好",
+            },
+        )
+        check("闲聊轮 👎 接口 200", resp2.status_code == 200)
+        pool2 = resp2.json().get("pool_id")
+        row2 = await _pool_row(pool2) if pool2 else None
+        check(
+            "无检索轮次 retrieved_chunks 为 NULL",
+            row2 is not None and row2.retrieved_chunks is None,
+        )
+
+        matched_id = None
+        for _ in range(30):
+            await asyncio.sleep(2.0)
+            row = await _pool_row(pool_id)
+            if row is not None and row.matched_review_id is not None:
+                matched_id = row.matched_review_id
+                break
+        check("飞轮流水线已归并（matched_review_id 非空）", matched_id is not None)
+        if matched_id is not None:
+            detail_resp = await client.get(f"/api/review/queue/{matched_id}")
+            detail = detail_resp.json()
+            raws = detail.get("raw_questions") or []
+            check(
+                "待审详情包含该 👎 原话",
+                any(r.get("id") == pool_id for r in raws),
+            )
+            print(
+                f"  归并到 gap #{matched_id} ({detail.get('normalized_question')!r})，"
+                f"归并原话 {len(raws)} 条"
+            )
+        await engine.dispose()
+        return not FAILURES
+
+
+async def case_eval_trend() -> bool:
+    """验收 6：真跑两轮评估 → eval_runs 趋势对比。"""
+    async with httpx.AsyncClient(base_url=BASE_URL, timeout=120.0) as client:
+        try:
+            resp = await client.get("/health")
+        except Exception as exc:  # noqa: BLE001
+            print(f"  无法连接 {BASE_URL}/health：{exc}")
+            return False
+        check("服务 /health 200", resp.status_code == 200)
+        before = (await client.get("/api/eval/runs?limit=100")).json()["runs"]
+        start_count = len(before)
+
+        for index in (1, 2):
+            print(f"  第 {index}/2 轮：运行 eval.run_eval_pipeline --manual（真上游，较慢）…")
+            proc = subprocess.run(
+                [sys.executable, "-m", "eval.run_eval_pipeline", "--manual"],
+                cwd=ROOT,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+            )
+            print(proc.stdout.strip())
+            if proc.returncode != 0:
+                print(proc.stderr.strip())
+            check(f"第 {index} 轮评估退出码 0", proc.returncode == 0)
+            if proc.returncode != 0:
+                return False
+
+        after = (await client.get("/api/eval/runs?limit=100")).json()["runs"]
+        check(f"eval_runs 至少新增两轮（{start_count} → {len(after)}）", len(after) >= start_count + 2)
+        last_two = after[-2:]
+        expected_keys = {
+            "recall_at_1", "recall_at_3", "recall_at_5",
+            "recall_at_10", "mrr_at_10", "faithfulness",
+        }
+        for run in last_two:
+            check(
+                f"run #{run['id']} 含六项指标且 triggered_by=手动",
+                set(run.get("metrics") or {}) == expected_keys
+                and run.get("triggered_by") == "手动",
+            )
+        if len(last_two) == 2:
+            prev, cur = last_two[0]["metrics"], last_two[1]["metrics"]
+            print("  趋势对比（上一轮 → 最新轮）：")
+            for key in sorted(expected_keys):
+                diff = cur[key] - prev[key]
+                arrow = "▼" if diff < 0 else ("▲" if diff > 0 else "—")
+                print(
+                    f"    {key:14} {prev[key]:.4f} → {cur[key]:.4f}  "
+                    f"{arrow} {diff:+.4f}"
+                )
+        return not FAILURES
+
+
 CASES = {
     "flywheel": case_flywheel,
     "trace": case_trace,
     "cost-by-intent": case_cost_by_intent,
+    "loop": case_loop,
+    "feedback": case_feedback,
+    "eval-trend": case_eval_trend,
 }
 
 
