@@ -1,12 +1,11 @@
 """低置信度问题池仓储（spec §6.2）。
 
-本章只写不读：`query_faq` 在检索无命中 / 重排过低 / 自评不足时把用户
-原话落进来，供 ch09 的数据飞轮归并。写函数自带 commit，与其余仓储
-「一个函数一个完整短事务」的规矩一致。
+`query_faq`（检索无命中 / 重排过低 / 自评不足）与 ch09 的 `POST /api/feedback`
+（👎，source=user_feedback）把用户原话落进来，供数据飞轮归并。写函数自带
+commit，与其余仓储「一个函数一个完整短事务」的规矩一致。
 
 `source` 在写任何一行之前校验：MySQL 的 ENUM 对未知值会截成空串或
-直接报错，两种失败都比一句 `ValueError` 难定位。`user_feedback` 是
-ch09 的入口，本章不接受。
+直接报错，两种失败都比一句 `ValueError` 难定位。
 """
 
 from sqlalchemy import func, select

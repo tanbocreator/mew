@@ -91,17 +91,31 @@ async def merge_and_link(
     *,
     gap_id: int,
     low_confidence_id: int,
-) -> None:
-    """查重命中：累加出现次数并把原话行指向该缺口；同一事务提交。"""
-    gap = await session.get(ReviewQueue, gap_id)
-    if gap is None:
-        raise ValueError(f"review_queue 行不存在：{gap_id}")
+) -> bool:
+    """查重命中：仅当目标仍为「待审」时累加出现次数并回写落点；同一事务提交。
+
+    返回是否真的合并了（目标在两次 LLM 调用间被审掉/驳回 → False，调用方新建缺口）。
+    """
+    result = await session.execute(
+        update(ReviewQueue)
+        .where(ReviewQueue.id == gap_id)
+        .where(ReviewQueue.review_status == "待审")
+        .values(
+            occurrence_count=ReviewQueue.occurrence_count + 1,
+            updated_at=func.now(),
+        )
+        .execution_options(synchronize_session="fetch")
+    )
+    if result.rowcount != 1:
+        await session.rollback()
+        return False
     raw = await session.get(LowConfidenceQuestion, low_confidence_id)
     if raw is None:
+        await session.rollback()
         raise ValueError(f"low_confidence_questions 行不存在：{low_confidence_id}")
-    gap.occurrence_count = (gap.occurrence_count or 0) + 1
     raw.matched_review_id = gap_id
     await session.commit()
+    return True
 
 
 async def mark_approved(

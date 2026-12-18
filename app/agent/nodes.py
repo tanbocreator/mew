@@ -112,6 +112,10 @@ class Nodes:
                 "resume_refund": True,
             }
             update.update(cleared)
+            if pending_intent:
+                update_trace_metadata(
+                    intent=pending_intent, intent_confidence=1.0
+                )
             if removed:
                 logger.warning(
                     "清理尾部不完整轮次：turn=%s removed=%s", turn, removed
@@ -482,6 +486,9 @@ class Nodes:
 
         retrieval_error = state.get("retrieval_error")
         if retrieval_error:
+            update_trace_metadata(
+                gate_status="error", evidence_confidence=None
+            )
             self._stage(
                 "confidence_gate",
                 turn=turn,
@@ -509,6 +516,9 @@ class Nodes:
             payload = _citation_payload(citations)
             if payload:
                 self._emit({"type": "citations", "items": payload})
+            update_trace_metadata(
+                gate_status="ok", evidence_confidence=None
+            )
             self._stage(
                 "confidence_gate",
                 turn=turn,
@@ -525,6 +535,9 @@ class Nodes:
 
         if not hits:
             reason = "hybrid_rerank 无命中"
+            update_trace_metadata(
+                gate_status="not_found", evidence_confidence=None
+            )
             await self._deps.record_low_confidence(
                 raw_question=question,
                 source="retrieval_low_conf",
@@ -565,7 +578,10 @@ class Nodes:
                     "threshold": conf.threshold,
                 }
             )
-        reason = describe_confidence(conf)
+        degraded = all(hit.rerank_score is None for hit in hits)
+        reason = (
+            "无精排分（重排降级）：" if degraded else ""
+        ) + describe_confidence(conf)
         gate_status = "refused" if conf.score < conf.threshold else "ok"
         update_trace_metadata(
             gate_status=gate_status, evidence_confidence=conf.score

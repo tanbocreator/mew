@@ -80,3 +80,9 @@ def test_describe_confidence_format():
 def test_describe_confidence_uses_ge_when_passing():
     c = compute_evidence_confidence([_hit(0.9)], threshold=0.5)
     assert ">= 阈值 0.500" in describe_confidence(c)
+
+
+def test_top1_below_epsilon_guard_scores_zero():
+    c = compute_evidence_confidence([_hit(1e-12)], threshold=0.5)
+    assert c.score == 0.0
+    assert c.margin == 0.0

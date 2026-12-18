@@ -190,3 +190,22 @@ async def test_mark_transitions_are_conditional_on_pending(sqlite_session_factor
     assert rejected is False
     assert row.review_status == "通过"
     assert row.approved_answer == "第一次"
+
+
+@pytest.mark.asyncio
+async def test_merge_and_link_refuses_non_pending_gap(sqlite_session_factory):
+    raw_id = await _add_raw(sqlite_session_factory, "原话")
+    async with sqlite_session_factory() as s:
+        gap_id = await create_gap(
+            s, normalized_question="已通过？", ai_suggested_answer="答"
+        )
+        await mark_approved(s, gap_id, approved_answer="答")
+        merged = await merge_and_link(
+            s, gap_id=gap_id, low_confidence_id=raw_id
+        )
+        row = await s.get(ReviewQueue, gap_id)
+        raw = await s.get(LowConfidenceQuestion, raw_id)
+
+    assert merged is False
+    assert row.occurrence_count == 1
+    assert raw.matched_review_id is None

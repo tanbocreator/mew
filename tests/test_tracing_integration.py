@@ -4,6 +4,7 @@ from contextlib import contextmanager
 from types import SimpleNamespace
 
 import pytest
+from langchain_core.messages import HumanMessage
 
 from app.agent.nodes import Nodes
 from app.agent.streaming import TurnInput, stream_resume, stream_turn
@@ -408,3 +409,53 @@ async def test_retrieve_multi_wraps_trace_span(monkeypatch):
     output = rec["handle"].updates[-1]["output"]
     assert output[0]["chunk_id"] == 1
     assert len(output[0]["answer"]) == 300
+
+
+@pytest.mark.asyncio
+async def test_gate_not_found_records_gate_status_metadata(monkeypatch):
+    calls = _install_metadata_and_span(monkeypatch)
+
+    async def record(**kwargs):
+        return True
+
+    nodes = Nodes(make_deps(record_low_confidence=record), emit=lambda e: None)
+    await nodes.confidence_gate(
+        {
+            "resolved_query": "有以旧换新吗",
+            "candidates": [],
+            "turn_id": "t",
+        }
+    )
+
+    assert calls["metadata"][-1] == {
+        "gate_status": "not_found",
+        "evidence_confidence": None,
+    }
+
+
+@pytest.mark.asyncio
+async def test_resume_branch_records_pending_intent_metadata(monkeypatch):
+    calls = _install_metadata_and_span(monkeypatch)
+
+    async def understand(question, history_ctx, *, selected_order_id=None):
+        from app.agent.understanding import QueryUnderstanding
+
+        return QueryUnderstanding("订单 1001 能退吗", [], selected_order_id, True)
+
+    nodes = Nodes(make_deps(understand_query=understand), emit=lambda e: None)
+    await nodes.resolve_coreference(
+        {
+            "turn_id": "t",
+            "user_message": "选好了",
+            "messages": [HumanMessage("选好了", id="h1")],
+            "awaiting_slot": "order_id",
+            "selected_order_id": "1001",
+            "pending_intent": "退款退货",
+            "pending_query": "我要退款",
+        }
+    )
+
+    assert calls["metadata"][-1] == {
+        "intent": "退款退货",
+        "intent_confidence": 1.0,
+    }

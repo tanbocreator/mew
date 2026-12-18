@@ -249,3 +249,44 @@ async def test_reject_race_returns_409(sqlite_session_factory, monkeypatch):
         with pytest.raises(HTTPException) as exc:
             await review.reject(gap_id, session=s)
     assert exc.value.status_code == 409
+
+
+@pytest.mark.asyncio
+async def test_list_queue_empty_status_means_all(sqlite_session_factory):
+    async with sqlite_session_factory() as s:
+        id1 = await _gap(s, "q1")
+        id2 = await _gap(s, "q2")
+        await mark_approved(s, id2, approved_answer="a2")
+
+    async with sqlite_session_factory() as s:
+        out = await review.list_queue(status="", session=s)
+    assert [item["id"] for item in out["items"]] == [id2, id1]
+
+
+@pytest.mark.asyncio
+async def test_review_db_error_mapped_to_503(sqlite_session_factory, monkeypatch):
+    from sqlalchemy.exc import SQLAlchemyError
+
+    async def boom(*args, **kwargs):
+        raise SQLAlchemyError("db down")
+
+    monkeypatch.setattr("app.routers.review.list_queue_rows", boom)
+    async with sqlite_session_factory() as s:
+        with pytest.raises(HTTPException) as exc:
+            await review.list_queue(status=None, session=s)
+    assert exc.value.status_code == 503
+
+    monkeypatch.setattr("app.routers.review.mark_approved", boom)
+    async with sqlite_session_factory() as s:
+        gap_id = await _gap(s)
+
+    async def ok_add(**kwargs):
+        return 1, "1"
+
+    monkeypatch.setattr("app.routers.review.add_reviewed_chunk", ok_add)
+    async with sqlite_session_factory() as s:
+        with pytest.raises(HTTPException) as exc2:
+            await review.approve(
+                gap_id, ReviewApproveRequest(approved_answer="答"), session=s
+            )
+    assert exc2.value.status_code == 503

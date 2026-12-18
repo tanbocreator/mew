@@ -13,9 +13,10 @@ logger = logging.getLogger(__name__)
 
 
 def _default_run_round() -> Callable[[str], Awaitable[Any]]:
-    from eval.run_eval_pipeline import run_round
-
     async def runner(triggered_by: str) -> Any:
+        # 延迟到真正跑一轮时再 import：eval/ 不可用时不拖垮整服务启动。
+        from eval.run_eval_pipeline import run_round
+
         return await run_round(triggered_by)
 
     return runner

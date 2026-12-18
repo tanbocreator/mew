@@ -41,3 +41,17 @@ async def test_list_runs_returns_ascending_and_validates_limit(
     assert [r["id"] for r in latest_two["runs"]] == ids[1:]
     assert exc0.value.status_code == 400
     assert exc101.value.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_list_runs_db_error_mapped_to_503(sqlite_session_factory, monkeypatch):
+    from sqlalchemy.exc import SQLAlchemyError
+
+    async def boom(*args, **kwargs):
+        raise SQLAlchemyError("db down")
+
+    monkeypatch.setattr("app.routers.eval_runs.list_eval_runs", boom)
+    async with sqlite_session_factory() as s:
+        with pytest.raises(HTTPException) as exc:
+            await eval_runs_router.list_runs(limit=10, session=s)
+    assert exc.value.status_code == 503

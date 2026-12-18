@@ -8,6 +8,7 @@
 import logging
 
 from fastapi import APIRouter, Depends, HTTPException
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db import get_session
@@ -50,9 +51,14 @@ async def list_queue(
     status: str | None = None,
     session: AsyncSession = Depends(get_session),
 ) -> dict:
-    if status is not None and status not in _VALID_STATUSES:
+    if status not in (None, "") and status not in _VALID_STATUSES:
         raise HTTPException(status_code=400, detail=f"非法状态：{status}")
-    rows = await list_queue_rows(session, status=status)
+    try:
+        rows = await list_queue_rows(session, status=status or None)
+    except SQLAlchemyError as exc:
+        raise HTTPException(
+            status_code=503, detail="数据库暂时不可用，请稍后重试"
+        ) from exc
     return {"items": [_gap_dict(row) for row in rows]}
 
 
@@ -61,10 +67,15 @@ async def queue_detail(
     gap_id: int,
     session: AsyncSession = Depends(get_session),
 ) -> dict:
-    gap = await get_gap(session, gap_id)
-    if gap is None:
-        raise HTTPException(status_code=404, detail="缺口不存在")
-    raw_rows = await list_merged_raw(session, gap_id)
+    try:
+        gap = await get_gap(session, gap_id)
+        if gap is None:
+            raise HTTPException(status_code=404, detail="缺口不存在")
+        raw_rows = await list_merged_raw(session, gap_id)
+    except SQLAlchemyError as exc:
+        raise HTTPException(
+            status_code=503, detail="数据库暂时不可用，请稍后重试"
+        ) from exc
     payload = _gap_dict(gap)
     payload["raw_questions"] = [
         {
@@ -96,7 +107,12 @@ async def approve(
             raise HTTPException(
                 status_code=400, detail="标准化问题不能为空且不超过 512 字"
             )
-    gap = await get_gap(session, gap_id)
+    try:
+        gap = await get_gap(session, gap_id)
+    except SQLAlchemyError as exc:
+        raise HTTPException(
+            status_code=503, detail="数据库暂时不可用，请稍后重试"
+        ) from exc
     if gap is None:
         raise HTTPException(status_code=404, detail="缺口不存在")
     if gap.review_status != "待审":
@@ -115,12 +131,17 @@ async def approve(
             status_code=502, detail="写入知识库失败，请稍后重试"
         ) from exc
 
-    updated = await mark_approved(
-        session,
-        gap_id,
-        approved_answer=answer,
-        normalized_question=override,
-    )
+    try:
+        updated = await mark_approved(
+            session,
+            gap_id,
+            approved_answer=answer,
+            normalized_question=override,
+        )
+    except SQLAlchemyError as exc:
+        raise HTTPException(
+            status_code=503, detail="数据库暂时不可用，请稍后重试"
+        ) from exc
     if not updated:
         raise HTTPException(
             status_code=409, detail="缺口状态已变化，不能通过"
@@ -138,14 +159,24 @@ async def reject(
     gap_id: int,
     session: AsyncSession = Depends(get_session),
 ) -> dict:
-    gap = await get_gap(session, gap_id)
+    try:
+        gap = await get_gap(session, gap_id)
+    except SQLAlchemyError as exc:
+        raise HTTPException(
+            status_code=503, detail="数据库暂时不可用，请稍后重试"
+        ) from exc
     if gap is None:
         raise HTTPException(status_code=404, detail="缺口不存在")
     if gap.review_status != "待审":
         raise HTTPException(
             status_code=409, detail=f"当前状态为「{gap.review_status}」，不能驳回"
         )
-    updated = await mark_rejected(session, gap_id)
+    try:
+        updated = await mark_rejected(session, gap_id)
+    except SQLAlchemyError as exc:
+        raise HTTPException(
+            status_code=503, detail="数据库暂时不可用，请稍后重试"
+        ) from exc
     if not updated:
         raise HTTPException(
             status_code=409, detail="缺口状态已变化，不能驳回"

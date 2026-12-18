@@ -239,3 +239,79 @@ async def test_batch_size_limits_rows(sqlite_session_factory):
             )
         )
     assert len(unmatched) == 1
+
+
+@pytest.mark.asyncio
+async def test_normalize_truncates_overlong_question_to_512(sqlite_session_factory):
+    await _add_raw(sqlite_session_factory)
+    long_question = "问" * 600
+    model = FakeStructuredModel(
+        [_norm(long_question, "答")]
+    )
+
+    await process_pending_once(
+        session_factory=sqlite_session_factory,
+        model_factory=lambda: model,
+    )
+
+    gaps = await _gaps(sqlite_session_factory)
+    assert len(gaps) == 1
+    assert len(gaps[0].normalized_question) == 512
+
+
+@pytest.mark.asyncio
+async def test_dedupe_to_non_pending_gap_falls_back_to_new_gap(
+    sqlite_session_factory, monkeypatch
+):
+    from app.repositories.review_queue import mark_approved
+
+    async with sqlite_session_factory() as s:
+        approved_id = await create_gap(
+            s, normalized_question="已通过的问题？", ai_suggested_answer="答"
+        )
+        await mark_approved(s, approved_id, approved_answer="答")
+    raw_id = await _add_raw(sqlite_session_factory, "新问题")
+    model = FakeStructuredModel([_norm("新问题？", "答")])
+
+    async def fake_find_duplicate(*args, **kwargs):
+        return approved_id
+
+    monkeypatch.setattr("app.flywheel.find_duplicate", fake_find_duplicate)
+
+    await process_pending_once(
+        session_factory=sqlite_session_factory,
+        model_factory=lambda: model,
+    )
+
+    gaps = await _gaps(sqlite_session_factory)
+    assert len(gaps) == 2
+    row = await _raw(sqlite_session_factory, raw_id)
+    assert row.matched_review_id != approved_id
+    assert row.matched_review_id is not None
+
+
+@pytest.mark.asyncio
+async def test_starvation_skips_cooled_head_and_reaches_later_row(
+    sqlite_session_factory,
+):
+    raw_ids = []
+    for index in range(16):
+        raw_ids.append(await _add_raw(sqlite_session_factory, f"问题{index}"))
+    cooldowns = {
+        rid: (1, 1000.0) for rid in raw_ids[:15]
+    }
+    model = FakeStructuredModel([_norm("最后的问题？", "答")])
+
+    processed = await process_pending_once(
+        session_factory=sqlite_session_factory,
+        model_factory=lambda: model,
+        batch_size=1,
+        cooldowns=cooldowns,
+        now=lambda: 100.0,
+    )
+
+    assert processed == 1
+    last = await _raw(sqlite_session_factory, raw_ids[15])
+    assert last.matched_review_id is not None
+    first = await _raw(sqlite_session_factory, raw_ids[0])
+    assert first.matched_review_id is None

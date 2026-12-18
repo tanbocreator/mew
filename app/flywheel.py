@@ -63,6 +63,9 @@ async def normalize_question(
     answer = (getattr(result, "suggested_answer", "") or "").strip()
     if not question or not answer:
         raise ValueError("标准化输出为空")
+    if len(question) > 512:
+        logger.warning("标准化问题超过 512 字，已截断")
+        question = question[:512].rstrip()
     return GapNormalization(normalized_question=question, suggested_answer=answer)
 
 
@@ -144,13 +147,14 @@ async def process_row(
     )
 
     async with session_factory() as session:
+        merged = False
         if duplicate_id is not None:
-            await merge_and_link(
+            merged = await merge_and_link(
                 session,
                 gap_id=duplicate_id,
                 low_confidence_id=row_id,
             )
-        else:
+        if not merged:
             await create_and_link(
                 session,
                 normalized_question=normalization.normalized_question,
@@ -174,24 +178,30 @@ async def process_pending_once(
         cooldowns = {}
     current = now()
 
-    async with session_factory() as session:
-        rows = list(
-            await session.scalars(
-                select(LowConfidenceQuestion)
-                .where(LowConfidenceQuestion.matched_review_id.is_(None))
-                .order_by(LowConfidenceQuestion.id)
-                .limit(max(batch_size * 3, batch_size))
-            )
-        )
-
     selected_ids: list[int] = []
-    for row in rows:
-        entry = cooldowns.get(row.id)
-        if entry is not None and entry[1] > current:
-            continue
-        selected_ids.append(row.id)
-        if len(selected_ids) >= batch_size:
+    last_id = 0
+    page_size = max(100, batch_size * 3)
+    while len(selected_ids) < batch_size:
+        async with session_factory() as session:
+            page = list(
+                await session.scalars(
+                    select(LowConfidenceQuestion.id)
+                    .where(LowConfidenceQuestion.matched_review_id.is_(None))
+                    .where(LowConfidenceQuestion.id > last_id)
+                    .order_by(LowConfidenceQuestion.id)
+                    .limit(page_size)
+                )
+            )
+        if not page:
             break
+        for row_id in page:
+            last_id = row_id
+            entry = cooldowns.get(row_id)
+            if entry is not None and entry[1] > current:
+                continue
+            selected_ids.append(row_id)
+            if len(selected_ids) >= batch_size:
+                break
 
     processed = 0
     for row_id in selected_ids:
@@ -219,6 +229,8 @@ async def process_pending_once(
         if ok:
             cooldowns.pop(row_id, None)
             processed += 1
+        else:
+            cooldowns.pop(row_id, None)
     return processed
 
 

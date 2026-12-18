@@ -60,7 +60,7 @@ def compute_evidence_confidence(
         return _zero(cut)
 
     top1 = float(scores[0])
-    if top1 <= 0:
+    if top1 <= 1e-9:
         return _zero(cut)
     top2 = float(scores[1]) if len(scores) >= 2 else 0.0
 

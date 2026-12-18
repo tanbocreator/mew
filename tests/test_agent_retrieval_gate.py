@@ -284,3 +284,27 @@ async def test_retrieve_policy_also_records_snapshot():
     assert update["retrieval_error"] is None
     assert update["retrieval_snapshot"][0]["chunk_id"] == 1
     assert update["retrieval_snapshot"][0]["answer"] == "满 99 包邮"
+
+
+@pytest.mark.asyncio
+async def test_gate_rerank_degraded_reason_mentions_no_scores(monkeypatch):
+    monkeypatch.setattr(settings, "evidence_confidence_threshold", 0.41)
+    recorded: list[dict] = []
+
+    async def record(**kwargs):
+        recorded.append(kwargs)
+
+    nodes, _ = _nodes(record_low_confidence=record)
+    degraded = _chunk(rerank_score=None)
+
+    update = await nodes.confidence_gate(
+        {
+            "resolved_query": "邮费是多少",
+            "candidates": [asdict(degraded)],
+            "turn_id": "t",
+        }
+    )
+
+    assert update["gate_status"] == "refused"
+    assert "无精排分（重排降级）" in update["gate_reason"]
+    assert "无精排分（重排降级）" in recorded[0]["reason"]

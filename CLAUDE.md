@@ -766,7 +766,7 @@ current_user_msg_id`；`finalize_log` 不再瘦身。`done` 带 `conversation_id
 | `eval.run_ch09_eval --case loop` | 验收 2+3：兜底 → 待审队列详情（原话+快照）→ 通过写库 → 再问答对 |
 | `eval.run_ch09_eval --case feedback` | 验收 4：👎 落池带快照 / 无检索轮 NULL → 流水线归并进待审队列 |
 | `eval.run_ch09_eval --case eval-trend` | 验收 6：两轮真评估落表 → 趋势 API 对比 |
-| `uv run pytest -q` | 749 个单测，不打上游、不打真库 |
+| `uv run pytest -q` | 761 个单测，不打上游、不打真库 |
 
 ## 四十四个坑（都已踩过一次，别再踩）
 

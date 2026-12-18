@@ -1,6 +1,7 @@
 """评估定时器：先睡后跑、异常继续、stop 幂等。"""
 
 import asyncio
+import sys
 
 import pytest
 
@@ -53,3 +54,9 @@ async def test_scheduler_survives_round_exception():
         assert scheduler._task is not None and not scheduler._task.done()
     finally:
         await scheduler.stop()
+
+
+def test_scheduler_init_does_not_import_eval_pipeline(monkeypatch):
+    monkeypatch.setitem(sys.modules, "eval.run_eval_pipeline", None)
+    scheduler = EvalScheduler(interval_hours=24)
+    assert scheduler._run_round is not None

@@ -1,6 +1,7 @@
 """`GET /api/eval/runs`：评估趋势读接口（按时间升序旧→新）。"""
 
 from fastapi import APIRouter, Depends, HTTPException
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db import get_session
@@ -16,7 +17,12 @@ async def list_runs(
 ) -> dict:
     if not (1 <= limit <= 100):
         raise HTTPException(status_code=400, detail="limit 必须在 1..100 之间")
-    rows = await list_eval_runs(session, limit=limit)
+    try:
+        rows = await list_eval_runs(session, limit=limit)
+    except SQLAlchemyError as exc:
+        raise HTTPException(
+            status_code=503, detail="数据库暂时不可用，请稍后重试"
+        ) from exc
     return {
         "runs": [
             {
