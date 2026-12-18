@@ -173,3 +173,38 @@ async def test_triggered_by_passed_through(sqlite_session_factory):
     rows = await _rows(sqlite_session_factory)
     assert rows[0].id == result.run_id
     assert rows[0].triggered_by == "定时"
+
+
+@pytest.mark.asyncio
+async def test_rerank_degraded_hits_fail_round_without_writing(
+    sqlite_session_factory,
+):
+    degraded = RetrievedChunk(
+        chunk_id=1,
+        score=0.9,
+        rerank_score=None,
+        category="cat",
+        questions="q",
+        answer="满 99 包邮",
+        section_path="cat > sec",
+        content_type="faq",
+        is_key_clause=False,
+    )
+
+    async def fake_retrieve(query, **kwargs):
+        return [degraded]
+
+    async def fake_faith(item, hits):
+        return 1.0
+
+    with pytest.raises(EvalRoundError) as exc:
+        await run_round(
+            "手动",
+            session_factory=sqlite_session_factory,
+            items=[_item("T1")],
+            plans=_plans(),
+            retrieve_fn=fake_retrieve,
+            faithfulness_fn=fake_faith,
+        )
+    assert "重排降级" in str(exc.value)
+    assert await _rows(sqlite_session_factory) == []

@@ -195,3 +195,57 @@ async def test_reject_flow(sqlite_session_factory):
     assert row.review_status == "驳回"
     assert exc_409.value.status_code == 409
     assert exc_404.value.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_approve_race_returns_409_and_does_not_overwrite(
+    sqlite_session_factory, monkeypatch
+):
+    """点通过期间若缺口已被别人改成非待审，条件更新失败 → 409 且不覆盖答案。"""
+    from app.repositories.review_queue import mark_approved
+
+    async with sqlite_session_factory() as s:
+        gap_id = await _gap(s)
+
+    async def racing_add(**kwargs):
+        async with sqlite_session_factory() as other:
+            assert await mark_approved(other, gap_id, approved_answer="别人的答案")
+        return 77, "77"
+
+    monkeypatch.setattr("app.routers.review.add_reviewed_chunk", racing_add)
+
+    async with sqlite_session_factory() as s:
+        with pytest.raises(HTTPException) as exc:
+            await review.approve(
+                gap_id,
+                ReviewApproveRequest(approved_answer="我的答案"),
+                session=s,
+            )
+        s.expire_all()
+        row = await s.get(ReviewQueue, gap_id)
+
+    assert exc.value.status_code == 409
+    assert row.review_status == "通过"
+    assert row.approved_answer == "别人的答案"
+
+
+@pytest.mark.asyncio
+async def test_reject_race_returns_409(sqlite_session_factory, monkeypatch):
+    from app.repositories.review_queue import mark_approved
+
+    async with sqlite_session_factory() as s:
+        gap_id = await _gap(s)
+
+    real_reject = review.mark_rejected
+
+    async def racing_reject(session, gid):
+        async with sqlite_session_factory() as other:
+            assert await mark_approved(other, gid, approved_answer="并发通过")
+        return await real_reject(session, gid)
+
+    monkeypatch.setattr(review, "mark_rejected", racing_reject)
+
+    async with sqlite_session_factory() as s:
+        with pytest.raises(HTTPException) as exc:
+            await review.reject(gap_id, session=s)
+    assert exc.value.status_code == 409

@@ -177,3 +177,47 @@ async def test_upsert_failure_keeps_reused_pending(sqlite_session_factory):
     assert len(rows) == 1
     assert rows[0].id == pending_id
     assert rows[0].vectorize_status == "pending"
+
+
+@pytest.mark.asyncio
+async def test_mark_failure_after_upsert_keeps_new_pending(
+    sqlite_session_factory, monkeypatch
+):
+    """upsert 已成功但 mark_vectorized 失败：不能删 pending（否则 Milvus 留孤儿向量）。"""
+    async def boom(session, items):
+        raise RuntimeError("mark 写库失败")
+
+    monkeypatch.setattr("app.rag.build.mark_vectorized", boom)
+
+    with pytest.raises(RuntimeError, match="mark 写库失败"):
+        await add_reviewed_chunk(
+            question="问题？",
+            answer="答案",
+            session_factory=sqlite_session_factory,
+            embedder=FakeEmbedder(),
+            store=FakeStore(),
+        )
+
+    rows = await _chunks(sqlite_session_factory)
+    assert len(rows) == 1
+    assert rows[0].vectorize_status == "pending"
+
+
+@pytest.mark.asyncio
+async def test_embedder_init_failure_creates_no_pending_row(
+    sqlite_session_factory, monkeypatch
+):
+    def broken_embedder():
+        raise RuntimeError("嵌入服务未配置")
+
+    monkeypatch.setattr("app.rag.build.get_embedder", broken_embedder)
+
+    with pytest.raises(RuntimeError, match="嵌入服务未配置"):
+        await add_reviewed_chunk(
+            question="问题？",
+            answer="答案",
+            session_factory=sqlite_session_factory,
+            store=FakeStore(),
+        )
+
+    assert await _chunks(sqlite_session_factory) == []

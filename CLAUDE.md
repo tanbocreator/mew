@@ -72,7 +72,7 @@ uv run uvicorn app.main:app --reload     # 起服务；聊天页在 http://local
 uv run python -m mcp_servers.logistics   # 物流 MCP Server（127.0.0.1:9101/mcp）
 uv run python -m mcp_servers.after_sales # 售后 MCP Server（127.0.0.1:9102/mcp）
 
-uv run pytest -q                         # 全部单测，741 个，不碰真实上游、不碰真库
+uv run pytest -q                         # 全部单测，749 个，不碰真实上游、不碰真库
 uv run pytest tests/test_db.py -q        # 单个文件
 uv run pytest 'tests/test_db.py::test_name' -q   # 单条用例
 
@@ -766,7 +766,7 @@ current_user_msg_id`；`finalize_log` 不再瘦身。`done` 带 `conversation_id
 | `eval.run_ch09_eval --case loop` | 验收 2+3：兜底 → 待审队列详情（原话+快照）→ 通过写库 → 再问答对 |
 | `eval.run_ch09_eval --case feedback` | 验收 4：👎 落池带快照 / 无检索轮 NULL → 流水线归并进待审队列 |
 | `eval.run_ch09_eval --case eval-trend` | 验收 6：两轮真评估落表 → 趋势 API 对比 |
-| `uv run pytest -q` | 741 个单测，不打上游、不打真库 |
+| `uv run pytest -q` | 749 个单测，不打上游、不打真库 |
 
 ## 四十四个坑（都已踩过一次，别再踩）
 

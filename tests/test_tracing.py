@@ -207,3 +207,22 @@ def test_flush_tracing_calls_client(monkeypatch):
 
     flush_tracing()
     assert fake.flushed is True
+
+
+def test_get_handler_binds_explicit_client_before_handler_creation(monkeypatch):
+    """真实 SDK 路径：settings 有 key 但 os.environ 没有时，handler 必须绑到显式配置的 client。"""
+    monkeypatch.setattr(settings, "langfuse_base_url", "http://127.0.0.1:9")
+    monkeypatch.setattr(settings, "langfuse_public_key", "pk-lf-explicit")
+    monkeypatch.setattr(settings, "langfuse_secret_key", "sk-lf-explicit")
+    monkeypatch.setattr("app.tracing._client", None)
+
+    from app.tracing import _get_client
+
+    handler = get_langfuse_handler()
+
+    assert handler is not None
+    client = _get_client()
+    # SDK get_client() 会从已登记实例派生一个同资源的新对象，不要求同一实例，
+    # 但必须共享真实 resources（修复前这里是 None -> NoOpTracer）。
+    assert client._resources is not None
+    assert handler._langfuse_client._resources is client._resources

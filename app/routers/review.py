@@ -115,12 +115,16 @@ async def approve(
             status_code=502, detail="写入知识库失败，请稍后重试"
         ) from exc
 
-    await mark_approved(
+    updated = await mark_approved(
         session,
         gap_id,
         approved_answer=answer,
         normalized_question=override,
     )
+    if not updated:
+        raise HTTPException(
+            status_code=409, detail="缺口状态已变化，不能通过"
+        )
     return {
         "id": gap_id,
         "review_status": "通过",
@@ -141,5 +145,9 @@ async def reject(
         raise HTTPException(
             status_code=409, detail=f"当前状态为「{gap.review_status}」，不能驳回"
         )
-    await mark_rejected(session, gap_id)
+    updated = await mark_rejected(session, gap_id)
+    if not updated:
+        raise HTTPException(
+            status_code=409, detail="缺口状态已变化，不能驳回"
+        )
     return {"id": gap_id, "review_status": "驳回"}

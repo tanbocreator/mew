@@ -67,6 +67,10 @@ def get_langfuse_handler() -> Any | None:
     if not tracing_enabled():
         return None
     try:
+        # 必须先登记显式 key 的 client：CallbackHandler.__init__ 会调 SDK 的
+        # get_client()，若无实例它会按 os.environ 造一个无配置客户端（pydantic
+        # 读的 .env 不写进 os.environ），导致节点/LLM/token span 静默丢失。
+        _get_client()
         return _make_handler()
     except Exception as exc:  # noqa: BLE001 - tracing 初始化失败不阻断对话
         logger.warning("Langfuse CallbackHandler 初始化失败：%s", exc)

@@ -293,55 +293,68 @@ async def retrieve_multi(
             reranker=reranker,
         )
 
-    embedder = embedder or get_embedder()
-    store = store or get_vector_store()
-    expr = _category_expr(category)
+    with trace_span(
+        "retrieve",
+        input={
+            "queries": list(cleaned),
+            "strategy": Strategy.HYBRID_RERANK.value,
+            "top_k": top_k,
+            "category": category,
+        },
+    ) as span:
+        embedder = embedder or get_embedder()
+        store = store or get_vector_store()
+        expr = _category_expr(category)
 
-    async def _search_once(query: str) -> list[VectorHit]:
-        vector = await embedder.embed_query(query)
-        bm25_text = _bm25_query(plan) if query == plan.canonical else query
-        return await store.hybrid_search(
-            vector,
-            bm25_text,
-            limit=settings.rag_fusion_top_k,
-            rrf_k=settings.rag_rrf_k,
-            expr=expr,
-        )
-
-    results = await asyncio.gather(
-        *(_search_once(query) for query in cleaned),
-        return_exceptions=True,
-    )
-
-    lists: list[tuple[str, Sequence[VectorHit]]] = []
-    first_error: BaseException | None = None
-    for query, result in zip(cleaned, results):
-        if isinstance(result, BaseException):
-            logger.warning("多查询检索中「%s」失败，跳过：%s", query, result)
-            if first_error is None:
-                first_error = result
-            continue
-        lists.append((query, result))
-
-    if not lists:
-        if first_error is not None:
-            raise first_error
-        return []
-
-    scores: dict[int, float] = {}
-    for _query, raw_hits in lists:
-        for rank, hit in enumerate(raw_hits):
-            scores[hit.id] = scores.get(hit.id, 0.0) + 1.0 / (
-                settings.rag_rrf_k + rank + 1
+        async def _search_once(query: str) -> list[VectorHit]:
+            vector = await embedder.embed_query(query)
+            bm25_text = _bm25_query(plan) if query == plan.canonical else query
+            return await store.hybrid_search(
+                vector,
+                bm25_text,
+                limit=settings.rag_fusion_top_k,
+                rrf_k=settings.rag_rrf_k,
+                expr=expr,
             )
 
-    if not scores:
-        return []
+        results = await asyncio.gather(
+            *(_search_once(query) for query in cleaned),
+            return_exceptions=True,
+        )
 
-    ordered = sorted(scores.items(), key=lambda item: (-item[1], item[0]))
-    merged = [VectorHit(chunk_id, score) for chunk_id, score in ordered]
-    hits = await _backfill(
-        merged, session_factory or async_session_factory
-    )
-    limit = settings.rag_rerank_top_n if top_k is None else top_k
-    return await _rerank(plan.canonical, hits, limit, reranker)
+        lists: list[tuple[str, Sequence[VectorHit]]] = []
+        first_error: BaseException | None = None
+        for query, result in zip(cleaned, results):
+            if isinstance(result, BaseException):
+                logger.warning("多查询检索中「%s」失败，跳过：%s", query, result)
+                if first_error is None:
+                    first_error = result
+                continue
+            lists.append((query, result))
+
+        if not lists:
+            if first_error is not None:
+                raise first_error
+            span.update(output=[])
+            return []
+
+        scores: dict[int, float] = {}
+        for _query, raw_hits in lists:
+            for rank, hit in enumerate(raw_hits):
+                scores[hit.id] = scores.get(hit.id, 0.0) + 1.0 / (
+                    settings.rag_rrf_k + rank + 1
+                )
+
+        if not scores:
+            span.update(output=[])
+            return []
+
+        ordered = sorted(scores.items(), key=lambda item: (-item[1], item[0]))
+        merged = [VectorHit(chunk_id, score) for chunk_id, score in ordered]
+        hits = await _backfill(
+            merged, session_factory or async_session_factory
+        )
+        limit = settings.rag_rerank_top_n if top_k is None else top_k
+        result = await _rerank(plan.canonical, hits, limit, reranker)
+        span.update(output=_trace_hits(result))
+        return result

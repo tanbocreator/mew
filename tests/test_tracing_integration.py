@@ -350,3 +350,61 @@ async def test_stream_resume_wraps_turn_trace(monkeypatch):
     ]
     done = [data for name, data in events if name == "done"][0]
     assert done["turn_id"] == "T-orig"
+
+
+@pytest.mark.asyncio
+async def test_retrieve_multi_wraps_trace_span(monkeypatch):
+    from app.rag import retrieval
+    from app.rag.query_understanding import QueryPlan
+    from app.rag.retrieval import retrieve_multi
+    from app.rag.vector_store import VectorHit
+
+    captured = []
+
+    def capture_span(name, input=None, *, metadata=None):
+        @contextmanager
+        def cm():
+            handle = RecordingSpanHandle([], name, {"input": input})
+            captured.append({"name": name, "input": input, "handle": handle})
+            yield handle
+
+        return cm()
+
+    monkeypatch.setattr("app.rag.retrieval.trace_span", capture_span)
+
+    class FakeEmbedder:
+        async def embed_query(self, text):
+            return [0.1, 0.2]
+
+    class FakeStore:
+        async def hybrid_search(self, vector, bm25_text, **kwargs):
+            return [VectorHit(id=1, score=0.9)]
+
+    async def fake_backfill(raw_hits, session_factory):
+        return [_chunk(1, answer="答" * 400)]
+
+    async def fake_rerank(query, hits, limit, reranker):
+        return list(hits[:limit])
+
+    monkeypatch.setattr("app.rag.retrieval._backfill", fake_backfill)
+    monkeypatch.setattr("app.rag.retrieval._rerank", fake_rerank)
+
+    out = await retrieve_multi(
+        ["q1", "q2"],
+        plan=QueryPlan("q1", []),
+        top_k=5,
+        category="配送与运费",
+        embedder=FakeEmbedder(),
+        store=FakeStore(),
+    )
+
+    assert [h.chunk_id for h in out] == [1]
+    rec = captured[0]
+    assert rec["name"] == "retrieve"
+    assert rec["input"]["queries"] == ["q1", "q2"]
+    assert rec["input"]["strategy"] == "hybrid_rerank"
+    assert rec["input"]["top_k"] == 5
+    assert rec["input"]["category"] == "配送与运费"
+    output = rec["handle"].updates[-1]["output"]
+    assert output[0]["chunk_id"] == 1
+    assert len(output[0]["answer"]) == 300

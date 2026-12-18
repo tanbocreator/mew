@@ -172,3 +172,21 @@ async def test_increment_occurrence_only_touches_count(sqlite_session_factory):
         await increment_occurrence(s, gap_id)
         gap = await s.get(ReviewQueue, gap_id)
         assert gap.occurrence_count == 2
+
+
+@pytest.mark.asyncio
+async def test_mark_transitions_are_conditional_on_pending(sqlite_session_factory):
+    async with sqlite_session_factory() as s:
+        gap_id = await create_gap(
+            s, normalized_question="q", ai_suggested_answer="a"
+        )
+        first = await mark_approved(s, gap_id, approved_answer="第一次")
+        second = await mark_approved(s, gap_id, approved_answer="第二次")
+        rejected = await mark_rejected(s, gap_id)
+        row = await s.get(ReviewQueue, gap_id)
+
+    assert first is True
+    assert second is False
+    assert rejected is False
+    assert row.review_status == "通过"
+    assert row.approved_answer == "第一次"

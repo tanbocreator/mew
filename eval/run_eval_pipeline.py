@@ -62,6 +62,8 @@ async def _faithfulness_for_item(
 ) -> float | None:
     """ch04 生成口径的单题 Faithfulness；闸门拒答返回 None（不计入均值）。"""
     query = item["query"]
+    if hits and all(hit.rerank_score is None for hit in hits):
+        raise RuntimeError("hybrid_rerank 重排降级：结果没有重排分")
     model = get_chat_model()
     decision = await assess_evidence(query, hits, model=model)
     if decision.status != "ok":
@@ -132,6 +134,10 @@ async def run_round(
             )
             hits_by_item.append((item, []))
             continue
+        if hits and all(hit.rerank_score is None for hit in hits):
+            failures.append(
+                f"{item.get('id')} hybrid_rerank 重排降级：结果没有重排分"
+            )
         hits_by_item.append((item, hits))
     if failures:
         raise EvalRoundError(failures)

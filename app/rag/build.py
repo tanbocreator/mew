@@ -306,9 +306,11 @@ async def add_reviewed_chunk(
     """审核通过的 FAQ 走 ch03 落库流程：MySQL pending → 嵌入 → Milvus → done。
 
     按 `(category, questions, answer)` 精确去重：已 done 直接返回（幂等）；
-    已有 pending 复用它继续向量化；否则新插 pending。嵌入/upsert 失败时：
-    本次新建的 pending 行删掉后重抛（不留半截垃圾），复用的旧 pending 保留
-    给 `build_knowledge --vectorize-only` 续做。返回 `(chunk_id, vector_id)`。
+    已有 pending 复用它继续向量化；否则新插 pending。embedder/store 在插入
+    pending 之前获取（初始化失败不留垃圾行）。upsert 之前失败：本次新建的
+    pending 行删掉后重抛；upsert 成功之后（mark_vectorized 失败）：保留 pending
+    行不删（否则 Milvus 留下指向不存在 chunk 的孤儿向量），重试/`--vectorize-only`
+    幂等补齐。返回 `(chunk_id, vector_id)`。
     """
     factory = session_factory or async_session_factory
     category = REVIEW_CATEGORY
@@ -320,6 +322,10 @@ async def add_reviewed_chunk(
         )
     if existing is not None and existing[2] == "done":
         return existing[0], existing[1] or str(existing[0])
+
+    embedder = embedder or get_embedder()
+    store = store or get_vector_store()
+
     if existing is not None:
         row_id = existing[0]
     else:
@@ -336,9 +342,8 @@ async def add_reviewed_chunk(
         row_id = ids[0]
         created_new = True
 
-    embedder = embedder or get_embedder()
-    store = store or get_vector_store()
     text = vector_text(category, question, answer)
+    upserted = False
     try:
         await store.ensure_collection()
         vectors = await embedder.embed_documents([text])
@@ -353,10 +358,11 @@ async def add_reviewed_chunk(
                 )
             ]
         )
+        upserted = True
         async with factory() as session:
             await mark_vectorized(session, [(row_id, str(row_id))])
     except Exception:
-        if created_new:
+        if created_new and not upserted:
             async with factory() as session:
                 await delete_chunks_by_ids(session, [row_id])
         raise

@@ -6,7 +6,7 @@
 任一步失败整体回滚，原话保持 NULL 下轮重试，不会丢落点或重复处理。
 """
 
-from sqlalchemy import select
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import LowConfidenceQuestion, ReviewQueue
@@ -110,20 +110,34 @@ async def mark_approved(
     *,
     approved_answer: str,
     normalized_question: str | None = None,
-) -> None:
-    row = await session.get(ReviewQueue, gap_id)
-    if row is None:
-        raise ValueError(f"review_queue 行不存在：{gap_id}")
-    row.review_status = "通过"
-    row.approved_answer = approved_answer
+) -> bool:
+    """仅当状态为「待审」时置「通过」；返回是否真的更新了一行（并发竞态→False）。"""
+    values = {
+        "review_status": "通过",
+        "approved_answer": approved_answer,
+        "updated_at": func.now(),
+    }
     if normalized_question is not None:
-        row.normalized_question = normalized_question
+        values["normalized_question"] = normalized_question
+    result = await session.execute(
+        update(ReviewQueue)
+        .where(ReviewQueue.id == gap_id)
+        .where(ReviewQueue.review_status == "待审")
+        .values(**values)
+        .execution_options(synchronize_session="fetch")
+    )
     await session.commit()
+    return result.rowcount == 1
 
 
-async def mark_rejected(session: AsyncSession, gap_id: int) -> None:
-    row = await session.get(ReviewQueue, gap_id)
-    if row is None:
-        raise ValueError(f"review_queue 行不存在：{gap_id}")
-    row.review_status = "驳回"
+async def mark_rejected(session: AsyncSession, gap_id: int) -> bool:
+    """仅当状态为「待审」时置「驳回」；返回是否真的更新了一行（并发竞态→False）。"""
+    result = await session.execute(
+        update(ReviewQueue)
+        .where(ReviewQueue.id == gap_id)
+        .where(ReviewQueue.review_status == "待审")
+        .values(review_status="驳回", updated_at=func.now())
+        .execution_options(synchronize_session="fetch")
+    )
     await session.commit()
+    return result.rowcount == 1
