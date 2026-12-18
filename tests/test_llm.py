@@ -90,3 +90,12 @@ def test_get_chat_model_names_the_missing_env_var(monkeypatch, field, env_var):
 
     with pytest.raises(RuntimeError, match=env_var):
         get_chat_model()
+
+
+def test_get_chat_model_enables_stream_usage(monkeypatch):
+    """流式生成要在 Langfuse trace 里带 token usage，必须开 stream_usage。"""
+    monkeypatch.setattr("app.llm.settings", _settings())
+
+    model = get_chat_model()
+
+    assert model.stream_usage is True

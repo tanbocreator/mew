@@ -17,6 +17,7 @@ from app.agent.nodes import (
     route_key,
 )
 from app.agent.state import ChatState
+from app.tracing import get_langfuse_handler
 
 
 def build_graph(deps: AgentDeps, checkpointer) -> CompiledStateGraph:
@@ -98,4 +99,8 @@ def build_graph(deps: AgentDeps, checkpointer) -> CompiledStateGraph:
     builder.add_edge("fallback_reply", "finalize_log")
     builder.add_edge("finalize_log", END)
 
-    return builder.compile(checkpointer=checkpointer)
+    graph = builder.compile(checkpointer=checkpointer)
+    handler = get_langfuse_handler()
+    if handler is not None:
+        graph = graph.with_config({"callbacks": [handler]})
+    return graph

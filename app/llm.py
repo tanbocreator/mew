@@ -39,6 +39,7 @@ def get_chat_model(model: str | None = None) -> ChatOpenAI:
         api_key=settings.llm_api_key,
         model=model or settings.llm_model,
         temperature=settings.llm_temperature,
+        stream_usage=True,
         **_extra_body(),
     )
 

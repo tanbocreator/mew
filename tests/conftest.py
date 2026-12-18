@@ -408,3 +408,11 @@ def sse_events(text: str) -> list[tuple[str, dict]]:
         elif line.startswith("data:"):
             events.append((name, json.loads(line[len("data:") :].strip())))
     return events
+
+
+@pytest.fixture(autouse=True)
+def _no_langfuse_tracing(monkeypatch):
+    """单测默认关闭 Langfuse tracing；测试启用分支的用例自行 monkeypatch 覆盖。"""
+    monkeypatch.setattr(settings, "langfuse_base_url", "")
+    monkeypatch.setattr(settings, "langfuse_public_key", "")
+    monkeypatch.setattr(settings, "langfuse_secret_key", "")
