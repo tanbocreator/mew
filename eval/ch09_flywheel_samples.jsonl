@@ -1,0 +1,14 @@
+{"kind":"normalize","id":"N1","raw_question":"那个货到付款可以吗？","must_contain":["货到付款"]}
+{"kind":"normalize","id":"N2","raw_question":"买错了想退掉怎么弄啊","must_contain":["退"]}
+{"kind":"normalize","id":"N3","raw_question":"这个型号的充电器是几瓦的呀","must_contain":["充电器"]}
+{"kind":"normalize","id":"N4","raw_question":"快递现在到哪了呀","must_contain":["快递"]}
+{"kind":"normalize","id":"N5","raw_question":"你们那个满多少包邮来着","must_contain":["包邮"]}
+{"kind":"normalize","id":"N6","raw_question":"开了专票要怎么开呀","must_contain":["发票"]}
+{"kind":"normalize","id":"N7","raw_question":"会员积分能抵运费不","must_contain":["积分"]}
+{"kind":"normalize","id":"N8","raw_question":"手机屏幕碎了能保修吗","must_contain":["屏幕"]}
+{"kind":"dedupe_pair","id":"D1","question_a":"支持货到付款吗？","question_b":"能不能货到付款","expected_duplicate":true}
+{"kind":"dedupe_pair","id":"D2","question_a":"运费怎么算？","question_b":"邮费是多少","expected_duplicate":true}
+{"kind":"dedupe_pair","id":"D3","question_a":"怎么申请退货？","question_b":"退货流程是什么","expected_duplicate":true}
+{"kind":"dedupe_pair","id":"D4","question_a":"怎么退货？","question_b":"怎么换货","expected_duplicate":false}
+{"kind":"dedupe_pair","id":"D5","question_a":"满 99 包邮吗？","question_b":"多久能送到？","expected_duplicate":false}
+{"kind":"dedupe_pair","id":"D6","question_a":"支持货到付款吗？","question_b":"支持花呗分期吗","expected_duplicate":false}
