@@ -220,3 +220,65 @@ async def process_pending_once(
             cooldowns.pop(row_id, None)
             processed += 1
     return processed
+
+
+class FlywheelWorker:
+    """lifespan 持有的后台轮询任务：定时扫未归并原话并处理一批。
+
+    每次循环先睡 `poll_interval` 再跑一轮（启动瞬间不打上游）；单轮异常
+    只 log warning 不退出；`stop()` 取消并等待 task，幂等。
+    """
+
+    def __init__(
+        self,
+        session_factory,
+        model_factory: Callable[[], Any],
+        *,
+        poll_interval: float = 3.0,
+        batch_size: int = 5,
+        timeout: float = 15.0,
+    ) -> None:
+        self._session_factory = session_factory
+        self._model_factory = model_factory
+        self._poll_interval = poll_interval
+        self._batch_size = batch_size
+        self._timeout = timeout
+        self._cooldowns: dict[int, tuple[int, float]] = {}
+        self._task: asyncio.Task | None = None
+        self._stopped = False
+
+    def start(self) -> None:
+        if self._task is not None and not self._task.done():
+            return
+        self._stopped = False
+        self._task = asyncio.create_task(self._run())
+
+    async def _run(self) -> None:
+        while not self._stopped:
+            await asyncio.sleep(self._poll_interval)
+            if self._stopped:
+                break
+            try:
+                await process_pending_once(
+                    session_factory=self._session_factory,
+                    model_factory=self._model_factory,
+                    batch_size=self._batch_size,
+                    timeout=self._timeout,
+                    cooldowns=self._cooldowns,
+                )
+            except Exception as exc:  # noqa: BLE001 - 单轮异常不让 worker 退出
+                logger.warning("飞轮 worker 轮询异常：%s", exc)
+
+    async def stop(self) -> None:
+        self._stopped = True
+        task = self._task
+        self._task = None
+        if task is None:
+            return
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("飞轮 worker 停止异常：%s", exc)

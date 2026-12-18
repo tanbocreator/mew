@@ -416,3 +416,10 @@ def _no_langfuse_tracing(monkeypatch):
     monkeypatch.setattr(settings, "langfuse_base_url", "")
     monkeypatch.setattr(settings, "langfuse_public_key", "")
     monkeypatch.setattr(settings, "langfuse_secret_key", "")
+
+
+@pytest.fixture(autouse=True)
+def _no_ch09_background(monkeypatch):
+    """单测不启动飞轮 worker / 评估定时器；专门测启停的用例自行覆盖。"""
+    monkeypatch.setattr(settings, "flywheel_enabled", False)
+    monkeypatch.setattr(settings, "eval_schedule_enabled", False)

@@ -14,6 +14,7 @@
 import pytest
 from sqlalchemy import func, select
 
+from app.config import settings
 from app.main import app
 from app.models import Message
 from app.repositories.conversations import create_conversation
@@ -305,3 +306,50 @@ async def test_shutdown_flushes_tracing_before_dispose(
         pass
 
     assert order == ["flush", "engine"]
+
+
+@pytest.mark.asyncio
+async def test_lifespan_starts_and_stops_flywheel_worker(monkeypatch):
+    order: list[str] = []
+
+    class FakeQueue:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def start(self):
+            pass
+
+        async def drain(self):
+            pass
+
+    class FakeEngine:
+        async def dispose(self):
+            order.append("engine")
+
+    class FakeWorker:
+        def __init__(self, *args, **kwargs):
+            self.args = args
+            self.kwargs = kwargs
+            order.append("worker_init")
+
+        def start(self):
+            order.append("worker_start")
+
+        async def stop(self):
+            order.append("worker_stop")
+
+    async def noop():
+        return None
+
+    monkeypatch.setattr("app.main.WriteQueue", FakeQueue)
+    monkeypatch.setattr("app.main.engine", FakeEngine())
+    monkeypatch.setattr("app.main.FlywheelWorker", FakeWorker, raising=False)
+    monkeypatch.setattr("app.main.close_rag_clients", noop)
+    monkeypatch.setattr(settings, "flywheel_enabled", True)
+
+    async with app.router.lifespan_context(app):
+        pass
+
+    assert "worker_start" in order
+    assert order.count("worker_stop") == 1
+    assert order.index("worker_stop") < order.index("engine")

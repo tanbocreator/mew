@@ -25,6 +25,7 @@ from app.context.budget import (
 from app.context.observability import log_budget
 from app.context.summary import SummaryTaskManager
 from app.db import async_session_factory, engine
+from app.flywheel import FlywheelWorker
 from app.llm import get_chat_model
 from app.logging_setup import configure_logging
 from app.rag.lifecycle import close_rag_clients, warmup_rag
@@ -91,8 +92,19 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     )
     app.state.summary_manager = summary_manager
 
+    flywheel_worker = None
     checkpointer_stack = AsyncExitStack()
     try:
+        if settings.flywheel_enabled:
+            flywheel_worker = FlywheelWorker(
+                async_session_factory,
+                get_chat_model,
+                poll_interval=settings.flywheel_poll_interval_seconds,
+                batch_size=settings.flywheel_batch_size,
+                timeout=settings.flywheel_llm_timeout_seconds,
+            )
+            app.state.flywheel_worker = flywheel_worker
+            flywheel_worker.start()
         # 检查点/图先建：建不起来是配置错误，应该当场暴露。测试用 patch
         # `app.main.agent_runtime` 绕开真模型与 data/ 文件。
         app.state.agent_graph = await checkpointer_stack.enter_async_context(
@@ -113,25 +125,29 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         await warmup_rag()
         yield
     finally:
-        # 关闭顺序：写队列 → 摘要任务 → 关 Milvus/嵌入 → 关检查点 →
-        # dispose。摘要任务要写库，必须赶在引擎 dispose 之前收尾；多层
-        # finally 保证任何一步抛异常，后面几步都照跑。
+        # 关闭顺序：飞轮 worker → 写队列 → 摘要任务 → 关 Milvus/嵌入 →
+        # 关检查点 → flush tracing → dispose。后台任务要写库，必须赶在引擎
+        # dispose 之前收尾；多层 finally 保证任何一步抛异常，后面几步都照跑。
         try:
-            await queue.drain()
+            if flywheel_worker is not None:
+                await flywheel_worker.stop()
         finally:
             try:
-                await summary_manager.drain()
+                await queue.drain()
             finally:
                 try:
-                    await close_rag_clients()
+                    await summary_manager.drain()
                 finally:
                     try:
-                        await checkpointer_stack.aclose()
+                        await close_rag_clients()
                     finally:
                         try:
-                            flush_tracing()
+                            await checkpointer_stack.aclose()
                         finally:
-                            await engine.dispose()
+                            try:
+                                flush_tracing()
+                            finally:
+                                await engine.dispose()
 
 
 app = FastAPI(title="Mew help 智能客服", version="0.1.0", lifespan=lifespan)
