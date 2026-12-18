@@ -333,3 +333,88 @@ async def test_lifespan_closes_checkpointer_after_queue_drain(monkeypatch):
         "runtime-close",
         "dispose",
     ]
+
+
+@pytest.mark.asyncio
+async def test_done_event_includes_turn_id(write_queue):
+    graph = _graph(ScriptedChatModel([]))
+
+    events = await _collect(graph, _turn("今天天气怎么样"), write_queue)
+    done = [data for name, data in events if name == "done"][0]
+
+    assert done["turn_id"] == "turn-1"
+
+
+class _EmptyGraph:
+    async def astream(self, graph_input, config, **kwargs):
+        if False:
+            yield None
+
+
+@pytest.mark.asyncio
+async def test_stream_resume_done_uses_given_turn_id(write_queue):
+    from app.agent.streaming import stream_resume
+
+    events = []
+    async for event in stream_resume(
+        _EmptyGraph(),
+        1,
+        "s1",
+        "cancel",
+        write_queue,
+        user_id="u1",
+        turn_id="T-orig",
+    ):
+        events.append((event.event, event.data))
+
+    done = [data for name, data in events if name == "done"][0]
+    assert done["turn_id"] == "T-orig"
+
+
+@pytest.mark.asyncio
+async def test_resume_dep_takes_original_turn_id_from_checkpoint(
+    sqlite_session_factory, write_queue
+):
+    from app.memory import SessionStore
+    from app.repositories.conversations import create_conversation
+    from app.routers.chat import _resume_dep
+    from app.schemas import ResumeRequest
+
+    async with sqlite_session_factory() as session:
+        cid = await create_conversation(session, user_id="u1")
+    store = SessionStore(max_sessions=10, ttl_seconds=60)
+    store.set("s1", cid)
+
+    class _Graph:
+        def __init__(self, values):
+            self.values = values
+
+        async def aget_state(self, config):
+            from types import SimpleNamespace
+
+            return SimpleNamespace(
+                interrupts=[object()], values=self.values
+            )
+
+    req = ResumeRequest(
+        session_id="s1", user_id="u1", conversation_id=cid, decision="cancel"
+    )
+    async with sqlite_session_factory() as session:
+        turn = await _resume_dep(
+            req,
+            session=session,
+            store=store,
+            graph=_Graph({"turn_id": "T-orig"}),
+            write_queue=write_queue,
+        )
+        fallback = await _resume_dep(
+            req,
+            session=session,
+            store=store,
+            graph=_Graph({}),
+            write_queue=write_queue,
+        )
+
+    assert turn.turn_id == "T-orig"
+    assert turn.user_id == "u1"
+    assert fallback.turn_id.startswith("resume-")

@@ -9,6 +9,7 @@ ch07 起模型视图的历史不从 State 拼：锚点是 MySQL `messages.id`，
 """
 
 import logging
+import uuid
 from dataclasses import dataclass
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -311,6 +312,8 @@ class ResumeTurn:
     conversation_id: int
     session_id: str
     decision: str
+    user_id: str = ""
+    turn_id: str = ""
 
 
 async def _resume_dep(
@@ -365,10 +368,15 @@ async def _resume_dep(
             status_code=503, detail="数据库暂时不可用，请稍后重试"
         ) from exc
 
+    values = snapshot.values or {} if snapshot else {}
+    original_turn_id = values.get("turn_id")
+    turn_id = original_turn_id or f"resume-{uuid.uuid4().hex}"
     return ResumeTurn(
         conversation_id=conversation_id,
         session_id=req.session_id,
         decision=req.decision,
+        user_id=req.user_id,
+        turn_id=turn_id,
     )
 
 
@@ -402,5 +410,7 @@ async def resume(
         turn.session_id,
         turn.decision,
         queue,
+        user_id=turn.user_id,
+        turn_id=turn.turn_id,
     ):
         yield event

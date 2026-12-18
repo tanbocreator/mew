@@ -87,6 +87,16 @@ class ResumeRequest(BaseModel):
     decision: Literal["confirm", "cancel"]
 
 
+class FeedbackRequest(BaseModel):
+    """POST /api/feedback 请求体（ch09：👎 未解决反馈落池）。"""
+
+    conversation_id: int = Field(ge=1)
+    user_id: str = Field(min_length=1, max_length=64)
+    turn_id: str = Field(min_length=1, max_length=128)
+    rating: Literal["up", "down"]
+    question: str = Field(max_length=4000)
+
+
 class ExtractRequest(BaseModel):
     """POST /api/extract 请求体。
 

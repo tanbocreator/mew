@@ -232,6 +232,7 @@ async def _stream_graph(
             data={
                 "session_id": session_id,
                 "conversation_id": conversation_id,
+                "turn_id": turn_id,
                 "interrupted": interrupted,
             },
         )
@@ -266,10 +267,14 @@ async def stream_resume(
     session_id: str,
     decision: str,
     queue: WriteQueue,
+    *,
+    user_id: str = "",
+    turn_id: str | None = None,
 ) -> AsyncIterator[ServerSentEvent]:
     """用 `Command(resume=...)` 放行被 interrupt 暂停的图。"""
     config = {"configurable": {"thread_id": str(conversation_id)}}
     command = Command(resume={"decision": decision})
+    resolved_turn_id = turn_id or f"resume-{uuid.uuid4().hex}"
     async with aclosing(
         _stream_graph(
             graph,
@@ -277,7 +282,7 @@ async def stream_resume(
             config,
             conversation_id=conversation_id,
             session_id=session_id,
-            turn_id=f"resume-{uuid.uuid4().hex}",
+            turn_id=resolved_turn_id,
             queue=queue,
         )
     ) as events:

@@ -28,7 +28,7 @@ from app.db import async_session_factory, engine
 from app.llm import get_chat_model
 from app.logging_setup import configure_logging
 from app.rag.lifecycle import close_rag_clients, warmup_rag
-from app.routers import actions, chat, conversations, extract
+from app.routers import actions, chat, conversations, extract, feedback
 from app.tools.catalog import catalog
 from app.write_queue import WriteQueue
 
@@ -135,6 +135,7 @@ app.include_router(chat.router)
 app.include_router(extract.router)
 app.include_router(actions.router)
 app.include_router(conversations.router)
+app.include_router(feedback.router)
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
 
