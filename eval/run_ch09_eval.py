@@ -16,6 +16,7 @@
 import argparse
 import asyncio
 import json
+import random
 import subprocess
 import sys
 import uuid
@@ -293,9 +294,10 @@ async def case_cost_by_intent() -> bool:
 
 async def case_loop() -> bool:
     """验收 2+3：知识库没有的问题 → 兜底 + 待审队列 + 审核通过 → 再问答对。"""
-    question = "支持用数字人民币支付吗？"
-    approved_answer = "支持，本店已开通数字人民币支付，可在结算页选择数字人民币钱包付款。"
-    marker = "数字人民币"
+    ITEMS = [
+        "潜水镜", "登山杖", "滑雪板", "钓鱼竿", "天文望远镜",
+        "滑板车", "羽毛球拍", "露营帐篷", "登山头盔", "折叠皮划艇",
+    ]
     async with httpx.AsyncClient(base_url=BASE_URL, timeout=120.0) as client:
         try:
             resp = await client.get("/health")
@@ -305,6 +307,14 @@ async def case_loop() -> bool:
         check("服务 /health 200", resp.status_code == 200)
         before = await _review_items(client)
         start_max = max((item["id"] for item in before), default=0)
+        seen_text = " ".join(
+            (item.get("normalized_question") or "") for item in before
+        )
+        choices = [word for word in ITEMS if word not in seen_text] or ITEMS
+        item = random.choice(choices)
+        question = f"你们有卖{item}吗？"
+        approved_answer = f"有售，本店 {item} 支持在线下单购买。"
+        marker = item
 
         reply, events, done = await _chat(
             client, f"ch09-loop-{uuid.uuid4().hex}", question
@@ -323,10 +333,7 @@ async def case_loop() -> bool:
                 item
                 for item in items
                 if item["id"] > start_max
-                and any(
-                    kw in (item.get("normalized_question") or "")
-                    for kw in ("数字人民币", "支付")
-                )
+                and marker in (item.get("normalized_question") or "")
             ]
             if candidates:
                 gap = max(candidates, key=lambda x: x["id"])
@@ -358,7 +365,10 @@ async def case_loop() -> bool:
 
         approve_resp = await client.post(
             f"/api/review/queue/{gap['id']}/approve",
-            json={"approved_answer": approved_answer},
+            json={
+                "normalized_question": question,
+                "approved_answer": approved_answer,
+            },
         )
         check("审核通过 200", approve_resp.status_code == 200)
         if approve_resp.status_code != 200:
@@ -374,7 +384,7 @@ async def case_loop() -> bool:
         check("再问拿到 done", done2 is not None)
         print(f"  再问回复：{reply2!r}")
         check("再问不再兜底", reply2.strip() != REFUSAL_REPLY.strip())
-        check("再问回答含核准答案要点（数字人民币）", marker in reply2)
+        check(f"再问回答含核准答案要点（{marker}）", marker in reply2)
         citations = [data for name, data in events2 if name == "citations"]
         check("再问带 citations 事件", bool(citations))
         return not FAILURES
