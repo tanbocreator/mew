@@ -24,7 +24,7 @@ from langchain_core.tools import tool
 from pydantic import Field
 
 from app.config import settings
-from app.rag.evidence import build_citations, render_evidence
+from app.rag.evidence import build_citations, render_evidence, snapshot_hits
 from app.rag.gate import assess_evidence
 from app.rag.low_confidence import record_low_confidence
 from app.rag.query_understanding import build_query_plan
@@ -85,6 +85,7 @@ async def query_faq(
             source="retrieval_low_conf",
             reason=reason,
             conversation_id=current_conversation_id.get(),
+            retrieved_chunks=[],
         )
         raise ToolNotFound(f"知识库里没有找到与「{question}」相关的内容。")
 
@@ -94,6 +95,9 @@ async def query_faq(
             source=decision.source or "self_check",
             reason=decision.reason,
             conversation_id=current_conversation_id.get(),
+            retrieved_chunks=snapshot_hits(
+                decision.hits, settings.low_confidence_snapshot_top_n
+            ),
         )
         raise ToolRefusal(decision.reason or "证据不足，无法给出可靠回答。")
 

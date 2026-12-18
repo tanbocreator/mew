@@ -14,7 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import LowConfidenceQuestion
 
-_ALLOWED_SOURCES = frozenset({"retrieval_low_conf", "self_check"})
+_ALLOWED_SOURCES = frozenset({"retrieval_low_conf", "self_check", "user_feedback"})
 
 
 async def insert_low_confidence(

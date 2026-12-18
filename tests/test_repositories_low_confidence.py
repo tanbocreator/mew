@@ -57,14 +57,14 @@ async def test_insert_without_conversation(sqlite_session_factory) -> None:
 
 @pytest.mark.asyncio
 async def test_invalid_source_raises_before_writing(sqlite_session_factory) -> None:
-    """user_feedback 留给 ch09；本章写进来就是入口串了。"""
+    """未知来源在写库前就被拒。"""
     async with sqlite_session_factory() as s:
         with pytest.raises(ValueError):
             await insert_low_confidence(
                 s,
                 conversation_id=None,
                 raw_question="x",
-                source="user_feedback",
+                source="bogus_source",
                 reason=None,
             )
         assert await count_low_confidence(s) == 0
@@ -94,3 +94,18 @@ async def test_insert_with_retrieved_chunks_json(sqlite_session_factory):
         row = await s.get(LowConfidenceQuestion, rid)
         assert row.retrieved_chunks == snap
         assert row.matched_review_id is None
+
+
+@pytest.mark.asyncio
+async def test_user_feedback_source_is_accepted(sqlite_session_factory) -> None:
+    async with sqlite_session_factory() as s:
+        rid = await insert_low_confidence(
+            s,
+            conversation_id=None,
+            raw_question="问题",
+            source="user_feedback",
+            reason="用户反馈未解决（👎）",
+        )
+        row = await s.get(LowConfidenceQuestion, rid)
+        assert row is not None
+        assert row.source == "user_feedback"

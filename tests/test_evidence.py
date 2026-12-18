@@ -7,6 +7,7 @@ from app.rag.evidence import (
     build_citations,
     head_tail_order,
     render_evidence,
+    snapshot_hits,
 )
 from app.rag.retrieval import RetrievedChunk
 
@@ -81,3 +82,39 @@ def test_citation_is_frozen():
     except Exception:
         return
     raise AssertionError("Citation 应该是 frozen")
+
+
+def test_snapshot_hits_fixed_shape_and_limit():
+    chunks = [
+        RetrievedChunk(
+            chunk_id=i,
+            score=0.9 - i / 10,
+            rerank_score=0.8 - i / 10,
+            category="配送与运费",
+            questions=f"问{i}",
+            answer="长答案" * 100,
+            section_path=f"配送与运费 > 节{i}",
+            content_type="policy",
+            is_key_clause=False,
+        )
+        for i in range(1, 7)
+    ]
+    snap = snapshot_hits(chunks, 5)
+    assert len(snap) == 5
+    assert list(snap[0].keys()) == [
+        "chunk_id",
+        "section_path",
+        "question",
+        "answer",
+        "score",
+        "rerank_score",
+    ]
+    assert snap[0]["chunk_id"] == 1
+    assert snap[0]["section_path"] == "配送与运费 > 节1"
+    assert snap[0]["question"] == "问1"
+    assert snap[0]["answer"] == "长答案" * 100
+    assert snap[4]["chunk_id"] == 5
+
+
+def test_snapshot_hits_empty():
+    assert snapshot_hits([], 5) == []

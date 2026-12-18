@@ -18,7 +18,7 @@ from app.repositories.low_confidence import insert_low_confidence
 
 logger = logging.getLogger(__name__)
 
-ALLOWED_SOURCES = frozenset({"retrieval_low_conf", "self_check"})
+ALLOWED_SOURCES = frozenset({"retrieval_low_conf", "self_check", "user_feedback"})
 
 
 async def record_low_confidence(
@@ -27,12 +27,14 @@ async def record_low_confidence(
     source: str,
     reason: str | None,
     conversation_id: int | None,
+    retrieved_chunks: list[dict] | None = None,
     session_factory: async_sessionmaker[AsyncSession] | None = None,
 ) -> bool:
     """写一条低置信度问题；成功 `True`，任何失败 `False` + warning。
 
     `source` 非法是编程错误，直接 `ValueError`——它不该被当成
-    「写池失败」吞掉。
+    「写池失败」吞掉。`retrieved_chunks` 是落池时 Top 召回片段快照
+    （None = 没走检索；[] = 检索过但零命中）。
     """
     if source not in ALLOWED_SOURCES:
         raise ValueError(f"未知的低置信度来源：{source!r}")
@@ -47,6 +49,7 @@ async def record_low_confidence(
                 raw_question=raw_question,
                 source=source,
                 reason=reason,
+                retrieved_chunks=retrieved_chunks,
             )
 
     try:

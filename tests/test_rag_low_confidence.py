@@ -60,7 +60,7 @@ async def test_invalid_source_raises_value_error(sqlite_session_factory):
     with pytest.raises(ValueError):
         await record_low_confidence(
             raw_question="问题",
-            source="user_feedback",
+            source="bogus_source",
             reason=None,
             conversation_id=None,
             session_factory=sqlite_session_factory,
@@ -122,3 +122,49 @@ async def test_timeout_returns_false(monkeypatch):
 def test_does_not_import_tools():
     source = Path(low_confidence.__file__).read_text(encoding="utf-8")
     assert "app.tools" not in source
+
+
+@pytest.mark.asyncio
+async def test_user_feedback_allowed_and_snapshot_saved(sqlite_session_factory):
+    snap = [
+        {
+            "chunk_id": 3,
+            "section_path": "配送与运费",
+            "question": "邮费怎么算",
+            "answer": "满 99 包邮",
+            "score": 0.2,
+            "rerank_score": 0.3,
+        }
+    ]
+    ok = await record_low_confidence(
+        raw_question="能便宜点吗",
+        source="user_feedback",
+        reason="用户反馈未解决（👎）",
+        conversation_id=None,
+        retrieved_chunks=snap,
+        session_factory=sqlite_session_factory,
+    )
+    assert ok is True
+    async with sqlite_session_factory() as session:
+        row = await session.scalar(select(LowConfidenceQuestion))
+    assert row.source == "user_feedback"
+    assert row.retrieved_chunks == snap
+
+
+@pytest.mark.asyncio
+async def test_snapshot_write_failure_returns_false(caplog):
+    class BrokenFactory:
+        def __call__(self):
+            raise RuntimeError("库挂了")
+
+    with caplog.at_level("WARNING"):
+        ok = await record_low_confidence(
+            raw_question="问题",
+            source="user_feedback",
+            reason="用户反馈未解决（👎）",
+            conversation_id=None,
+            retrieved_chunks=[{"chunk_id": 1}],
+            session_factory=BrokenFactory(),
+        )
+    assert ok is False
+    assert "入池失败" in caplog.text

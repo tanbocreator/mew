@@ -59,3 +59,24 @@ def render_evidence(citations: Sequence[Citation]) -> str:
         lines.append(f"问：{citation.question}")
         lines.append(f"答：{citation.answer}")
     return "\n".join(lines)
+
+
+def snapshot_hits(
+    hits: Sequence[RetrievedChunk], limit: int
+) -> list[dict]:
+    """落池用的召回片段快照：Top `limit` 条原文 + 得分，原样不截断。
+
+    六个键固定：审核页与后续详情接口都按这个形状读。`answer` 不截断
+    ——审核人要拿原文判断「知识库真缺这块」还是「有但没检到」。
+    """
+    return [
+        {
+            "chunk_id": hit.chunk_id,
+            "section_path": hit.section_path,
+            "question": hit.questions,
+            "answer": hit.answer,
+            "score": hit.score,
+            "rerank_score": hit.rerank_score,
+        }
+        for hit in hits[:limit]
+    ]
