@@ -29,6 +29,7 @@ from app.rag.vector_store import (
     get_vector_store,
 )
 from app.repositories.knowledge import get_chunks_by_ids
+from app.tracing import trace_span
 
 logger = logging.getLogger(__name__)
 
@@ -170,6 +171,21 @@ async def _rerank(
     return ranked[:limit]
 
 
+def _trace_hits(hits: Sequence[RetrievedChunk]) -> list[dict]:
+    """trace span 里的检索输出：Top 命中 + 截断正文（防 trace 过大）。"""
+    return [
+        {
+            "chunk_id": hit.chunk_id,
+            "section_path": hit.section_path,
+            "question": hit.questions,
+            "answer": hit.answer[:300],
+            "score": hit.score,
+            "rerank_score": hit.rerank_score,
+        }
+        for hit in hits
+    ]
+
+
 async def retrieve(
     question: str,
     *,
@@ -184,48 +200,61 @@ async def retrieve(
     model=None,
 ) -> list[RetrievedChunk]:
     """按策略召回并回填正文；`plan` 由调用方给出时不再改写。"""
-    q = question.strip()
-    if not q:
-        return []
-
-    plan = plan or await build_query_plan(q, model=model)
     strategy = Strategy(strategy)
-    expr = _category_expr(category)
-    store = store or get_vector_store()
+    with trace_span(
+        "retrieve",
+        input={
+            "question": question,
+            "strategy": strategy.value,
+            "top_k": top_k,
+            "category": category,
+        },
+    ) as span:
+        q = question.strip()
+        if not q:
+            span.update(output=[])
+            return []
 
-    if strategy is Strategy.BM25:
-        # 纯 BM25 不碰嵌入模型：关键词路径必须能在嵌入服务挂掉时独立工作。
-        raw_hits = await store.bm25_search(
-            _bm25_query(plan), limit=settings.rag_sparse_top_k, expr=expr
-        )
-    else:
-        embedder = embedder or get_embedder()
-        vector = await embedder.embed_query(plan.canonical)
-        if strategy is Strategy.DENSE:
-            raw_hits = await store.search(
-                vector, limit=settings.rag_dense_top_k, expr=expr
+        plan = plan or await build_query_plan(q, model=model)
+        expr = _category_expr(category)
+        store = store or get_vector_store()
+
+        if strategy is Strategy.BM25:
+            # 纯 BM25 不碰嵌入模型：关键词路径必须能在嵌入服务挂掉时独立工作。
+            raw_hits = await store.bm25_search(
+                _bm25_query(plan), limit=settings.rag_sparse_top_k, expr=expr
             )
         else:
-            raw_hits = await store.hybrid_search(
-                vector,
-                _bm25_query(plan),
-                limit=settings.rag_fusion_top_k,
-                rrf_k=settings.rag_rrf_k,
-                expr=expr,
-            )
+            embedder = embedder or get_embedder()
+            vector = await embedder.embed_query(plan.canonical)
+            if strategy is Strategy.DENSE:
+                raw_hits = await store.search(
+                    vector, limit=settings.rag_dense_top_k, expr=expr
+                )
+            else:
+                raw_hits = await store.hybrid_search(
+                    vector,
+                    _bm25_query(plan),
+                    limit=settings.rag_fusion_top_k,
+                    rrf_k=settings.rag_rrf_k,
+                    expr=expr,
+                )
 
-    if not raw_hits:
-        return []
+        if not raw_hits:
+            span.update(output=[])
+            return []
 
-    hits = await _backfill(
-        raw_hits, session_factory or async_session_factory
-    )
-    limit = settings.rag_rerank_top_n if top_k is None else top_k
+        hits = await _backfill(
+            raw_hits, session_factory or async_session_factory
+        )
+        limit = settings.rag_rerank_top_n if top_k is None else top_k
 
-    if strategy is Strategy.HYBRID_RERANK:
-        return await _rerank(plan.canonical, hits, limit, reranker)
-    return hits[:limit]
-
+        if strategy is Strategy.HYBRID_RERANK:
+            result = await _rerank(plan.canonical, hits, limit, reranker)
+        else:
+            result = hits[:limit]
+        span.update(output=_trace_hits(result))
+        return result
 
 async def retrieve_multi(
     queries: Sequence[str],

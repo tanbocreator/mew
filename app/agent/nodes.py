@@ -45,6 +45,7 @@ from app.tools import audit
 from app.tools.catalog import catalog
 from app.tools.order import list_orders_for_user, lookup_order
 from app.tools.runner import ToolOutcome, TurnArtifacts
+from app.tracing import trace_span, update_trace_metadata
 
 logger = logging.getLogger(__name__)
 
@@ -190,6 +191,7 @@ class Nodes:
             )
         except Exception as exc:  # noqa: BLE001 - 分类失败必须 fail-open
             logger.warning("意图识别失败，fail-open 到其他：%s", exc)
+            update_trace_metadata(intent="其他", intent_confidence=0.0)
             self._stage(
                 "classify_intent",
                 turn=turn,
@@ -209,6 +211,9 @@ class Nodes:
             turn,
             intent,
             result.confidence,
+        )
+        update_trace_metadata(
+            intent=intent, intent_confidence=float(result.confidence)
         )
         # stage 放在分类之后：评估按 stage.intent 断言多轮意图，事件必须
         # 带结果，不能只有 node 名。
@@ -542,8 +547,29 @@ class Nodes:
                 "citations": [],
             }
 
-        conf = compute_evidence_confidence(hits)
+        with trace_span(
+            "evidence_confidence",
+            input=[
+                {"chunk_id": hit.chunk_id, "rerank_score": hit.rerank_score}
+                for hit in hits
+            ],
+        ) as span:
+            conf = compute_evidence_confidence(hits)
+            span.update(
+                output={
+                    "score": conf.score,
+                    "top1": conf.top1,
+                    "effective_count": conf.effective_count,
+                    "count_score": conf.count_score,
+                    "margin": conf.margin,
+                    "threshold": conf.threshold,
+                }
+            )
         reason = describe_confidence(conf)
+        gate_status = "refused" if conf.score < conf.threshold else "ok"
+        update_trace_metadata(
+            gate_status=gate_status, evidence_confidence=conf.score
+        )
         if conf.score < conf.threshold:
             await self._deps.record_low_confidence(
                 raw_question=question,
@@ -650,6 +676,12 @@ class Nodes:
                 "description": str(args.get("description") or ""),
             }
         )
+        intent = state.get("intent")
+        if intent:
+            update_trace_metadata(
+                intent=intent,
+                intent_confidence=state.get("intent_confidence"),
+            )
         confirmed = (
             isinstance(decision, dict) and decision.get("decision") == "confirm"
         )

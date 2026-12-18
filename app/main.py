@@ -30,6 +30,7 @@ from app.logging_setup import configure_logging
 from app.rag.lifecycle import close_rag_clients, warmup_rag
 from app.routers import actions, chat, conversations, extract, feedback
 from app.tools.catalog import catalog
+from app.tracing import flush_tracing
 from app.write_queue import WriteQueue
 
 logger = logging.getLogger(__name__)
@@ -127,7 +128,10 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                     try:
                         await checkpointer_stack.aclose()
                     finally:
-                        await engine.dispose()
+                        try:
+                            flush_tracing()
+                        finally:
+                            await engine.dispose()
 
 
 app = FastAPI(title="Mew help 智能客服", version="0.1.0", lifespan=lifespan)

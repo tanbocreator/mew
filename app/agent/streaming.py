@@ -29,6 +29,7 @@ from langgraph.types import Command
 
 from app.prompts.workflow import EMPTY_REPLY_FAIL
 from app.repositories.messages import MessageRow
+from app.tracing import turn_trace
 from app.write_queue import WriteQueue
 
 logger = logging.getLogger(__name__)
@@ -246,19 +247,25 @@ async def stream_turn(
     config = {"configurable": {"thread_id": str(turn.conversation_id)}}
     # aclosing：客户端断连时把 close 转发进 _stream_graph，让它的 finally
     # 立刻把已生成的部分投写队列（异步 for 不会自动关闭内层生成器）。
-    async with aclosing(
-        _stream_graph(
-            graph,
-            _graph_input(turn),
-            config,
-            conversation_id=turn.conversation_id,
-            session_id=turn.session_id,
-            turn_id=turn.turn_id,
-            queue=queue,
-        )
-    ) as events:
-        async for event in events:
-            yield event
+    with turn_trace(
+        user_id=turn.user_id,
+        conversation_id=turn.conversation_id,
+        turn_id=turn.turn_id,
+        input={"user_message": turn.user_message},
+    ):
+        async with aclosing(
+            _stream_graph(
+                graph,
+                _graph_input(turn),
+                config,
+                conversation_id=turn.conversation_id,
+                session_id=turn.session_id,
+                turn_id=turn.turn_id,
+                queue=queue,
+            )
+        ) as events:
+            async for event in events:
+                yield event
 
 
 async def stream_resume(
@@ -275,19 +282,25 @@ async def stream_resume(
     config = {"configurable": {"thread_id": str(conversation_id)}}
     command = Command(resume={"decision": decision})
     resolved_turn_id = turn_id or f"resume-{uuid.uuid4().hex}"
-    async with aclosing(
-        _stream_graph(
-            graph,
-            command,
-            config,
-            conversation_id=conversation_id,
-            session_id=session_id,
-            turn_id=resolved_turn_id,
-            queue=queue,
-        )
-    ) as events:
-        async for event in events:
-            yield event
+    with turn_trace(
+        user_id=user_id,
+        conversation_id=conversation_id,
+        turn_id=resolved_turn_id,
+        input={"resume": decision},
+    ):
+        async with aclosing(
+            _stream_graph(
+                graph,
+                command,
+                config,
+                conversation_id=conversation_id,
+                session_id=session_id,
+                turn_id=resolved_turn_id,
+                queue=queue,
+            )
+        ) as events:
+            async for event in events:
+                yield event
 
 
 def new_turn_id() -> str:

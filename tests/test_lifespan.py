@@ -268,3 +268,40 @@ async def test_close_continues_after_milvus_failure(monkeypatch):
     monkeypatch.setattr(lifecycle, "close_reranker", close_reranker)
     await lifecycle.close_rag_clients()
     assert calls == ["milvus", "embedder", "reranker"]
+
+
+@pytest.mark.asyncio
+async def test_shutdown_flushes_tracing_before_dispose(
+    monkeypatch, sqlite_session_factory
+):
+    order: list[str] = []
+
+    class FakeQueue:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def start(self):
+            pass
+
+        async def drain(self):
+            pass
+
+    class FakeEngine:
+        async def dispose(self):
+            order.append("engine")
+
+    async def noop():
+        return None
+
+    monkeypatch.setattr("app.main.WriteQueue", FakeQueue)
+    monkeypatch.setattr("app.main.engine", FakeEngine())
+    monkeypatch.setattr("app.main.async_session_factory", sqlite_session_factory)
+    monkeypatch.setattr("app.main.close_rag_clients", noop)
+    monkeypatch.setattr(
+        "app.main.flush_tracing", lambda: order.append("flush")
+    )
+
+    async with app.router.lifespan_context(app):
+        pass
+
+    assert order == ["flush", "engine"]
