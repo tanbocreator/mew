@@ -1,0 +1,222 @@
+"""ch09 数据飞轮流水线：轮询未归并的低置信度原话 → 标准化 → 查重 → 入 review_queue。
+
+单条处理流程：
+1. 用 LLM 把口语原话标准化成 FAQ 式问题 + 示例答案（`GapNormalization`）；
+2. 取 `review_queue` 待审候选，让模型判断是否同一个意思（`GapDedupe`）；
+3. 命中且 id 合法 → `merge_and_link`（出现次数 +1 并回写落点）；
+   未命中/非法 id → `create_and_link` 新建缺口并回写落点。
+
+失败（超时/异常/空输出）不写 `matched_review_id`，批量处理层用内存冷却退避重试；
+`process_pending_once` 一次只取一批，成功条数作为返回值。
+"""
+
+import asyncio
+import logging
+import time
+from collections.abc import Callable
+from types import SimpleNamespace
+from typing import Any
+
+from langchain_core.messages import HumanMessage, SystemMessage
+from sqlalchemy import select
+
+from app.config import settings
+from app.models import LowConfidenceQuestion
+from app.prompts.flywheel import (
+    DEDUPE_SYSTEM_PROMPT,
+    NORMALIZE_SYSTEM_PROMPT,
+    GapDedupe,
+    GapNormalization,
+    render_dedupe_input,
+    render_normalize_input,
+)
+from app.repositories.review_queue import (
+    create_and_link,
+    list_queue,
+    merge_and_link,
+)
+
+logger = logging.getLogger(__name__)
+
+# 冷却退避：第 n 次失败等 min(10 * 2^(n-1), 300) 秒。
+COOLDOWN_BASE_SECONDS = 10.0
+COOLDOWN_MAX_SECONDS = 300.0
+
+
+async def normalize_question(
+    row: Any, model: Any, *, timeout: float
+) -> GapNormalization:
+    """标准化一条原话；空问题/空答案视为失败（抛 ValueError）。"""
+    structured = model.with_structured_output(
+        GapNormalization, method="function_calling"
+    )
+    result = await asyncio.wait_for(
+        structured.ainvoke(
+            [
+                SystemMessage(content=NORMALIZE_SYSTEM_PROMPT),
+                HumanMessage(content=render_normalize_input(row)),
+            ]
+        ),
+        timeout=timeout,
+    )
+    question = (getattr(result, "normalized_question", "") or "").strip()
+    answer = (getattr(result, "suggested_answer", "") or "").strip()
+    if not question or not answer:
+        raise ValueError("标准化输出为空")
+    return GapNormalization(normalized_question=question, suggested_answer=answer)
+
+
+async def find_duplicate(
+    normalized_question: str,
+    candidates: list[tuple[int, str]],
+    model: Any,
+    *,
+    timeout: float,
+) -> int | None:
+    """返回命中的待审缺口 id；无候选/不重复/非法 id 一律返回 None。"""
+    if not candidates:
+        return None
+    structured = model.with_structured_output(
+        GapDedupe, method="function_calling"
+    )
+    result = await asyncio.wait_for(
+        structured.ainvoke(
+            [
+                SystemMessage(content=DEDUPE_SYSTEM_PROMPT),
+                HumanMessage(
+                    content=render_dedupe_input(
+                        normalized_question, candidates
+                    )
+                ),
+            ]
+        ),
+        timeout=timeout,
+    )
+    if not getattr(result, "is_duplicate", False):
+        return None
+    matched_id = getattr(result, "matched_id", None)
+    valid_ids = {gap_id for gap_id, _ in candidates}
+    if matched_id in valid_ids:
+        return matched_id
+    logger.warning(
+        "查重返回不存在的 matched_id=%r，按新问题处理", matched_id
+    )
+    return None
+
+
+async def process_row(
+    row_id: int,
+    *,
+    session_factory,
+    model_factory: Callable[[], Any],
+    timeout: float = settings.flywheel_llm_timeout_seconds,
+) -> bool:
+    """处理一条未归并原话；成功返回 True，行不存在/已归并返回 False。"""
+    async with session_factory() as session:
+        row = await session.get(LowConfidenceQuestion, row_id)
+        if row is None or row.matched_review_id is not None:
+            return False
+        snapshot = SimpleNamespace(
+            raw_question=row.raw_question,
+            source=row.source,
+            reason=row.reason,
+            retrieved_chunks=row.retrieved_chunks,
+        )
+
+    model = model_factory()
+    normalization = await normalize_question(
+        snapshot, model, timeout=timeout
+    )
+
+    async with session_factory() as session:
+        pending = await list_queue(
+            session,
+            status="待审",
+            limit=settings.flywheel_dedupe_candidate_limit,
+        )
+        candidates = [(gap.id, gap.normalized_question) for gap in pending]
+
+    duplicate_id = await find_duplicate(
+        normalization.normalized_question,
+        candidates,
+        model,
+        timeout=timeout,
+    )
+
+    async with session_factory() as session:
+        if duplicate_id is not None:
+            await merge_and_link(
+                session,
+                gap_id=duplicate_id,
+                low_confidence_id=row_id,
+            )
+        else:
+            await create_and_link(
+                session,
+                normalized_question=normalization.normalized_question,
+                ai_suggested_answer=normalization.suggested_answer,
+                low_confidence_id=row_id,
+            )
+    return True
+
+
+async def process_pending_once(
+    *,
+    session_factory,
+    model_factory: Callable[[], Any],
+    batch_size: int = 5,
+    timeout: float = 15.0,
+    cooldowns: dict[int, tuple[int, float]] | None = None,
+    now: Callable[[], float] = time.monotonic,
+) -> int:
+    """扫一轮未归并行并处理至多 batch_size 条；返回成功处理条数。"""
+    if cooldowns is None:
+        cooldowns = {}
+    current = now()
+
+    async with session_factory() as session:
+        rows = list(
+            await session.scalars(
+                select(LowConfidenceQuestion)
+                .where(LowConfidenceQuestion.matched_review_id.is_(None))
+                .order_by(LowConfidenceQuestion.id)
+                .limit(max(batch_size * 3, batch_size))
+            )
+        )
+
+    selected_ids: list[int] = []
+    for row in rows:
+        entry = cooldowns.get(row.id)
+        if entry is not None and entry[1] > current:
+            continue
+        selected_ids.append(row.id)
+        if len(selected_ids) >= batch_size:
+            break
+
+    processed = 0
+    for row_id in selected_ids:
+        try:
+            ok = await process_row(
+                row_id,
+                session_factory=session_factory,
+                model_factory=model_factory,
+                timeout=timeout,
+            )
+        except Exception as exc:  # noqa: BLE001 - 单条失败不拖垮整批
+            attempts = cooldowns.get(row_id, (0, 0.0))[0] + 1
+            delay = min(
+                COOLDOWN_BASE_SECONDS * (2 ** (attempts - 1)),
+                COOLDOWN_MAX_SECONDS,
+            )
+            cooldowns[row_id] = (attempts, now() + delay)
+            logger.warning(
+                "飞轮处理失败 low_confidence_id=%s attempts=%s：%s",
+                row_id,
+                attempts,
+                exc,
+            )
+            continue
+        if ok:
+            cooldowns.pop(row_id, None)
+            processed += 1
+    return processed
