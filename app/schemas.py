@@ -97,6 +97,13 @@ class FeedbackRequest(BaseModel):
     question: str = Field(max_length=4000)
 
 
+class ReviewApproveRequest(BaseModel):
+    """POST /api/review/queue/{id}/approve 请求体。"""
+
+    normalized_question: str | None = None
+    approved_answer: str
+
+
 class ExtractRequest(BaseModel):
     """POST /api/extract 请求体。
 

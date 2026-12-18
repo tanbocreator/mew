@@ -29,7 +29,7 @@ from app.flywheel import FlywheelWorker
 from app.llm import get_chat_model
 from app.logging_setup import configure_logging
 from app.rag.lifecycle import close_rag_clients, warmup_rag
-from app.routers import actions, chat, conversations, extract, feedback
+from app.routers import actions, chat, conversations, extract, feedback, review
 from app.tools.catalog import catalog
 from app.tracing import flush_tracing
 from app.write_queue import WriteQueue
@@ -156,6 +156,7 @@ app.include_router(extract.router)
 app.include_router(actions.router)
 app.include_router(conversations.router)
 app.include_router(feedback.router)
+app.include_router(review.router)
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
 
