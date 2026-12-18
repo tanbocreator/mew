@@ -203,6 +203,12 @@ async def index() -> FileResponse:
     return FileResponse(STATIC_DIR / "index.html")
 
 
+@app.get("/admin", include_in_schema=False)
+async def admin() -> FileResponse:
+    """审核后台管理页：待审队列 + 评估趋势。"""
+    return FileResponse(STATIC_DIR / "admin.html")
+
+
 @app.get("/health")
 async def health() -> dict[str, str]:
     """给部署和冒烟脚本用：进程活着就返回 200，不碰上游。"""

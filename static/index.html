@@ -1061,6 +1061,22 @@ function saveFeedback(turn, rating) {
   }
 }
 
+/** ch09：👎 未解决反馈落后端问题池；失败静默，不影响页面锁定与本地台账。 */
+function reportDownFeedback(turn) {
+  if (activeConversationId == null || !turn.serverTurnId) return;
+  fetch("/api/feedback", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      conversation_id: activeConversationId,
+      user_id: userId,
+      turn_id: turn.serverTurnId,
+      rating: "down",
+      question: turn.question,
+    }),
+  }).catch(() => {});
+}
+
 function clearCiteActive(bubble) {
   for (const btn of bubble.querySelectorAll(".cite")) btn.classList.remove("active");
 }
@@ -1197,6 +1213,7 @@ function addFeedback(bubble, turn) {
     if (locked) return;
     locked = true;
     saveFeedback(turn, "down");
+    reportDownFeedback(turn);
     lock("down");
   });
 }
@@ -1273,6 +1290,7 @@ function handle(event, data, turn) {
     // 回答到此完整：重绘文字、挂引用按钮和反馈条。出错轮不重绘，
     // 免得把已经显示的错误信息擦掉。
     turn.renderedDone = true;
+    if (payload.turn_id) turn.serverTurnId = payload.turn_id;
     if (!turn.errored) renderAnswer(turn);
     // 新会话的第一轮结束后才有 conversation_id：回填并刷新侧栏。
     if (payload.conversation_id != null && activeConversationId === null) {
@@ -1317,6 +1335,7 @@ function makeTurn(question, el, caret, thinking) {
     errored: false,
     question,
     turnId: crypto.randomUUID(),
+    serverTurnId: null,
     actions: null,
     actionRow: null,
     actionButtons: new Map(),

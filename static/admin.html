@@ -1,0 +1,464 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mew 客服 · 审核后台</title>
+<style>
+  :root {
+    --bg: #f6f4ef;
+    --card: #fffdf8;
+    --ink: #2a2622;
+    --muted: #7a7268;
+    --line: #e4ded4;
+    --accent: #c96f3b;
+    --accent-deep: #9c4f22;
+    --green: #237a4b;
+    --red: #b3261e;
+    --red-bg: #fbe9e7;
+    --green-bg: #e8f5ee;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 24px;
+    background: var(--bg);
+    color: var(--ink);
+    font: 14px/1.6 -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  }
+  h1 { font-size: 20px; margin: 0 0 4px; }
+  h2 { font-size: 16px; margin: 0 0 12px; }
+  h3 { font-size: 14px; margin: 18px 0 8px; color: var(--muted); }
+  .sub { color: var(--muted); margin-bottom: 20px; }
+  .card {
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    padding: 16px 18px;
+    margin-bottom: 20px;
+  }
+  .toolbar { display: flex; gap: 10px; align-items: center; margin-bottom: 12px; flex-wrap: wrap; }
+  select, textarea {
+    font: inherit;
+    color: var(--ink);
+    background: #fff;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    padding: 6px 10px;
+  }
+  textarea { width: 100%; min-height: 70px; resize: vertical; }
+  button {
+    font: inherit;
+    cursor: pointer;
+    border-radius: 8px;
+    border: 1px solid var(--line);
+    background: #fff;
+    color: var(--ink);
+    padding: 6px 12px;
+  }
+  button:hover:not(:disabled) { border-color: var(--accent); color: var(--accent-deep); }
+  button:disabled { opacity: .5; cursor: default; }
+  button.primary { background: var(--accent); color: #fff; border-color: var(--accent); }
+  button.primary:hover:not(:disabled) { background: var(--accent-deep); color: #fff; }
+  button.danger:hover:not(:disabled) { border-color: var(--red); color: var(--red); }
+  button.small { padding: 3px 9px; font-size: 13px; margin-right: 6px; }
+  table { width: 100%; border-collapse: collapse; }
+  th, td { text-align: left; padding: 8px 8px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { color: var(--muted); font-weight: 600; font-size: 13px; }
+  td.num { width: 70px; font-variant-numeric: tabular-nums; }
+  td.ops { white-space: nowrap; width: 190px; }
+  td.metric { font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .muted { color: var(--muted); }
+  .msg { color: var(--muted); font-size: 13px; }
+  .msg.error { color: var(--red); }
+  .hidden { display: none !important; }
+  .detail { margin-top: 16px; border-top: 1px dashed var(--line); padding-top: 14px; }
+  .form-row { margin-bottom: 10px; }
+  .form-row label { display: block; font-size: 13px; color: var(--muted); margin-bottom: 4px; }
+  .detail-actions { display: flex; gap: 10px; align-items: center; margin-bottom: 8px; }
+  .raw-item { border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; margin-bottom: 10px; background: #fff; }
+  .raw-head { display: flex; gap: 8px; align-items: center; margin-bottom: 4px; font-size: 12px; color: var(--muted); }
+  .badge { display: inline-block; padding: 1px 8px; border-radius: 99px; background: #f0e7dc; color: var(--accent-deep); font-size: 12px; }
+  .raw-question { font-weight: 600; margin: 2px 0; }
+  .chunk { margin-top: 8px; padding: 8px 10px; background: #faf7f1; border-radius: 8px; font-size: 13px; }
+  .chunk .line { margin: 1px 0; }
+  .chunk .score { color: var(--muted); font-size: 12px; }
+  .trend-charts { display: flex; gap: 14px; flex-wrap: wrap; margin-bottom: 12px; }
+  .spark { border: 1px solid var(--line); border-radius: 8px; padding: 6px 8px; background: #fff; }
+  .spark-label { font-size: 12px; color: var(--muted); margin-bottom: 2px; }
+  .spark-label b { color: var(--ink); }
+  .delta { font-size: 12px; margin-left: 4px; }
+  .delta.down { color: var(--red); font-weight: 700; }
+  .delta.up { color: var(--green); }
+  tr.latest td { background: #fff8ee; }
+</style>
+</head>
+<body>
+  <h1>Mew 客服 · 审核后台</h1>
+  <div class="sub">待审队列审核（通过即写入知识库）与自动化评估趋势</div>
+
+  <section class="card">
+    <h2>待审队列</h2>
+    <div class="toolbar">
+      <label for="status-filter" class="muted">状态</label>
+      <select id="status-filter">
+        <option value="待审" selected>待审</option>
+        <option value="通过">通过</option>
+        <option value="驳回">驳回</option>
+        <option value="全部">全部</option>
+      </select>
+      <button id="refresh-btn" type="button">刷新</button>
+      <span id="queue-msg" class="msg"></span>
+    </div>
+    <table id="queue-table">
+      <thead>
+        <tr><th>标准化问题</th><th>出现次数</th><th>示例答案</th><th>操作</th></tr>
+      </thead>
+      <tbody id="queue-body"></tbody>
+    </table>
+
+    <div id="detail-panel" class="detail hidden">
+      <h2 id="detail-title"></h2>
+      <div class="form-row">
+        <label for="edit-question">标准化问题（可修改）</label>
+        <textarea id="edit-question"></textarea>
+      </div>
+      <div class="form-row">
+        <label for="edit-answer">核准答案（通过后写入知识库）</label>
+        <textarea id="edit-answer"></textarea>
+      </div>
+      <div class="detail-actions">
+        <button id="approve-btn" class="primary" type="button">通过并写入知识库</button>
+        <button id="reject-btn" class="danger" type="button">驳回</button>
+        <span id="detail-msg" class="msg"></span>
+      </div>
+      <h3>归并进来的用户原话与当时召回片段</h3>
+      <div id="raw-list"></div>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>评估趋势</h2>
+    <div id="trend-empty" class="muted hidden"></div>
+    <div id="trend-note" class="msg hidden"></div>
+    <div id="trend-charts" class="trend-charts"></div>
+    <table id="trend-table">
+      <thead>
+        <tr>
+          <th>时间</th><th>触发</th><th>Recall@1</th><th>Recall@3</th>
+          <th>Recall@5</th><th>Recall@10</th><th>MRR@10</th><th>Faithfulness</th>
+        </tr>
+      </thead>
+      <tbody id="trend-body"></tbody>
+    </table>
+  </section>
+
+<script>
+const state = { status: "待审", detail: null, runs: [] };
+
+const METRICS = [
+  { key: "recall_at_1", label: "Recall@1" },
+  { key: "recall_at_3", label: "Recall@3" },
+  { key: "recall_at_5", label: "Recall@5" },
+  { key: "recall_at_10", label: "Recall@10" },
+  { key: "mrr_at_10", label: "MRR@10" },
+  { key: "faithfulness", label: "Faithfulness" },
+];
+
+const statusFilter = document.getElementById("status-filter");
+const refreshBtn = document.getElementById("refresh-btn");
+const queueMsg = document.getElementById("queue-msg");
+const queueBody = document.getElementById("queue-body");
+const detailPanel = document.getElementById("detail-panel");
+const detailTitle = document.getElementById("detail-title");
+const editQuestion = document.getElementById("edit-question");
+const editAnswer = document.getElementById("edit-answer");
+const approveBtn = document.getElementById("approve-btn");
+const rejectBtn = document.getElementById("reject-btn");
+const detailMsg = document.getElementById("detail-msg");
+const rawList = document.getElementById("raw-list");
+const trendEmpty = document.getElementById("trend-empty");
+const trendNote = document.getElementById("trend-note");
+const trendCharts = document.getElementById("trend-charts");
+const trendBody = document.getElementById("trend-body");
+
+function el(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text != null) node.textContent = String(text);
+  return node;
+}
+
+function setMsg(node, text, isError) {
+  node.textContent = text || "";
+  node.className = isError ? "msg error" : "msg";
+}
+
+async function api(url, options) {
+  const resp = await fetch(url, options);
+  if (!resp.ok) {
+    let detail = resp.statusText || ("HTTP " + resp.status);
+    try {
+      const body = await resp.json();
+      if (body && typeof body.detail === "string") detail = body.detail;
+      else if (body && body.detail) detail = JSON.stringify(body.detail);
+    } catch (e) { /* ignore */ }
+    throw new Error(detail);
+  }
+  return resp.json();
+}
+
+async function loadQueue() {
+  const status = statusFilter.value;
+  const query = status && status !== "全部"
+    ? "?status=" + encodeURIComponent(status)
+    : "";
+  setMsg(queueMsg, "加载中…", false);
+  try {
+    const data = await api("/api/review/queue" + query);
+    renderQueue(Array.isArray(data.items) ? data.items : []);
+    setMsg(queueMsg, "", false);
+  } catch (err) {
+    setMsg(queueMsg, "加载失败：" + err.message, true);
+  }
+}
+
+function renderQueue(items) {
+  queueBody.replaceChildren();
+  if (!items.length) {
+    const tr = el("tr");
+    const td = el("td", "muted", "暂无待审问题");
+    td.colSpan = 4;
+    tr.appendChild(td);
+    queueBody.appendChild(tr);
+    return;
+  }
+  for (const item of items) {
+    const tr = el("tr");
+    tr.appendChild(el("td", "q", item.normalized_question));
+    tr.appendChild(el("td", "num", item.occurrence_count));
+    const summary = item.ai_suggested_answer || "";
+    tr.appendChild(
+      el("td", "a", summary.length > 60 ? summary.slice(0, 60) + "…" : (summary || "—"))
+    );
+    const ops = el("td", "ops");
+    const viewBtn = el("button", "small", "查看/审核");
+    viewBtn.type = "button";
+    viewBtn.addEventListener("click", () => openDetail(item.id));
+    ops.appendChild(viewBtn);
+    if (item.review_status === "待审") {
+      const rejectInline = el("button", "small danger", "驳回");
+      rejectInline.type = "button";
+      rejectInline.addEventListener("click", () => rejectGap(item.id));
+      ops.appendChild(rejectInline);
+    }
+    tr.appendChild(ops);
+    queueBody.appendChild(tr);
+  }
+}
+
+async function openDetail(gapId) {
+  try {
+    const detail = await api("/api/review/queue/" + gapId);
+    state.detail = detail;
+    detailPanel.classList.remove("hidden");
+    detailTitle.textContent =
+      "审核缺口 #" + detail.id +
+      "（出现 " + detail.occurrence_count + " 次 · " + detail.review_status + "）";
+    editQuestion.value = detail.normalized_question || "";
+    editAnswer.value = detail.approved_answer || detail.ai_suggested_answer || "";
+    setMsg(detailMsg, "", false);
+    const editable = detail.review_status === "待审";
+    approveBtn.disabled = !editable;
+    rejectBtn.disabled = !editable;
+    renderRawQuestions(Array.isArray(detail.raw_questions) ? detail.raw_questions : []);
+  } catch (err) {
+    setMsg(queueMsg, "详情加载失败：" + err.message, true);
+  }
+}
+
+function renderRawQuestions(raws) {
+  rawList.replaceChildren();
+  if (!raws.length) {
+    rawList.appendChild(el("div", "muted", "没有归并进来的用户原话"));
+    return;
+  }
+  for (const raw of raws) {
+    const box = el("div", "raw-item");
+    const head = el("div", "raw-head");
+    head.appendChild(el("span", "badge", raw.source || "未知来源"));
+    head.appendChild(el("span", "", raw.created_at || ""));
+    box.appendChild(head);
+    box.appendChild(el("div", "raw-question", raw.raw_question || ""));
+    if (raw.reason) box.appendChild(el("div", "muted", "入池原因：" + raw.reason));
+
+    const chunks = raw.retrieved_chunks;
+    if (chunks === null || chunks === undefined) {
+      box.appendChild(el("div", "muted", "该轮无检索快照（没走检索）"));
+    } else if (!Array.isArray(chunks) || chunks.length === 0) {
+      box.appendChild(el("div", "muted", "检索无命中"));
+    } else {
+      for (const chunk of chunks) {
+        const c = el("div", "chunk");
+        if (chunk.section_path) c.appendChild(el("div", "line", "章节：" + chunk.section_path));
+        c.appendChild(el("div", "line", "问：" + (chunk.question || "")));
+        c.appendChild(el("div", "line", "答：" + (chunk.answer || "")));
+        c.appendChild(
+          el("div", "score",
+            "score=" + chunk.score + " / rerank_score=" + chunk.rerank_score)
+        );
+        box.appendChild(c);
+      }
+    }
+    rawList.appendChild(box);
+  }
+}
+
+async function approveCurrent() {
+  if (!state.detail) return;
+  const body = {
+    normalized_question: editQuestion.value,
+    approved_answer: editAnswer.value,
+  };
+  try {
+    const out = await api(
+      "/api/review/queue/" + state.detail.id + "/approve",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      }
+    );
+    setMsg(detailMsg, "已通过并写入知识库（chunk #" + out.chunk_id + "）", false);
+    await loadQueue();
+    await loadTrend();
+  } catch (err) {
+    setMsg(detailMsg, "通过失败：" + err.message, true);
+  }
+}
+
+async function rejectCurrent() {
+  if (!state.detail) return;
+  try {
+    await rejectGap(state.detail.id, true);
+  } catch (err) {
+    setMsg(detailMsg, "驳回失败：" + err.message, true);
+  }
+}
+
+async function rejectGap(gapId, fromDetail) {
+  try {
+    await api("/api/review/queue/" + gapId + "/reject", { method: "POST" });
+    if (state.detail && state.detail.id === gapId) {
+      state.detail = null;
+      detailPanel.classList.add("hidden");
+    }
+    if (!fromDetail) setMsg(queueMsg, "已驳回 #" + gapId, false);
+    await loadQueue();
+  } catch (err) {
+    setMsg(queueMsg, "驳回失败：" + err.message, true);
+    throw err;
+  }
+}
+
+function formatMetric(value) {
+  return typeof value === "number" && Number.isFinite(value) ? value.toFixed(3) : "—";
+}
+
+async function loadTrend() {
+  try {
+    const data = await api("/api/eval/runs?limit=30");
+    state.runs = Array.isArray(data.runs) ? data.runs : [];
+    renderTrend();
+  } catch (err) {
+    state.runs = [];
+    trendCharts.innerHTML = "";
+    trendBody.replaceChildren();
+    trendEmpty.textContent = "趋势加载失败：" + err.message;
+    trendEmpty.classList.remove("hidden");
+  }
+}
+
+function renderTrend() {
+  const runs = state.runs;
+  trendCharts.innerHTML = "";
+  trendBody.replaceChildren();
+  if (!runs.length) {
+    trendEmpty.textContent = "暂无评估数据（先跑一轮：uv run python -m eval.run_eval_pipeline --manual）";
+    trendEmpty.classList.remove("hidden");
+    trendNote.classList.add("hidden");
+    return;
+  }
+  trendEmpty.classList.add("hidden");
+  if (runs.length === 1) {
+    trendNote.textContent = "仅 1 轮数据，再跑一轮后显示趋势对比";
+    trendNote.classList.remove("hidden");
+  } else {
+    trendNote.classList.add("hidden");
+  }
+
+  const W = 180, H = 36;
+  let chartsHtml = "";
+  for (const m of METRICS) {
+    const vals = runs.map((r) => Number(r.metrics ? r.metrics[m.key] : NaN));
+    const finite = vals.filter(Number.isFinite);
+    if (!finite.length) continue;
+    const min = Math.min(...finite);
+    const max = Math.max(...finite);
+    const span = max - min || 1;
+    const points = vals.map((v, i) => {
+      const x = runs.length === 1 ? W / 2 : 4 + (i * (W - 8)) / (runs.length - 1);
+      const y = H - 4 - (((Number.isFinite(v) ? v : min) - min) / span) * (H - 8);
+      return x.toFixed(1) + "," + y.toFixed(1);
+    }).join(" ");
+    const last = vals[vals.length - 1];
+    const prev = vals.length > 1 ? vals[vals.length - 2] : null;
+    const down = prev != null && Number.isFinite(last) && Number.isFinite(prev) && last < prev - 1e-9;
+    chartsHtml +=
+      '<div class="spark"><div class="spark-label">' + m.label + " <b>" +
+      formatMetric(last) + "</b></div>" +
+      '<svg viewBox="0 0 ' + W + " " + H + '" width="' + W + '" height="' + H + '">' +
+      '<polyline fill="none" stroke="' + (down ? "#e5484d" : "#30a46c") +
+      '" stroke-width="2" points="' + points + '"></polyline></svg></div>';
+  }
+  trendCharts.innerHTML = chartsHtml;
+
+  runs.forEach((run, idx) => {
+    const tr = el("tr");
+    if (idx === runs.length - 1) tr.className = "latest";
+    const stamp = run.created_at ? String(run.created_at).replace("T", " ").slice(0, 19) : "—";
+    tr.appendChild(el("td", "", stamp));
+    tr.appendChild(el("td", "", run.triggered_by || "—"));
+    const cur = run.metrics || {};
+    const prevMetrics = idx > 0 ? (runs[idx - 1].metrics || {}) : null;
+    for (const m of METRICS) {
+      const td = el("td", "metric");
+      const value = cur[m.key];
+      td.textContent = formatMetric(value);
+      if (prevMetrics) {
+        const before = prevMetrics[m.key];
+        if (typeof value === "number" && typeof before === "number") {
+          const diff = value - before;
+          let arrow = " — 0";
+          let cls = "delta";
+          if (diff < -1e-9) { arrow = " ▼ " + diff.toFixed(3); cls = "delta down"; }
+          else if (diff > 1e-9) { arrow = " ▲ +" + diff.toFixed(3); cls = "delta up"; }
+          td.appendChild(el("span", cls, arrow));
+        }
+      }
+      tr.appendChild(td);
+    }
+    trendBody.appendChild(tr);
+  });
+}
+
+statusFilter.addEventListener("change", loadQueue);
+refreshBtn.addEventListener("click", loadQueue);
+approveBtn.addEventListener("click", approveCurrent);
+rejectBtn.addEventListener("click", rejectCurrent);
+
+loadQueue();
+loadTrend();
+</script>
+</body>
+</html>
