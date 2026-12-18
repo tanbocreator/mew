@@ -81,6 +81,12 @@ class Nodes:
             and bool(pending_intent)
         )
 
+        cleared = {
+            "candidates": [],
+            "citations": [],
+            "retrieval_snapshot": None,
+            "retrieval_error": None,
+        }
         if resume:
             # 续跑轮用 pending_query（补全前的问题）+ 已选订单再补全一次；
             # 不重新分类，意图就是等槽位时那个。
@@ -104,6 +110,7 @@ class Nodes:
                 "exit_route": ExitRoute.REFUND.value,
                 "resume_refund": True,
             }
+            update.update(cleared)
             if removed:
                 logger.warning(
                     "清理尾部不完整轮次：turn=%s removed=%s", turn, removed
@@ -141,6 +148,7 @@ class Nodes:
             "pending_write": None,
             "agent_continuation": False,
             "resume_decision": None,
+            **cleared,
         }
         if removed:
             logger.warning(
@@ -242,7 +250,11 @@ class Nodes:
         self._stage("retrieve_knowledge", turn=turn, query_chars=len(question))
 
         if not question.strip():
-            return {"candidates": [], "retrieval_error": None}
+            return {
+                "candidates": [],
+                "retrieval_error": None,
+                "retrieval_snapshot": [],
+            }
 
         plan = QueryPlan(
             canonical=question,
@@ -258,11 +270,15 @@ class Nodes:
             return {
                 "candidates": [],
                 "retrieval_error": f"{type(exc).__name__}: {exc}",
+                "retrieval_snapshot": None,
             }
 
         return {
             "candidates": [asdict(hit) for hit in hits],
             "retrieval_error": None,
+            "retrieval_snapshot": snapshot_hits(
+                hits, settings.low_confidence_snapshot_top_n
+            ),
         }
 
     async def acquire_order(self, state: ChatState) -> dict:
@@ -403,11 +419,15 @@ class Nodes:
             return {
                 "candidates": [],
                 "retrieval_error": f"{type(exc).__name__}: {exc}",
+                "retrieval_snapshot": None,
             }
 
         return {
             "candidates": [asdict(hit) for hit in hits],
             "retrieval_error": None,
+            "retrieval_snapshot": snapshot_hits(
+                hits, settings.low_confidence_snapshot_top_n
+            ),
         }
 
     async def offer_refund(self, state: ChatState) -> dict:

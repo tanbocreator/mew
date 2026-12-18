@@ -72,6 +72,11 @@ async def query_faq(
         category=category,
         plan=plan,
     )
+    artifacts = current_turn_artifacts.get()
+    if artifacts is not None:
+        artifacts.retrieval_snapshot = snapshot_hits(
+            hits, settings.low_confidence_snapshot_top_n
+        )
     decision = await assess_evidence(question, hits)
 
     if decision.status == "not_found":

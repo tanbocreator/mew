@@ -112,6 +112,8 @@ class ChatState(TypedDict, total=False):
     intent_reason: str
     exit_route: str
     candidates: list[dict[str, Any]]
+    # ch09：当轮召回片段快照（原文+得分），👎 回捞用；每轮入口清空。
+    retrieval_snapshot: list[dict[str, Any]] | None
     retrieval_error: str | None
     gate_status: str | None
     gate_reason: str | None

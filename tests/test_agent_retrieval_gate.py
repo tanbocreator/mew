@@ -7,6 +7,7 @@ import pytest
 
 from app.agent.nodes import Nodes, gate_key
 from app.config import settings
+from app.rag.evidence import snapshot_hits
 from app.rag.retrieval import RetrievedChunk
 from tests.agent_fakes import make_deps
 
@@ -49,7 +50,13 @@ async def test_retrieve_knowledge_stores_dict_candidates():
         {"resolved_query": "邮费是多少", "turn_id": "t"}
     )
 
-    assert update == {"candidates": [asdict(chunk)], "retrieval_error": None}
+    assert update == {
+        "candidates": [asdict(chunk)],
+        "retrieval_error": None,
+        "retrieval_snapshot": snapshot_hits(
+            [chunk], settings.low_confidence_snapshot_top_n
+        ),
+    }
     assert events[0]["node"] == "retrieve_knowledge"
 
 
@@ -236,3 +243,44 @@ async def test_gate_refund_without_hits_still_not_found():
 
     assert update["gate_status"] == "not_found"
     assert recorded[0]["retrieved_chunks"] == []
+
+
+@pytest.mark.asyncio
+async def test_retrieve_knowledge_empty_hits_snapshot_is_empty_list():
+    async def retrieve(question: str, plan) -> list[RetrievedChunk]:
+        return []
+
+    nodes, _ = _nodes(retrieve=retrieve)
+
+    update = await nodes.retrieve_knowledge(
+        {"resolved_query": "邮费是多少", "turn_id": "t"}
+    )
+
+    assert update["candidates"] == []
+    assert update["retrieval_snapshot"] == []
+    assert update["retrieval_error"] is None
+
+
+@pytest.mark.asyncio
+async def test_retrieve_policy_also_records_snapshot():
+    chunk = _chunk()
+
+    async def expand(question, order):
+        return [question]
+
+    async def retrieve_multi(queries, plan):
+        return [chunk]
+
+    nodes, _ = _nodes(expand_queries=expand, retrieve_multi=retrieve_multi)
+
+    update = await nodes.retrieve_policy(
+        {
+            "resolved_query": "订单 1001 能退吗",
+            "refund_order": {"order_id": "1001"},
+            "turn_id": "t",
+        }
+    )
+
+    assert update["retrieval_error"] is None
+    assert update["retrieval_snapshot"][0]["chunk_id"] == 1
+    assert update["retrieval_snapshot"][0]["answer"] == "满 99 包邮"

@@ -46,6 +46,8 @@ class TurnArtifacts:
     """
 
     citations: list = field(default_factory=list)
+    # ch09：本轮 query_faq 检索到的 Top 片段快照（👎 回捞用）。
+    retrieval_snapshot: list[dict] | None = None
 
 
 current_turn_artifacts: ContextVar[TurnArtifacts | None] = ContextVar(

@@ -142,6 +142,13 @@ def _fallback_work(
     return work
 
 
+def _with_snapshot(update: dict, artifacts: TurnArtifacts) -> dict:
+    """把本轮 query_faq 的检索快照带回 state（没有就不加键）。"""
+    if artifacts.retrieval_snapshot is not None:
+        update["retrieval_snapshot"] = artifacts.retrieval_snapshot
+    return update
+
+
 def _budget_result(
     produced: list,
     actions: list[dict],
@@ -149,6 +156,7 @@ def _budget_result(
     tool_calls: int,
     used: int,
     emit: Emit,
+    snapshot: list[dict] | None = None,
 ) -> dict:
     """超步数/超预算的统一收尾：固定话术 + 转人工建议。"""
     final_text = AGENT_BUDGET_REPLY
@@ -162,7 +170,7 @@ def _budget_result(
         ]
     emit({"type": "actions", "items": actions})
 
-    return {
+    update = {
         "messages": produced,
         "reply": final_text,
         "actions": actions,
@@ -170,6 +178,9 @@ def _budget_result(
         "agent_tool_calls": tool_calls,
         "approximate_tokens": used,
     }
+    if snapshot is not None:
+        update["retrieval_snapshot"] = snapshot
+    return update
 
 
 async def run_react_loop(
@@ -377,7 +388,13 @@ async def run_react_loop(
                 used = estimate_messages_tokens(work)
                 if used - initial_used > budget:
                     return _budget_result(
-                        produced, actions, steps, tool_calls, used, emit
+                        produced,
+                        actions,
+                        steps,
+                        tool_calls,
+                        used,
+                        emit,
+                        artifacts.retrieval_snapshot,
                     )
                 continue
 
@@ -388,14 +405,17 @@ async def run_react_loop(
                 emit({"type": "token", "text": final_text})
 
             used = estimate_messages_tokens(work)
-            return {
-                "messages": produced,
-                "reply": final_text,
-                "actions": actions,
-                "agent_steps": steps,
-                "agent_tool_calls": tool_calls,
-                "approximate_tokens": used,
-            }
+            return _with_snapshot(
+                {
+                    "messages": produced,
+                    "reply": final_text,
+                    "actions": actions,
+                    "agent_steps": steps,
+                    "agent_tool_calls": tool_calls,
+                    "approximate_tokens": used,
+                },
+                artifacts,
+            )
 
         calls = valid_calls[:per_step]
         if len(valid_calls) > len(calls):
@@ -421,20 +441,23 @@ async def run_react_loop(
             work.append(ai_message)
             produced.append(ai_message)
             used = estimate_messages_tokens(work)
-            return {
-                "messages": produced,
-                "reply": None,
-                "actions": actions,
-                "agent_steps": steps,
-                "agent_tool_calls": tool_calls,
-                "approximate_tokens": used,
-                "pending_write": {
-                    "calls": calls,
-                    "ai_message_id": ai_message.id,
-                    "preamble": preamble,
-                    "stage": "awaiting_confirmation",
+            return _with_snapshot(
+                {
+                    "messages": produced,
+                    "reply": None,
+                    "actions": actions,
+                    "agent_steps": steps,
+                    "agent_tool_calls": tool_calls,
+                    "approximate_tokens": used,
+                    "pending_write": {
+                        "calls": calls,
+                        "ai_message_id": ai_message.id,
+                        "preamble": preamble,
+                        "stage": "awaiting_confirmation",
+                    },
                 },
-            }
+                artifacts,
+            )
         work.append(ai_message)
         produced.append(ai_message)
 
@@ -494,9 +517,21 @@ async def run_react_loop(
         used = estimate_messages_tokens(work)
         if used - initial_used > budget:
             return _budget_result(
-                produced, actions, steps, tool_calls, used, emit
+                produced,
+                actions,
+                steps,
+                tool_calls,
+                used,
+                emit,
+                artifacts.retrieval_snapshot,
             )
 
     return _budget_result(
-        produced, actions, steps, tool_calls, used, emit
+        produced,
+        actions,
+        steps,
+        tool_calls,
+        used,
+        emit,
+        artifacts.retrieval_snapshot,
     )
