@@ -215,5 +215,25 @@ class Settings(BaseSettings):
     conversation_list_limit: int = 50
     conversation_history_limit: int = 500
 
+    # ── ch09 可观测性与数据飞轮 ──
+    # Langfuse 自部署（三项都非空才启用 tracing；缺任一项全 no-op）。
+    langfuse_base_url: str = ""
+    langfuse_public_key: str = ""
+    langfuse_secret_key: str = ""
+    # 知识类 evidence_confidence 阈值：Task 2 校准后用实测值替换 0.5。
+    evidence_confidence_threshold: float = 0.5
+    # 落池召回快照取 Top 几条（原文 + 得分）。
+    low_confidence_snapshot_top_n: int = 5
+    # 飞轮后台轮询 worker。
+    flywheel_enabled: bool = True
+    flywheel_poll_interval_seconds: float = 3.0
+    flywheel_batch_size: int = 5
+    flywheel_llm_timeout_seconds: float = 15.0
+    # 查重候选上限（待审队列每次最多比较多少条）。
+    flywheel_dedupe_candidate_limit: int = 100
+    # 自动化评估定时任务。
+    eval_schedule_enabled: bool = True
+    eval_schedule_interval_hours: float = 24.0
+
 
 settings = Settings()

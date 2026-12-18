@@ -68,3 +68,29 @@ async def test_invalid_source_raises_before_writing(sqlite_session_factory) -> N
                 reason=None,
             )
         assert await count_low_confidence(s) == 0
+
+
+@pytest.mark.asyncio
+async def test_insert_with_retrieved_chunks_json(sqlite_session_factory):
+    snap = [
+        {
+            "chunk_id": 1,
+            "section_path": None,
+            "question": "q",
+            "answer": "a",
+            "score": 0.1,
+            "rerank_score": 0.2,
+        }
+    ]
+    async with sqlite_session_factory() as s:
+        rid = await insert_low_confidence(
+            s,
+            conversation_id=None,
+            raw_question="问题",
+            source="self_check",
+            reason="r",
+            retrieved_chunks=snap,
+        )
+        row = await s.get(LowConfidenceQuestion, rid)
+        assert row.retrieved_chunks == snap
+        assert row.matched_review_id is None

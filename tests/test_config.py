@@ -141,3 +141,19 @@ def test_ch07_context_settings_defaults():
     }
     for name, value in expected.items():
         assert getattr(s, name) == value, name
+
+
+def test_ch09_settings_defaults():
+    s = Settings(_env_file=None, llm_base_url="x", llm_api_key="y", llm_model="z")
+    assert s.evidence_confidence_threshold == 0.5
+    assert s.low_confidence_snapshot_top_n == 5
+    assert s.flywheel_enabled is True
+    assert s.flywheel_poll_interval_seconds == 3.0
+    assert s.flywheel_batch_size == 5
+    assert s.flywheel_llm_timeout_seconds == 15.0
+    assert s.flywheel_dedupe_candidate_limit == 100
+    assert s.eval_schedule_enabled is True
+    assert s.eval_schedule_interval_hours == 24.0
+    assert s.langfuse_base_url == ""
+    assert s.langfuse_public_key == ""
+    assert s.langfuse_secret_key == ""

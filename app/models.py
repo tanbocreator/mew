@@ -208,11 +208,57 @@ class QaExtractionStaging(Base):
     )
 
 
+class ReviewQueue(Base):
+    """ch09 飞轮待审队列：一行一个去重后的知识缺口。"""
+
+    __tablename__ = "review_queue"
+
+    id: Mapped[int] = mapped_column(BIGINT_ID, primary_key=True, autoincrement=True)
+    normalized_question: Mapped[str] = mapped_column(String(512), nullable=False)
+    ai_suggested_answer: Mapped[str | None] = mapped_column(Text)
+    occurrence_count: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    review_status: Mapped[str] = mapped_column(
+        Enum("待审", "通过", "驳回", name="review_status"),
+        default="待审",
+        nullable=False,
+    )
+    approved_answer: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, server_default=func.now(), onupdate=func.now()
+    )
+    __table_args__ = (
+        # SQLite 索引名全局唯一：别复用别表的 idx_review_status
+        Index("idx_review_queue_status", "review_status"),
+    )
+
+
+class EvalRun(Base):
+    """ch09 自动化评估流水线：一行一轮，各指标收进 metrics JSON。"""
+
+    __tablename__ = "eval_runs"
+
+    id: Mapped[int] = mapped_column(BIGINT_ID, primary_key=True, autoincrement=True)
+    triggered_by: Mapped[str] = mapped_column(
+        Enum("定时", "手动", name="eval_triggered_by"), default="定时", nullable=False
+    )
+    dataset_size: Mapped[int] = mapped_column(Integer, nullable=False)
+    metrics: Mapped[dict] = mapped_column(JSON, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+    __table_args__ = (
+        # SQLite 全局索引名唯一，避开 low_confidence_questions 的 idx_created_at
+        Index("idx_eval_runs_created_at", "created_at"),
+    )
+
+
 class LowConfidenceQuestion(Base):
     """低置信度问题池（spec §6.2）：检索无命中/证据不足时的用户原话。
 
     本章只写不读；`user_feedback` 入口留给 ch09。`conversation_id`
     可空——评估脚本直调工具时没有会话。
+
+    ch09 加两列：`retrieved_chunks` 存落池时 Top 召回片段快照（原文+得分，
+    没走检索为 NULL）；`matched_review_id` 记查重后归并到的 review_queue 行。
     """
 
     __tablename__ = "low_confidence_questions"
@@ -232,10 +278,17 @@ class LowConfidenceQuestion(Base):
         nullable=False,
     )
     reason: Mapped[str | None] = mapped_column(Text)
+    retrieved_chunks: Mapped[list | None] = mapped_column(JSON, nullable=True)
+    matched_review_id: Mapped[int | None] = mapped_column(
+        BIGINT_ID,
+        ForeignKey("review_queue.id", ondelete="SET NULL"),
+        nullable=True,
+    )
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
     __table_args__ = (
         Index("idx_source", "source"),
         Index("idx_created_at", "created_at"),
+        Index("idx_lcq_matched_review_id", "matched_review_id"),
     )
 
 

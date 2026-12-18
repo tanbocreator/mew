@@ -24,6 +24,7 @@ async def insert_low_confidence(
     raw_question: str,
     source: str,
     reason: str | None,
+    retrieved_chunks: list[dict] | None = None,
 ) -> int:
     """插一条低置信度问题，返回自增 id。"""
     if source not in _ALLOWED_SOURCES:
@@ -33,6 +34,7 @@ async def insert_low_confidence(
         raw_question=raw_question,
         source=source,
         reason=reason,
+        retrieved_chunks=retrieved_chunks,
     )
     session.add(row)
     await session.commit()
