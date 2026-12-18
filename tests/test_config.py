@@ -145,7 +145,7 @@ def test_ch07_context_settings_defaults():
 
 def test_ch09_settings_defaults():
     s = Settings(_env_file=None, llm_base_url="x", llm_api_key="y", llm_model="z")
-    assert s.evidence_confidence_threshold == 0.5
+    assert s.evidence_confidence_threshold == 0.41
     assert s.low_confidence_snapshot_top_n == 5
     assert s.flywheel_enabled is True
     assert s.flywheel_poll_interval_seconds == 3.0

@@ -220,8 +220,10 @@ class Settings(BaseSettings):
     langfuse_base_url: str = ""
     langfuse_public_key: str = ""
     langfuse_secret_key: str = ""
-    # 知识类 evidence_confidence 阈值：Task 2 校准后用实测值替换 0.5。
-    evidence_confidence_threshold: float = 0.5
+    # 知识类 evidence_confidence 阈值：2026-12-18 用 ch04 评估集校准
+    # （scripts.calibrate_evidence_confidence）：阈值 0.41，正例 32/34 通过
+    # （A01/A02 被拦），负例 6/6 拦截，Youden J=0.941。改阈值要重跑校准。
+    evidence_confidence_threshold: float = 0.41
     # 落池召回快照取 Top 几条（原文 + 得分）。
     low_confidence_snapshot_top_n: int = 5
     # 飞轮后台轮询 worker。
