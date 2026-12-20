@@ -24,7 +24,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ```
 main                     ← 真身：ch01 + ch02 + ch03 + ch04 + ch05 + ch06 + ch07 + ch08 + ch09
-                           （2026-12-18 本地合并 ch09；远程 origin/main 尚未推送）
+                           （2026-12-18 本地合并 ch09；2026-12-20 已推送远程 origin/main）
 ch06-intent-routing      ← 历史分支（已合并；远程保留备份）
 ch01-pure-conversation   ← 历史台阶（ch01 实现 + 误带的 ch02 spec），不再用
 ```
@@ -72,7 +72,7 @@ uv run uvicorn app.main:app --reload     # 起服务；聊天页在 http://local
 uv run python -m mcp_servers.logistics   # 物流 MCP Server（127.0.0.1:9101/mcp）
 uv run python -m mcp_servers.after_sales # 售后 MCP Server（127.0.0.1:9102/mcp）
 
-uv run pytest -q                         # 全部单测，749 个，不碰真实上游、不碰真库
+uv run pytest -q                         # 全部单测，761 个，不碰真实上游、不碰真库
 uv run pytest tests/test_db.py -q        # 单个文件
 uv run pytest 'tests/test_db.py::test_name' -q   # 单条用例
 
