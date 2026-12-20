@@ -157,3 +157,14 @@ def test_ch09_settings_defaults():
     assert s.langfuse_base_url == ""
     assert s.langfuse_public_key == ""
     assert s.langfuse_secret_key == ""
+
+
+def test_topics_settings_defaults():
+    s = Settings(_env_file=None, llm_base_url="x", llm_api_key="y", llm_model="z")
+    assert s.topics_enabled is True
+    assert s.topics_poll_interval_seconds == 30.0
+    assert s.topics_batch_min_size == 10
+    assert s.topics_batch_size == 64
+    assert s.topics_service_url == "http://127.0.0.1:9103"
+    assert s.topics_service_timeout_seconds == 15.0
+    assert s.topic_model_dir == "data/topic/model"

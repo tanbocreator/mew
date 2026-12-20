@@ -237,5 +237,18 @@ class Settings(BaseSettings):
     eval_schedule_enabled: bool = True
     eval_schedule_interval_hours: float = 24.0
 
+    # ── ch10 多标签主题分类器 ──
+    # 主应用是否起 TopicWorker：每 poll 秒看未归类问题数，攒够 min_size 才调
+    # 独立推理服务（ONNX CPU，默认 127.0.0.1:9103）按批归类并写 topic_classifications。
+    # 实时对话主链路不调用分类器。
+    topics_enabled: bool = True
+    topics_poll_interval_seconds: float = 30.0
+    topics_batch_min_size: int = 10
+    topics_batch_size: int = 64
+    topics_service_url: str = "http://127.0.0.1:9103"
+    topics_service_timeout_seconds: float = 15.0
+    # 推理服务加载的模型目录（model.onnx + tokenizer/ + labels.json）。
+    topic_model_dir: str = "data/topic/model"
+
 
 settings = Settings()
