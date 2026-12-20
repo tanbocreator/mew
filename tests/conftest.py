@@ -423,3 +423,9 @@ def _no_ch09_background(monkeypatch):
     """单测不启动飞轮 worker / 评估定时器；专门测启停的用例自行覆盖。"""
     monkeypatch.setattr(settings, "flywheel_enabled", False)
     monkeypatch.setattr(settings, "eval_schedule_enabled", False)
+
+
+@pytest.fixture(autouse=True)
+def _no_ch10_background(monkeypatch):
+    """单测不启动主题分类 worker；专门测启停的用例自行覆盖。"""
+    monkeypatch.setattr(settings, "topics_enabled", False)

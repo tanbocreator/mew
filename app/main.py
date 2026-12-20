@@ -38,8 +38,11 @@ from app.routers import (
     extract,
     feedback,
     review,
+    topics,
 )
 from app.tools.catalog import catalog
+from app.topics.client import TopicClient
+from app.topics.worker import TopicWorker
 from app.tracing import flush_tracing
 from app.write_queue import WriteQueue
 
@@ -62,6 +65,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     yield 之后的代码会被跳过，而那种时候恰恰最需要把已入队的东西落下去。
     """
     configure_logging(settings.log_file)
+    app.state.topic_worker = None
     try:
         base_budget = compute_budget()
     except ContextBudgetError as exc:
@@ -102,6 +106,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.summary_manager = summary_manager
 
     flywheel_worker = None
+    topic_worker = None
     eval_scheduler = None
     checkpointer_stack = AsyncExitStack()
     try:
@@ -115,6 +120,16 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             )
             app.state.flywheel_worker = flywheel_worker
             flywheel_worker.start()
+        if settings.topics_enabled:
+            topic_worker = TopicWorker(
+                async_session_factory,
+                lambda: TopicClient(),
+                poll_interval=settings.topics_poll_interval_seconds,
+                batch_min_size=settings.topics_batch_min_size,
+                batch_size=settings.topics_batch_size,
+            )
+            app.state.topic_worker = topic_worker
+            topic_worker.start()
         if settings.eval_schedule_enabled:
             eval_scheduler = EvalScheduler(
                 interval_hours=settings.eval_schedule_interval_hours
@@ -150,8 +165,12 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                 if flywheel_worker is not None:
                     await flywheel_worker.stop()
             finally:
-                if eval_scheduler is not None:
-                    await eval_scheduler.stop()
+                try:
+                    if topic_worker is not None:
+                        await topic_worker.stop()
+                finally:
+                    if eval_scheduler is not None:
+                        await eval_scheduler.stop()
         finally:
             try:
                 await queue.drain()
@@ -179,6 +198,7 @@ app.include_router(conversations.router)
 app.include_router(feedback.router)
 app.include_router(review.router)
 app.include_router(eval_runs.router)
+app.include_router(topics.router)
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
 
