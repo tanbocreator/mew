@@ -369,3 +369,27 @@ class ToolAuditLog(Base):
     retries: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     elapsed_ms: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+
+
+class TopicClassification(Base):
+    """ch10 微调主题分类器旁路批量归类结果：一行 = 一条低置信度问题的多标签。
+
+    `labels` 是 17 类权威类目里命中的若干个（JSON 数组，按 taxonomy 顺序）；
+    `question_id` 唯一（uk_question_id），重跑 upsert 幂等。实时对话主链路
+    不写这张表。
+    """
+
+    __tablename__ = "topic_classifications"
+
+    id: Mapped[int] = mapped_column(BIGINT_ID, primary_key=True, autoincrement=True)
+    question_id: Mapped[int] = mapped_column(
+        BIGINT_ID, ForeignKey("low_confidence_questions.id"), nullable=False
+    )
+    labels: Mapped[list] = mapped_column(JSON, nullable=False)
+    classified_at: Mapped[datetime] = mapped_column(
+        DateTime, server_default=func.now()
+    )
+    __table_args__ = (
+        # MySQL DDL 用 uk_question_id；SQLite 索引名全局唯一，用长名避开撞名
+        Index("idx_topic_classifications_question_id", "question_id", unique=True),
+    )
