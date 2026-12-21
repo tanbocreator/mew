@@ -26,7 +26,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ```
 main                     ← 真身：ch01 + ch02 + ch03 + ch04 + ch05 + ch06 + ch07 + ch08 + ch09 + ch10
                            （2026-12-18 本地合并 ch09；2026-12-20 已推送远程 origin/main；
-                            2026-12-21 本地合并 ch10（fast-forward 到 667be67），尚未推送 origin）
+                            2026-12-21 本地合并 ch10（fast-forward 到 667be67）并推送 origin/main）
 ch06-intent-routing      ← 历史分支（已合并；远程保留备份）
 ch01-pure-conversation   ← 历史台阶（ch01 实现 + 误带的 ch02 spec），不再用
 ```
