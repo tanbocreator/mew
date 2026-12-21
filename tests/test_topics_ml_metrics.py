@@ -143,3 +143,17 @@ def test_topic_dataset_encodes_multihot_and_tokenizer_fields():
     assert item["attention_mask"] == [1, 1, 1]
     assert item["labels"] == [1.0, 0.0, 1.0] + [0.0] * 13 + [0.0]
     assert dataset[1]["labels"][-1] == 1.0
+
+
+def test_replicate_multilabel_only_duplicates_multi():
+    from topic_ml.train import replicate_multilabel
+
+    records = [
+        {"id": "a", "text": "买大了想退", "labels": ["退换货", "尺码"]},
+        {"id": "b", "text": "你好", "labels": ["其他"]},
+    ]
+    snapshot = [dict(r) for r in records]
+    out = replicate_multilabel(records, 2)
+    assert [r["id"] for r in out] == ["a", "b", "dup1-a"]
+    assert records == snapshot
+    assert replicate_multilabel(records, 1) == records

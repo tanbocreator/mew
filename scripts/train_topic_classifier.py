@@ -12,7 +12,7 @@ from pathlib import Path
 
 from topic_ml.io import read_jsonl
 from topic_ml.paths import BASE_MODEL_DIR, MODEL_DIR, TRAIN, TRAIN_AUGMENTED, VAL
-from topic_ml.train import run_training
+from topic_ml.train import replicate_multilabel, run_training
 
 
 def _reconfigure_stdout() -> None:
@@ -35,6 +35,12 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--patience", type=int, default=2)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument(
+        "--multi-replicate",
+        type=int,
+        default=2,
+        help="多标签训练样本重复倍数（2=每条多标签样本额外复制 1 份，默认 2）",
+    )
+    parser.add_argument(
         "--fp16", action=argparse.BooleanOptionalAction, default=True
     )
     args = parser.parse_args(argv)
@@ -43,11 +49,13 @@ def main(argv: list[str] | None = None) -> None:
         if not path.exists():
             print(f"缺少 {path}，请先跑数据流水线（split / augment）")
             raise SystemExit(1)
-    train_records = read_jsonl(TRAIN) + read_jsonl(TRAIN_AUGMENTED)
+    base_train = read_jsonl(TRAIN) + read_jsonl(TRAIN_AUGMENTED)
+    train_records = replicate_multilabel(base_train, args.multi_replicate)
     val_records = read_jsonl(VAL)
     print(
         f"train={len(train_records)}（原 {len(read_jsonl(TRAIN))} + 增强 "
-        f"{len(read_jsonl(TRAIN_AUGMENTED))}） val={len(val_records)}"
+        f"{len(read_jsonl(TRAIN_AUGMENTED))}，多标签 {args.multi_replicate}x 过采样后 "
+        f"{len(train_records)}） val={len(val_records)}"
     )
 
     started = time.time()
@@ -67,6 +75,7 @@ def main(argv: list[str] | None = None) -> None:
         patience=args.patience,
         seed=args.seed,
         fp16=args.fp16,
+        multi_replicate=args.multi_replicate,
     )
     elapsed = time.time() - started
     print(f"训练完成，用时 {elapsed:.1f}s")

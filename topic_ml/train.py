@@ -62,6 +62,23 @@ class _TopicCollator:
         return batch
 
 
+def replicate_multilabel(
+    records: Sequence[dict[str, Any]], times: int = 2
+) -> list[dict[str, Any]]:
+    """训练期多标签过采样：多标签样本额外复制 (times-1) 份，不改原记录。"""
+    base = [dict(record) for record in records]
+    if times <= 1:
+        return base
+    extra: list[dict[str, Any]] = []
+    for copy_index in range(1, times):
+        for record in records:
+            if len(record.get("labels") or []) >= 2:
+                duplicate = dict(record)
+                duplicate["id"] = f"dup{copy_index}-{record['id']}"
+                extra.append(duplicate)
+    return base + extra
+
+
 def compute_metrics_from_probs(
     prob_matrix: Sequence[Sequence[float]],
     gold_labels: Sequence[Sequence[str]],
@@ -157,6 +174,7 @@ def run_training(
     patience: int = 2,
     seed: int = 42,
     fp16: bool = True,
+    multi_replicate: int = 1,
 ) -> dict[str, Any]:
     base_dir = Path(base_dir)
     output_dir = Path(output_dir)
@@ -251,6 +269,7 @@ def run_training(
         "patience": patience,
         "seed": seed,
         "fp16": fp16,
+        "multi_replicate": multi_replicate,
         "train_size": len(train_records),
         "val_size": len(val_records),
         "trainable_params": trainable,
