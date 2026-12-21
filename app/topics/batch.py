@@ -35,3 +35,25 @@ async def classify_pending(session_factory, client, *, limit: int) -> tuple[int,
         written = await upsert_classifications(session, validated)
         remaining = await count_unclassified(session)
     return written, remaining
+
+
+async def classify_all_pending(
+    session_factory,
+    client,
+    *,
+    batch_size: int = 64,
+    on_batch=None,
+) -> tuple[int, int]:
+    """循环归类所有未归类问题（忽略门槛）；返回 `(total_written, remaining)`。"""
+    total = 0
+    remaining = 0
+    while True:
+        written, remaining = await classify_pending(
+            session_factory, client, limit=batch_size
+        )
+        if written == 0:
+            break
+        total += written
+        if on_batch is not None:
+            on_batch(written, remaining)
+    return total, remaining

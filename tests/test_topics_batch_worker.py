@@ -152,3 +152,16 @@ async def test_worker_survives_service_failure_and_retries(sqlite_session_factor
     assert await _count_rows(sqlite_session_factory) == 3
     assert len(fake.calls) >= 2
     assert worker._task is None
+
+
+@pytest.mark.asyncio
+async def test_classify_all_pending_loops_batches(sqlite_session_factory):
+    from app.topics.batch import classify_all_pending
+
+    await _seed(sqlite_session_factory, 5)
+    fake = FakeClient()
+    assert await classify_all_pending(
+        sqlite_session_factory, fake, batch_size=2
+    ) == (5, 0)
+    assert [len(call) for call in fake.calls] == [2, 2, 1]
+    assert await _count_rows(sqlite_session_factory) == 5

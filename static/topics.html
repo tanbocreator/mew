@@ -1,0 +1,243 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mew 客服 · 主题分布</title>
+<style>
+  :root {
+    --bg: #f6f4ef;
+    --card: #fffdf8;
+    --ink: #2a2622;
+    --muted: #7a7268;
+    --line: #e4ded4;
+    --accent: #c96f3b;
+    --accent-deep: #9c4f22;
+    --accent-soft: #f0e7dc;
+    --green: #237a4b;
+    --red: #b3261e;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 24px;
+    background: var(--bg);
+    color: var(--ink);
+    font: 14px/1.6 -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  }
+  h1 { font-size: 20px; margin: 0 0 4px; }
+  h2 { font-size: 16px; margin: 0 0 12px; }
+  a { color: var(--accent-deep); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  .sub { color: var(--muted); margin-bottom: 20px; }
+  .card {
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    padding: 16px 18px;
+    margin-bottom: 20px;
+  }
+  .stats { display: flex; gap: 14px; flex-wrap: wrap; }
+  .stat {
+    flex: 1 1 180px;
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    padding: 12px 16px;
+  }
+  .stat .label { color: var(--muted); font-size: 12px; }
+  .stat .value { font-size: 28px; font-weight: 700; font-variant-numeric: tabular-nums; margin-top: 2px; }
+  .stat .value.accent { color: var(--accent-deep); }
+  .stat .note { color: var(--muted); font-size: 12px; margin-top: 2px; }
+  .toolbar { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 12px; }
+  .toolbar .hint { color: var(--muted); font-size: 12px; }
+  button {
+    font: inherit;
+    cursor: pointer;
+    border-radius: 8px;
+    border: 1px solid var(--line);
+    background: #fff;
+    color: var(--ink);
+    padding: 6px 12px;
+  }
+  button:hover:not(:disabled) { border-color: var(--accent); color: var(--accent-deep); }
+  button:disabled { opacity: .5; cursor: default; }
+  .msg { color: var(--muted); font-size: 13px; }
+  .msg.error { color: var(--red); }
+  .chart { display: flex; flex-direction: column; gap: 8px; margin-top: 6px; }
+  .bar-row { display: grid; grid-template-columns: 84px 1fr 108px; align-items: center; gap: 10px; }
+  .bar-label { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .bar-track { position: relative; height: 20px; background: #f3eee5; border-radius: 6px; overflow: hidden; }
+  .bar-fill {
+    height: 100%;
+    border-radius: 6px;
+    background: linear-gradient(90deg, var(--accent) 0%, #d98a54 100%);
+    transition: width .25s ease;
+  }
+  .bar-row.zero { opacity: .45; }
+  .bar-row.zero .bar-label { font-weight: 400; }
+  .bar-meta { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .bar-meta .pct { color: var(--muted); font-size: 12px; margin-left: 6px; }
+  .empty { text-align: center; padding: 30px 10px; color: var(--muted); }
+  .empty code {
+    display: inline-block;
+    margin-top: 8px;
+    background: #f3eee5;
+    border-radius: 6px;
+    padding: 4px 8px;
+    color: var(--ink);
+    font-size: 13px;
+  }
+  .hidden { display: none !important; }
+</style>
+</head>
+<body>
+  <div class="toolbar">
+    <div>
+      <h1>Mew 客服 · 主题分布</h1>
+      <div class="sub">飞轮低置信度问题池按 17 类主题的多标签归类结果</div>
+    </div>
+    <a href="/admin">← 返回审核后台</a>
+  </div>
+
+  <div class="stats">
+    <div class="stat">
+      <div class="label">已归类问题</div>
+      <div id="total-classified" class="value accent">—</div>
+      <div class="note">写入 topic_classifications</div>
+    </div>
+    <div class="stat">
+      <div class="label">待归类问题</div>
+      <div id="unclassified" class="value">—</div>
+      <div class="note">后台 worker 攒够一批自动归类</div>
+    </div>
+    <div class="stat">
+      <div class="label">口径说明</div>
+      <div class="note" style="font-size: 13px; margin-top: 6px;">
+        一条问题可命中多个类目，占比之和可超过 100%。柱状图按数量降序，“其他”只单独出现。
+      </div>
+    </div>
+  </div>
+
+  <section class="card" style="margin-top: 20px;">
+    <div class="toolbar" style="margin-bottom: 6px;">
+      <div>
+        <h2 style="margin-bottom: 2px;">各主题问题量</h2>
+        <div class="hint">哪类堆得多一眼看出来 · 占比 = 命中该类的问题数 / 已归类问题数</div>
+      </div>
+      <div>
+        <button id="refresh-btn" type="button">刷新</button>
+        <span id="msg" class="msg"></span>
+      </div>
+    </div>
+    <div id="empty-state" class="empty hidden">
+      暂无主题归类结果。先启动推理服务并跑一批：
+      <div><code>uv run python -m scripts.classify_topics --all</code></div>
+    </div>
+    <div id="chart" class="chart"></div>
+  </section>
+
+<script>
+const state = { loading: false };
+
+const totalEl = document.getElementById("total-classified");
+const unclassifiedEl = document.getElementById("unclassified");
+const msgEl = document.getElementById("msg");
+const emptyEl = document.getElementById("empty-state");
+const chartEl = document.getElementById("chart");
+const refreshBtn = document.getElementById("refresh-btn");
+
+function setMsg(text, isError) {
+  msgEl.textContent = text || "";
+  msgEl.className = isError ? "msg error" : "msg";
+}
+
+function formatPercent(ratio) {
+  const value = Number(ratio);
+  if (!Number.isFinite(value)) return "0%";
+  return (value * 100).toFixed(1).replace(/\.0$/, "") + "%";
+}
+
+async function loadData() {
+  if (state.loading) return;
+  state.loading = true;
+  refreshBtn.disabled = true;
+  setMsg("加载中…", false);
+  try {
+    const resp = await fetch("/api/topics/distribution");
+    if (!resp.ok) {
+      let detail = resp.statusText || ("HTTP " + resp.status);
+      try {
+        const body = await resp.json();
+        if (body && typeof body.detail === "string") detail = body.detail;
+      } catch (e) { /* ignore */ }
+      throw new Error(detail);
+    }
+    const data = await resp.json();
+    render(data);
+    setMsg("", false);
+  } catch (err) {
+    setMsg("加载失败：" + err.message, true);
+  } finally {
+    state.loading = false;
+    refreshBtn.disabled = false;
+  }
+}
+
+function render(data) {
+  const total = Number(data.total_classified) || 0;
+  const pending = Number(data.unclassified) || 0;
+  const items = Array.isArray(data.items) ? data.items.slice() : [];
+  totalEl.textContent = String(total);
+  unclassifiedEl.textContent = String(pending);
+
+  chartEl.replaceChildren();
+  if (!total) {
+    emptyEl.classList.remove("hidden");
+    return;
+  }
+  emptyEl.classList.add("hidden");
+
+  // 按数量降序，同数保持接口返回的权威顺序
+  items.sort((a, b) => (Number(b.count) || 0) - (Number(a.count) || 0));
+  const maxCount = Math.max(1, ...items.map((item) => Number(item.count) || 0));
+
+  const fragment = document.createDocumentFragment();
+  for (const item of items) {
+    const count = Number(item.count) || 0;
+    const row = document.createElement("div");
+    row.className = "bar-row" + (count === 0 ? " zero" : "");
+
+    const label = document.createElement("div");
+    label.className = "bar-label";
+    label.textContent = item.label;
+    label.title = item.label;
+
+    const track = document.createElement("div");
+    track.className = "bar-track";
+    const fill = document.createElement("div");
+    fill.className = "bar-fill";
+    fill.style.width = (count / maxCount * 100).toFixed(1) + "%";
+    track.appendChild(fill);
+
+    const meta = document.createElement("div");
+    meta.className = "bar-meta";
+    meta.textContent = String(count);
+    const pct = document.createElement("span");
+    pct.className = "pct";
+    pct.textContent = formatPercent(item.ratio);
+    meta.appendChild(pct);
+
+    row.appendChild(label);
+    row.appendChild(track);
+    row.appendChild(meta);
+    fragment.appendChild(row);
+  }
+  chartEl.appendChild(fragment);
+}
+
+refreshBtn.addEventListener("click", loadData);
+loadData();
+</script>
+</body>
+</html>

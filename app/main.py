@@ -229,6 +229,12 @@ async def admin() -> FileResponse:
     return FileResponse(STATIC_DIR / "admin.html")
 
 
+@app.get("/admin/topics", include_in_schema=False)
+async def admin_topics() -> FileResponse:
+    """主题分布页：17 类多标签主题归类结果柱状图。"""
+    return FileResponse(STATIC_DIR / "topics.html")
+
+
 @app.get("/health")
 async def health() -> dict[str, str]:
     """给部署和冒烟脚本用：进程活着就返回 200，不碰上游。"""
