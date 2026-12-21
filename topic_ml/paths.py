@@ -26,6 +26,7 @@ SPLIT_SUMMARY = DATA_DIR / "split_summary.json"
 AUGMENT_SUMMARY = DATA_DIR / "augment_summary.json"
 
 MODEL_DIR = DATA_DIR / "model"
+BASE_MODEL_DIR = DATA_DIR / "base_model"
 
 EVAL_DIR = DATA_DIR / "eval"
 ERROR_REVIEW_MD = EVAL_DIR / "error_review.md"
