@@ -2,14 +2,16 @@
 
 按章推进的智能客服系统。每一章是一个能独立验收的闭环。
 
-**当前：ch09 可观测性与数据飞轮** —— ch01 的纯对话链路、ch02 的四张表 / 工具链
+**当前：ch10 模型微调：多标签主题分类器** —— ch01 的纯对话链路、ch02 的四张表 / 工具链
 （ch08 起内置 4 个 + 3 个 MCP 工具）、ch03 的 RAG 知识库、ch04 的混合检索与重排、
 ch05 的 LangGraph Workflow、ch06 的正式分流器、ch07 的三层上下文管理、ch08 的
-即插即用工具系统都已完成。ch09 给系统装上眼睛与数据飞轮：Langfuse 自部署全链路
-trace（节点/工具/检索/prompt/token/耗时）+ 按意图 token 花销统计；知识类置信度闸升级为
-`evidence_confidence`（ch04 评估集校准阈值）；三入口（检索低置信 / 自评 / 👎）带召回快照落池；
-后台流水线标准化 + 查重进 `review_queue`；`/admin` 审核管理页通过即写回知识库；
-自动化评估流水线把每轮 Recall/MRR/Faithfulness 落 `eval_runs` 并展示趋势。
+即插即用工具系统、ch09 的可观测性与数据飞轮都已完成。ch10 给飞轮攒下的低置信度问题池
+装了**微调的多标签主题分类器**：全系统唯一一份 17 类权威类目表；从问题池捞真实问题 +
+大模型照术语表造 1100 条模拟问题补足，清洗（脱敏/纠错）、LLM 预标 + 40 条人工抽审、
+80/10/10 多标签迭代分层、规则增强只扩训练集；哈工大讯飞 RoBERTa-wwm-ext 全参微调
+（早停 + 正则 + 多标签 2 倍过采样 + 验证集阈值校准）；导出 ONNX 独立 CPU 推理服务挂在旁路，
+后台 worker 攒够一批自动归类（或 CLI 手动补跑），结果写 `topic_classifications`，
+飞轮后台新增 `/admin/topics` 主题分布页——哪类问题堆得多一眼看出来。实时对话主链路不调它。
 
 ## 快速开始
 
@@ -25,6 +27,7 @@ mysql -h <host> -u root -p --default-character-set=utf8mb4 < sql/ch07-context.sq
 mysql -h <host> -u root -p --default-character-set=utf8mb4 < sql/ch07-layers.sql  # ch07 层锚点 + 分段摘要表
 mysql -h <host> -u root -p --default-character-set=utf8mb4 < sql/05_schema.sql    # ch08 tool_audit_logs 审计表
 mysql -h <host> -u root -p --default-character-set=utf8mb4 < sql/06_schema.sql    # ch09 review_queue/eval_runs + low_confidence 两列
+mysql -h <host> -u root -p --default-character-set=utf8mb4 < sql/07_schema.sql    # ch10 topic_classifications
 
 # ch03/ch04/ch06 前置：本地 Ollama 有 bge-m3（1024 维），Milvus 可达
 # Windows 本机可先起服务：D:\ollama-0.40.11\ollama.exe serve
@@ -74,6 +77,27 @@ uv run python -m eval.run_ch08_eval --case ticket-confirm
 uv run python -m eval.run_ch08_eval --case ticket-cancel
 uv run python -m eval.run_ch08_eval --case timeout-read
 uv run python -m eval.run_ch08_eval --case timeout-write
+
+# ch10 多标签主题分类器（数据管道/训练用真上游 + GPU；推理服务是独立进程）
+uv run python -m scripts.topic_data collect      # 问题池真问题
+uv run python -m scripts.topic_data generate     # LLM 造 1100 条模拟问题（约 84 次调用）
+uv run python -m scripts.topic_data clean        # 规则脱敏/格式 + LLM 纠错 + 精确去重
+uv run python -m scripts.topic_data label        # LLM 照 17 类表预标（断点续跑）
+uv run python -m scripts.topic_data spotcheck    # 抽 40 条 → data/topic/spotcheck.md（人工抽审）
+uv run python -m scripts.apply_topic_review      # 合并抽审纠偏 → 一致率报告
+uv run python -m scripts.topic_data split        # 80/10/10 多标签分层
+uv run python -m scripts.topic_data augment      # 规则增强（只扩训练集）
+uv run python -m scripts.train_topic_classifier --download-base  # RoBERTa-wwm-ext 全参微调（GPU）
+uv run python -m scripts.export_topic_classifier                 # 导出 ONNX + 阈值校准 + 一致性校验
+uv run python -m scripts.evaluate_topic_classifier               # 测试集 P/R/F1 + 混淆矩阵报告
+uv run python -m scripts.apply_topic_review --errors             # 合并人工错例复核
+uv run python -m scripts.evaluate_topic_classifier               # 刷新报告
+uv run uvicorn app.topics.service:app --host 127.0.0.1 --port 9103  # 推理服务（独立进程 :9103）
+uv run python -m scripts.classify_topics --all                   # 手动批量归类（实时主链路不调它）
+uv run python -m eval.run_ch10_eval --case data                  # 零上游数据 QA
+uv run python -m eval.run_ch10_eval --case metrics               # 零上游报告/错例结构
+uv run python -m eval.run_ch10_eval --case multi-label           # 「买大了想退」多标签命中
+uv run python -m eval.run_ch10_eval --case batch                 # 真问题归类 + 分布 API/页面
 
 uv run uvicorn app.main:app --reload
 ```
@@ -513,13 +537,75 @@ Langfuse 自部署（v4.99.0，VM 192.168.172.130:3000）
 - **审核通过复刻 ch03 落库状态机**：`pending → 嵌入 → Milvus upsert → done`，
   同 key 幂等、失败清理新建 pending 且审核保持待审可重试——点通过后同一问题立即可答。
 
+## ch10 干了什么
+
+给飞轮攒下的**低置信度问题池**按 17 个主题做**多标签归类**，决定先补哪块知识：
+
+```text
+17 类权威类目表（app/topics/taxonomy.py，全系统唯一一份，每类一句边界说明）
+  退换货 物流 尺码 发票 质量问题 运费 优惠活动 价保 支付 订单修改
+  库存补货 商品信息 保修维修 账号 会员积分 评价 其他（只单独出现）
+
+离线数据四步（data/topic/，不进 git）
+  collect  真问题 85 行 ──去重──▶ 21 条种子
+  generate LLM 照 17 类表造 1100 条模拟问题（单标签 850 / 多标签 200 / 边界硬例 50）
+  clean    规则脱敏/格式（共用 text_clean）+ LLM 纠错 + 精确去重 → 1121 条
+  label    LLM 照表预标（批 15、并发 4、失败重试）→ 1127 条（+6 条手写验收种子）
+  spotcheck 确定性抽 40 条 → 用户审 → apply_topic_review（一致率 100%）
+  split    自实现多标签迭代分层 80/10/10 → 901 / 113 / 113（验收种子强制 test）
+  augment  同义词 + 句式微调，只扩训练集 → +901 条变体（训练集 1802）
+
+训练与导出
+  hfl/chinese-roberta-wwm-ext 全参微调（102M 参数，GPU fp16，8 epoch，
+  weight_decay 0.01 + warmup + 早停 patience 2，验证集 macro-F1 选最优）
+  多标签训练样本 2 倍过采样（训练集 2224）→ 验证集 macro-F1 0.9223@0.5 / 0.9425@0.2
+  导出 ONNX（动态 batch/seq，opset 17）+ tokenizer + labels.json（阈值 0.2 由验证集网格选出）
+  PyTorch vs ORT CPU logits 一致性 max_abs_diff 2.15e-06，CPU ~7.5ms/条
+
+评测与人工复核
+  测试集 113 条，阈值 0.2：macro-F1 0.9421 · micro-F1 0.9428 · 整句全对 0.8761 · hamming 0.0088
+  17 类 P/R/F1 + 17 个混淆矩阵 + 跨类混淆 + 错例 14 条人工复核（14/14 model_wrong，0 label_wrong）
+  报告：eval/reports/2026-12-21-ch10-topic-classifier.md
+
+运行时旁路（实时对话主链路零改动）
+  推理服务：独立 FastAPI 进程 :9103（ONNX Runtime CPU，POST /classify）
+  TopicWorker：每 30s 看未归类数，≥10 才跑一批（≤64）；CLI classify_topics --all 手动补跑
+  → upsert topic_classifications（question_id 唯一，labels 多标签 JSON）
+  → GET /api/topics/distribution → /admin/topics 主题分布页（17 类按数量降序柱状图）
+```
+
+| # | 功能 | 实现 | 验收 |
+|---|---|---|---|
+| 1 | 17 类权威类目表 | `app/topics/taxonomy.py`（边界说明 + `validate_labels`「其他」互斥 + `predict_labels` 后处理） | 17 类顺序/边界单测 + 造题/预标 Prompt 内嵌 |
+| 2 | 数据四步 | `topic_ml/` + `scripts/topic_data.py` | `eval.run_ch10_eval --case data`：1127 条、配额 850/200/50、17 类全覆盖、无泄漏、抽审 40 条一致率 100% ✅ |
+| 3 | LLM 预标 + 人工抽审 | `PrelabelBatch` 预标 + `spotcheck.md` 文件抽审 + `apply_topic_review` | 40 条用户确认 0 纠偏、一致率 100% ✅ |
+| 4 | 训练（全参、不用 LoRA） | `topic_ml/train.py` + `scripts/train_topic_classifier.py` | 可训练参数 = 总参数 102,280,721；验证 macro-F1 最优 0.9223（0.2 阈值 0.9425）✅ |
+| 5 | 评测报告 | `scripts/evaluate_topic_classifier.py`（ONNX 产物 + 服务同款后处理） | macro-F1 0.9421 / micro 0.9428 / 17 混淆矩阵 + 14 条错例复核 14/14 ✅ |
+| 6 | ONNX 推理服务 + 旁路批处理 | `app/topics/service.py`（:9103）、`TopicWorker`、`scripts/classify_topics.py` | 85 条低置信度问题全部归类、无孤儿行；`/api/topics/distribution` 17 项；实时对话不调用 ✅ |
+| 7 | 主题分布页 `/admin/topics` | `static/topics.html`（Vibe Coding，零依赖） | 17 类按数量降序柱状图；真实分布 运费 21 / 支付 20 / 其他 16 / 商品信息 9 / 退换货 8 … ✅ |
+| 8 | 多诉求句命多类 | `pred = predict_labels(probs, threshold)` | 「买大了想退」→ 退换货 + 尺码（0.911 / 0.585）✅；6 条验收种子金标全中 5/6、命中 ≥2 类 5/6（acc-06 漏商品信息 0.07，用户复核 model_wrong） |
+
+**本章刻意没做**：LoRA / QLoRA（那是大模型手段）、embedding 微调、意图识别微调、
+实时对话主链路调用分类器、管理页鉴权、重训后自动回填旧分类。
+
+**四个刻意的选择**：
+
+- **ONNX CPU 独立服务挂旁路**：不把模型塞进主客服进程，不占 GPU 不抢重排/Ollama 显存；
+  实时主链路一行不碰，服务挂了只影响后台归类（worker 下轮重试）。
+- **阈值只在验证集校准（0.2）+ 多标签训练 2 倍过采样**：固定 0.5 时多标签次标签召回偏低；
+  阈值与过采样都只依据验证集（零测试集调参），阈值存 `labels.json` 可追溯可改。
+- **规则式增强 + 自实现分层 + 切完冻结**：同义词/句式变换可复现且标签不变；增强只读
+  train、与任何 split 文本碰撞就丢；测试集只用于最终评测与错例复核，不改分。
+- **人工闸口两处**：40 条预标抽审与 14 条错例复核都停下来由用户确认/判定，一致率与错例
+  归类写进报告；发现金标错也不改测试集重算分数。
+
 ## 实测结果
 
 单测不打真实上游，评估打真实上游，两者分开。
 
 | 验证 | 命令 | 结果 |
 |---|---|---|
-| 单测 | `uv run pytest -q` | **761 passed**（不打上游、不打真库） |
+| 单测 | `uv run pytest -q` | **838 passed**（不打上游、不打真库） |
 | 提取准确率 | `uv run python -m eval.run_extraction_eval` | `order_id` 10/10、`issue_type` 10/10（通过线 90%） |
 | System Prompt 硬边界 | `uv run python -m eval.run_prompt_probe` | 8 条探针；硬断言（不得编造）每次都过，软关键词断言有模型随机性（ch08 复跑 3 次第 3 次通过），需人复核 |
 | 验收 1 + 2 | `uv run python -m eval.run_chat_eval` | 20 chunk 流式到达（首 token 0.84s）；第二轮承接第一轮话题 |
@@ -542,6 +628,12 @@ Langfuse 自部署（v4.99.0，VM 192.168.172.130:3000）
 | **ch09 验收 2+3 loop** | `uv run python -m eval.run_ch09_eval --case loop` | 兜底 → 待审 gap（原话 + 5 条快照）→ 审核通过写 chunk → 再问答对带引用 ✅（随机冷门商品可重复跑） |
 | **ch09 验收 4 feedback** | `uv run python -m eval.run_ch09_eval --case feedback` | 知识类 👎 落池带 5 条快照；闲聊 👎 快照 NULL；飞轮归并进待审队列 ✅ |
 | **ch09 验收 6 eval-trend** | `uv run python -m eval.run_ch09_eval --case eval-trend` | 两轮真评估落 `eval_runs` #1/#2：recall@1 .6912 / recall@5 .9265 / mrr@10 .7855 / faithfulness .9951，趋势对比可读 ✅ |
+| **ch10 数据 QA** | `uv run python -m eval.run_ch10_eval --case data` | 1127 条（真 21 / 模拟 1100 / 验收 6），配额 850/200/50，多标签 267，17 类全覆盖，901/113/113，增强 901 无泄漏，抽审 40 条一致率 100% ✅ |
+| **ch10 评测报告** | `uv run python -m eval.run_ch10_eval --case metrics` | macro-F1 **0.9421** / micro-F1 **0.9428** / 整句全对 **0.8761** / hamming **0.0088**；17 混淆矩阵 + 错例复核 14/14；最弱 商品信息 0.769 / 其他 0.833 / 物流 0.880 ✅ |
+| **ch10 多标签验收** | `uv run python -m eval.run_ch10_eval --case multi-label` | 「买大了想退」→ 退换货 + 尺码（0.911 / 0.585）；6 条种子金标全中 5/6、命中 ≥2 类 5/6（acc-06 漏商品信息 0.07，用户复核 model_wrong）✅ |
+| **ch10 批量归类验收** | `uv run python -m eval.run_ch10_eval --case batch` | 85 条低置信度问题全归类无孤儿；分布 API 17 项；`/admin/topics` 200；分布：运费 21 / 支付 20 / 其他 16 / 商品信息 9 / 退换货 8 / 优惠活动 7 / 库存补货 3 / 物流 1 / 会员积分 1 ✅ |
+| **ch10 训练与导出** | `scripts.train_topic_classifier` / `export_topic_classifier` | 全参 102,280,721 参数；ONNX 一致性 max_abs_diff 2.15e-06、390MB、CPU ~7.5ms/条；验证集阈值 0.2（macro 0.9425）✅ |
+| **ch10 人工抽审 / 错例复核** | `scripts.apply_topic_review` / `--errors` | 40 条抽审 0 纠偏一致率 100%；14 条错例复核 14/14 model_wrong、0 label_wrong ✅ |
 | **ch08 注册即用** | `uv run python -m eval.run_ch08_eval --case register` | 新工具只注册即被 Agent 调用、结果回灌（脚本模型，零上游）✅ |
 | **ch08 物流 MCP** | `uv run python -m eval.run_ch08_eval --case mcp-logistics` | 真 HTTP + 真上游：`tool_start=query_logistics`，回答带快递单号与中文轨迹 ✅ |
 | **ch08 售后 MCP** | `uv run python -m eval.run_ch08_eval --case mcp-after-sales` | 真 HTTP + 真模型：保修问题调 `query_warranty` 答「在保」，退货进度调 `query_return_progress` 答「已申请」；另有真 Server + 脚本模型工具链检查 ✅ |
@@ -611,11 +703,15 @@ curl -X POST localhost:8000/api/extract -H 'Content-Type: application/json' \
 app/
   config.py        配置唯一来源（pydantic-settings）
   db.py            全仓库唯一的建引擎处 + Base + get_session
-  models.py        十二张表的 ORM 映射（含 knowledge_chunks / qa_extraction_staging /
+  models.py        十三张表的 ORM 映射（含 knowledge_chunks / qa_extraction_staging /
                    low_confidence_questions / faith_cases / conversation_summaries /
-                   tool_audit_logs / review_queue / eval_runs）
+                   tool_audit_logs / review_queue / eval_runs / topic_classifications）
   repositories/    conversations / messages / summaries / faq / tickets / knowledge /
-                   low_confidence / faith_cases / transcripts / audit / review_queue / eval_runs
+                   low_confidence / faith_cases / transcripts / audit / review_queue /
+                   eval_runs / topic_classifications
+  topics/          ch10 主题分类器运行时：taxonomy（17 类唯一来源）/ text_clean /
+                   classifier（OnnxTopicClassifier）/ service（独立 FastAPI :9103）/
+                   client / batch / worker（TopicWorker）
   context/         ch07 三层上下文：tokens / budget / layers / assembly /
                    summary / observability
   tools/           ch08 工具系统：spec / registry / builtins / catalog / mcp_client /
@@ -632,26 +728,33 @@ app/
   schemas.py       请求体与提取结果模型
   agent/           LangGraph：state / graph / nodes（含 confirm_ticket）/ react /
                    tool_exec / streaming / runtime / deps / tools / understanding
-  prompts/         客服 / 提取 / 挖掘 / 意图 / 固定话术 / 指代 / 扩写 / 退款 / 摘要 / 飞轮 Prompt
+  prompts/         客服 / 提取 / 挖掘 / 意图 / 固定话术 / 指代 / 扩写 / 退款 / 摘要 / 飞轮 / 主题 Prompt
   routers/         chat.py（SSE 转发 + /api/chat/resume）、actions.py（建工单 / 退款）、
                    extract.py、conversations.py（侧栏列表 / 历史）、
-                   feedback.py（👎 落池）、review.py（审核 API）、eval_runs.py（趋势 API）
-  main.py          只做装配
+                   feedback.py（👎 落池）、review.py（审核 API）、eval_runs.py（趋势 API）、
+                   topics.py（主题分布 API）
+  main.py          只做装配（/admin/topics、topic worker 启停）
 mock_data/          纯 stdlib 确定性 mock（order / warranty / return_flow）
 mcp_servers/        两个业务 MCP Server（logistics / after_sales，FastMCP，独立进程）
 knowledge/          9 篇 Markdown 知识文档（切块前原文，73 个 chunk）
 scripts/            build_knowledge / mine_qa / bare_agent_loop / 连通性 smoke /
-                   calibrate_evidence_confidence / cost_by_intent
-sql/                建表与种子数据（教程版本 DDL；ch07 两个文件、05_schema.sql、06_schema.sql 手动 apply）
+                   calibrate_evidence_confidence / cost_by_intent /
+                   topic_data / apply_topic_review / train_topic_classifier /
+                   export_topic_classifier / evaluate_topic_classifier / classify_topics
+topic_ml/           ch10 离线 ML 管道：generate / clean / label / review / split / augment /
+                   metrics / train / export_onnx / evaluate / paths / io
+sql/                建表与种子数据（教程版本 DDL；ch07 两个文件、05~07_schema.sql 手动 apply）
 eval/               40 题评估集 + ch06 意图标注集 + ch07 摘要样例 + ch08 验收脚本 +
-                   ch09 飞轮样例 / run_eval_pipeline.py / run_ch09_eval.py
-tests/              761 个单测，不打上游、不打真库
+                   ch09 飞轮样例 / run_eval_pipeline.py / run_ch09_eval.py /
+                   run_ch10_eval.py；reports/2026-12-21-ch10-topic-classifier.md
+tests/              838 个单测，不打上游、不打真库
 static/index.html   单文件聊天页（侧栏 + 引用 + 反馈 + 双动作 + 订单卡片 + 退款表单 + 工单预览卡）
 static/admin.html   ch09 审核管理页（待审队列 + 详情 + 评估趋势）
+static/topics.html  ch10 主题分布页（17 类按数量降序柱状图）
 deploy/langfuse.md  Langfuse 自部署记录（v4.99.0 官方 compose / 端口覆盖 / events_only）
-data/               本地 LangGraph 检查点（.gitignore，不进 git）
+data/               本地 LangGraph 检查点 + ch10 语料/模型产物（.gitignore，不进 git）
 log/                运行期 app.log（.gitignore，不进 git）
-dev-notes/          ch01.md ~ ch09.md，逐阶段开发留痕（含翻车与返工）
+dev-notes/          ch01.md ~ ch10.md，逐阶段开发留痕（含翻车与返工）
 docs/superpowers/   各章的 spec 与实施计划
 ```
 
@@ -748,14 +851,27 @@ docs/superpowers/   各章的 spec 与实施计划
   失败退避；模型给非法 id 当新问题；审核通过 `add_reviewed_chunk` 幂等、失败清理 pending 留待审。
 - **评估只跑生产策略 + 失败整轮不写表**：hybrid_rerank 检索 Recall/MRR + Faithfulness，
   定时（先睡后跑）+ `--manual`；半截数据的趋势会误导，任一卷题失败不写 `eval_runs`。
+- **ch10 17 类类目表全系统唯一一份**：造题/预标 Prompt、训练标签序、推理后处理、API 与
+  前端顺序全取 `app/topics/taxonomy.py`；「其他」只单独出现，推理后处理有具体类就剔除，
+  全低于阈值取 top-1 保证每条问题至少一个主题。
+- **ch10 ONNX CPU 独立服务挂旁路**：模型不加载进主客服进程，不抢 GPU；实时主链路零改动，
+  `TopicWorker` 30s 轮询、未归类 ≥10 才跑一批（≤64），服务挂了只 warning 下轮重试。
+- **ch10 阈值只在校验集校准（0.2）+ 多标签 2 倍过采样**：固定 0.5 多标签次标签召回偏低；
+  只依据验证集选择（零测试集调参），阈值写 `labels.json` 可追溯可改；评测直接走 ONNX 产物 +
+  与服务同一个 `predict_labels`，报告数字即部署行为。
+- **ch10 切完冻结 + 两道人工闸口**：增强只读 train 且碰撞即丢；40 条抽审与 14 条错例都由
+  用户确认/判定，发现金标错也不改测试集重算分数。
 
-## 后续章节明确不做（ch10+）
+## 后续章节明确不做（ch11+）
 
 跨会话记忆、用户画像、真实退款状态机与审核打款、鉴权与限流、
 意图/指代的进一步调优。
 
-ch09 明确不做：低置信度问题按主题归类的微调分类器、管理页登录鉴权、
-评估轮次跨进程互斥、改 ch04 评估集与历史报告口径。
+ch10 明确不做：LoRA / QLoRA（那是大模型手段）、embedding 微调、意图识别微调、
+实时对话主链路调用主题分类器、管理页鉴权、重训后自动回填旧分类。
+
+ch09 明确不做（其中主题分类器 ch10 已补）：管理页登录鉴权、评估轮次跨进程互斥、
+改 ch04 评估集与历史报告口径。
 
 ch08 明确不做：Skill 机制（只是生态概念）、更多外部系统（仓储等）、审计查询
 接口/报表、MCP 鉴权与远程部署、写工具持久化幂等键。
@@ -778,6 +894,7 @@ ch07 明确不做：语义检索捞历史、主题重要度抽关键事实（滑
 | `docs/superpowers/specs/2026-12-05-ch07-context-management-design.md` | ch07 的 spec，**ch07 冲突时以它为准** |
 | `docs/superpowers/specs/2026-12-10-ch08-tool-system-design.md` | ch08 的 spec，**ch08 冲突时以它为准** |
 | `docs/superpowers/specs/2026-12-18-ch09-observability-flywheel-design.md` | ch09 的 spec，**ch09 冲突时以它为准** |
+| `docs/superpowers/specs/2026-12-20-ch10-topic-classifier-design.md` | ch10 的 spec，**ch10 冲突时以它为准** |
 | `docs/superpowers/plans/2026-10-10-…-pure-conversation.md` | ch01：9 个任务的实施计划 |
 | `docs/superpowers/plans/2026-10-14-…-function-calling.md` | ch02：12 个任务的实施计划 |
 | `docs/superpowers/plans/2026-10-23-…-rag.md` | ch03：15 个任务的实施计划 |
@@ -787,7 +904,9 @@ ch07 明确不做：语义检索捞历史、主题重要度抽关键事实（滑
 | `docs/superpowers/plans/2026-12-06-ch07-context-management.md` | ch07：17 个任务的实施计划 |
 | `docs/superpowers/plans/2026-12-10-ch08-tool-system.md` | ch08：14 个任务的实施计划 |
 | `docs/superpowers/plans/2026-12-18-ch09-observability-flywheel.md` | ch09：19 个任务的实施计划 |
+| `docs/superpowers/plans/2026-12-20-ch10-topic-classifier.md` | ch10：14 个任务的实施计划 |
 | `deploy/langfuse.md` | Langfuse 自部署参考（v4.99.0 官方 compose、端口覆盖、events_only 注意） |
-| `dev-notes/ch01.md` · `ch02.md` · `ch03.md` · `ch04.md` · `ch05.md` · `ch06.md` · `ch07.md` · `ch08.md` · `ch09.md` | 开发过程留痕：关键原话、裁定、翻车与返工 |
+| `dev-notes/ch01.md` · `ch02.md` · `ch03.md` · `ch04.md` · `ch05.md` · `ch06.md` · `ch07.md` · `ch08.md` · `ch09.md` · `ch10.md` | 开发过程留痕：关键原话、裁定、翻车与返工 |
 | `eval/reports/2026-11-18-ch04-rag.md` | 四策略检索、生成质量与负例拒答的验收报告（11-11 / 11-17 为历史中间报告） |
+| `eval/reports/2026-12-21-ch10-topic-classifier.md` | ch10 测试集 17 类 P/R/F1、混淆矩阵、错例复核与验收结论 |
 | `CLAUDE.md` | 给 Claude Code 的工作约定 |
