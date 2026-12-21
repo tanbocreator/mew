@@ -165,3 +165,48 @@ async def test_classify_all_pending_loops_batches(sqlite_session_factory):
     ) == (5, 0)
     assert [len(call) for call in fake.calls] == [2, 2, 1]
     assert await _count_rows(sqlite_session_factory) == 5
+
+
+@pytest.mark.asyncio
+async def test_classify_pending_sanitizes_overlong_and_empty_rows(
+    sqlite_session_factory,
+):
+    async with sqlite_session_factory() as s:
+        long_id = await insert_low_confidence(
+            s,
+            conversation_id=None,
+            raw_question="x" * 600,
+            source="self_check",
+            reason=None,
+        )
+        empty_id = await insert_low_confidence(
+            s,
+            conversation_id=None,
+            raw_question="\u200b",
+            source="self_check",
+            reason=None,
+        )
+    fake = FakeClient()
+    assert await classify_pending(
+        sqlite_session_factory, fake, limit=5
+    ) == (2, 0)
+    assert fake.calls == [["x" * 512]]
+    assert await _count_rows(sqlite_session_factory) == 2
+    async with sqlite_session_factory() as s:
+        rows = {
+            row.question_id: row.labels
+            for row in await s.scalars(select(TopicClassification))
+        }
+    assert rows == {long_id: ["退换货"], empty_id: ["其他"]}
+
+
+@pytest.mark.asyncio
+async def test_classify_pending_clamps_limit_to_service_max(sqlite_session_factory):
+    await _seed(sqlite_session_factory, 70)
+    fake = FakeClient()
+    written, remaining = await classify_pending(
+        sqlite_session_factory, fake, limit=100
+    )
+    assert written == 64
+    assert remaining == 6
+    assert len(fake.calls[0]) == 64

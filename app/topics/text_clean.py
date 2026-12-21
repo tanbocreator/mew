@@ -6,6 +6,10 @@
 
 import re
 
+# 推理服务与批处理共用的上限（批处理发送前截断/裁剪，保证不会触发服务 400）
+MAX_BATCH_SIZE = 64
+MAX_TEXT_CHARS = 512
+
 _ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200d\ufeff]")
 _WHITESPACE_RE = re.compile(r"\s+")
 

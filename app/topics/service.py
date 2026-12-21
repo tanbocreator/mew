@@ -14,10 +14,7 @@ from pydantic import BaseModel
 from app.config import settings
 from app.topics import taxonomy
 from app.topics.classifier import OnnxTopicClassifier
-from app.topics.text_clean import clean_rules
-
-MAX_BATCH_SIZE = 64
-MAX_TEXT_CHARS = 512
+from app.topics.text_clean import MAX_BATCH_SIZE, MAX_TEXT_CHARS, clean_rules
 
 
 class ClassifyRequest(BaseModel):

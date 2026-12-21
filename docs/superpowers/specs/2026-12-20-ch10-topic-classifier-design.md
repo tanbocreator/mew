@@ -30,7 +30,7 @@
 |---|---|---|
 | 1 | 测试集各类目 F1 和混淆矩阵报告能跑出来 | `scripts.evaluate_topic_classifier` 产出 `eval/reports/<date>-ch10-topic-classifier.md`（17 类 P/R/F1 + 17 个 2×2 混淆矩阵 + 跨类混淆 Top-N + 错例复核结论）；`eval.run_ch10_eval --case metrics` 断言报告结构完整 |
 | 2 | 拿一批攒下的真实问题跑归类，后台主题分布页能看到各类目统计 | 起推理服务与主应用 → `scripts.classify_topics --all` 归类问题池全部真实问题写入 `topic_classifications` → `GET /api/topics/distribution` 有 17 类计数 → `/admin/topics` 页面展示柱状图；`eval.run_ch10_eval --case batch` 自动断言 |
-| 3 | 「买大了想退」这类多诉求句子，能同时命中多个类目 | `eval.run_ch10_eval --case multi-label` 把 6 条验收种子（含「买大了想退」）发给推理服务，断言每条金标类目全部命中、`其他` 不出现 |
+| 3 | 「买大了想退」这类多诉求句子，能同时命中多个类目 | `eval.run_ch10_eval --case multi-label` 把 6 条验收种子发给推理服务：`acc-01`「买大了想退」必须同时命中 `尺码` + `退换货`；每条至少命中 1 个金标且不出现「其他」；6 条中金标全中 ≥4 条且命中 ≥2 个金标 ≥4 条（2026-12-21 用户确认口径；实测 5/6 全中、5/6 命中 ≥2 类；`acc-06` 漏「商品信息」已复核为 `model_wrong`，逐条打印不掩盖） |
 
 另加零上游数据 QA：`eval.run_ch10_eval --case data`（语料规模、17 类覆盖、无跨集泄漏、增强只在 train、抽审报告存在）。
 
@@ -283,6 +283,7 @@ eval/{error_review.md, error_review_corrections.json, error_review_report.json}
 - 模型：`AutoModelForSequenceClassification.from_pretrained(base, num_labels=17, problem_type="multi_label_classification")`；标签顺序 = `taxonomy.LABELS`；标签编码为 17 维 multi-hot float。
 - 输入：`text` 字段（清洗后文本），`max_length=128`，padding/truncation。
 - 数据：训练 = `splits/train.jsonl` + `splits/train_augmented.jsonl`；验证 = `splits/val.jsonl`；**测试集训练全程不读**（脚本只加载 train/val 文件）。
+  - 执行期补充（见 §16）：训练前对多标签样本做 `--multi-replicate 2` 过采样（每条多标签样本额外复制 1 份、id 加 `dup1-` 前缀；不改 split 文件），本机训练集 901+901+422 = **2224 条**。
 
 ### 7.2 全参微调与正则化
 
@@ -291,6 +292,8 @@ eval/{error_review.md, error_review_corrections.json, error_review_report.json}
   - `learning_rate=2e-5`、`per_device_train_batch_size=32`、`per_device_eval_batch_size=64`、`num_train_epochs=8`
   - `warmup_ratio=0.1`、`weight_decay=0.01`
   - 保留 RoBERTa 预训练 dropout（hidden/attention 0.1）
+  - 执行期修订（见 §16）：transformers 5.22 已无 `warmup_ratio` 字段 → 换算
+    `warmup_steps = max(1, round(warmup_ratio × ceil(train/batch) × epochs))`（本机 56）并记入 `training_args.json`
 - 评估与早停：
   - 每 epoch 末在验证集评一次 `f1_macro`（阈值 0.5 + 后处理规则，见 §7.3）；`metric_for_best_model="f1_macro"`、`greater_is_better=True`
   - `EarlyStoppingCallback(early_stopping_patience=2, early_stopping_threshold=0.001)`
@@ -301,6 +304,8 @@ eval/{error_review.md, error_review_corrections.json, error_review_report.json}
 ### 7.3 预测后处理（训练验证、评测、服务共用）
 
 `app/topics/taxonomy.py::predict_labels(probabilities: dict[str, float], threshold: float = 0.5) -> list[str]`：
+
+> 执行期修订（见 §16）：线上/评测使用的阈值来自 `labels.json`，由**验证集**网格（0.15–0.60 步长 0.05）按 macro-F1 选出（本机 **0.2**），函数默认参数 0.5 仅作缺省。
 
 1. 取 `prob >= threshold` 的类目（按 17 类顺序）。
 2. 若为空 → 取概率最高的 1 个类目（保证任何问题至少有 1 个主题）。
@@ -319,12 +324,14 @@ eval/{error_review.md, error_review_corrections.json, error_review_report.json}
   ```json
   {
     "labels": ["退换货", "物流", "...17 项按序"],
-    "threshold": 0.5,
+    "threshold": 0.2,
     "max_length": 128,
     "base_model": "hfl/chinese-roberta-wwm-ext",
     "created_at": "...",
-    "val_metrics": {"f1_macro": 0.0, "f1_micro": 0.0}
+    "val_metrics": {"f1_macro": 0.9223, "f1_micro": 0.9220, "epoch": 6}
   }
+  ```
+  （上例为 2026-12-21 本机实际导出值：`threshold` 为验证集网格校准结果 0.2，`val_metrics` 为训练早停时验证集在 0.5 阈值下的最优指标；校准网格分数记在 `export_report.json`。）
   ```
 - **导出校验**：对验证集前 10 条，PyTorch 与 ONNX Runtime CPU 推理对比，logits 最大绝对误差 `< 1e-3`；`labels.json.labels` 与 `taxonomy.LABELS` 逐一相等；打印 CPU 单条/批量延迟；结果写 `data/topic/model/export_report.json`。
 - 若 `torch.onnx.export` 与 transformers 5.22 / torch 2.14 不兼容，**停下来问用户**，不擅自改方案 B。
@@ -333,7 +340,7 @@ eval/{error_review.md, error_review_corrections.json, error_review_report.json}
 
 - 启动：`uv run uvicorn app.topics.service:app --host 127.0.0.1 --port 9103`
 - `create_app(classifier=None) -> FastAPI`；模块级 `app = create_app()`。lifespan：若未注入 `classifier`，从 `settings.topic_model_dir` 加载 `OnnxTopicClassifier`（`app/topics/classifier.py`：`onnxruntime.InferenceSession(..., providers=["CPUExecutionProvider"])` + `tokenizer` + `labels.json`）；目录/文件缺失或 labels 与 `taxonomy.LABELS` 不一致 → **启动失败**（明确错误信息），不静默降级。测试用 `create_app(FakeClassifier())` 不碰真模型文件。
-- `GET /health` → `{"status": "ok", "model_loaded": true, "labels": 17, "threshold": 0.5}`。
+- `GET /health` → `{"status": "ok", "model_loaded": true, "labels": 17, "threshold": 0.2}`（threshold 取自 `labels.json` 的校准值）。
 - `POST /classify`：
   - 请求 `{"texts": ["..."]}`；校验：1–64 条、单条去空白后非空、≤ 512 字符；违规 → 400 `{"detail": "..."}`（空列表 / 为空 / 超长 / 超批各有明确文案）。
   - 处理：每条先过 `text_clean.clean_rules` → tokenizer 批量编码（`truncation=True, max_length=labels.json.max_length, padding=True`）→ 在 `asyncio.to_thread` 中加 `threading.Lock` 执行 `session.run`（CPU 推理不阻塞事件循环）→ sigmoid 得 17 类概率 → `predict_labels(probs, threshold)`。
@@ -501,7 +508,7 @@ CREATE TABLE topic_classifications (
 |---|---|---|
 | `data` | 无（零上游） | `data/topic` 产物齐：语料总数与来源构成、17 类全覆盖、多标签条数 ≥ 200、`splits` 三份无交集且验收种子全在 test、增强只加在 train、`spotcheck_report.json` 存在且样本数 40 |
 | `metrics` | 无（零上游） | `eval/results/ch10-topic-classifier.json` 与报告 md 存在；17 类每类有 precision/recall/f1；17 个混淆矩阵；`error_review_report.json` 存在；`spotcheck_report.json` 存在；打印总览与最弱 3 类 |
-| `multi-label` | 推理服务在 `TOPICS_SERVICE_URL`（默认 `:9103`） | 把 6 条验收种子 POST `/classify`：每条金标类目全部命中、`其他` 不出现；「买大了想退」同时命中 尺码 + 退换货；打印预测与概率 |
+| `multi-label` | 推理服务在 `TOPICS_SERVICE_URL`（默认 `:9103`） | 把 6 条验收种子 POST `/classify`：`acc-01`「买大了想退」必须同时命中 `退换货` + `尺码`；每条至少命中 1 个金标且不出现「其他」；金标全中 ≥4/6 且命中 ≥2 个金标 ≥4/6（2026-12-21 用户确认修订；实测 5/6、5/6，acc-06 漏商品信息 0.07 已知）；逐条打印预测与概率 |
 | `batch` | 推理服务 + 主应用 `http://localhost:8000` + MySQL | 子进程跑 `uv run python -m scripts.classify_topics --all` 退出码 0；`GET http://localhost:8000/api/topics/distribution` 返回 17 项、`unclassified == 0`、`total_classified` ≥ 1 且 `sum(count) >= total_classified`；`GET /admin/topics` 200 含「主题分布」；打印分布表；DB 断言 `topic_classifications` 行数 == `low_confidence_questions` 总行数（每条入池问题都有归类，且无孤儿行） |
 | `all` | 以上全部 | 依次跑 `data` → `metrics` → `multi-label` → `batch`，任一失败退出码 1 |
 
@@ -572,9 +579,35 @@ uv run pytest -q
 | 切分后冻结，增强只读 train 且避开所有 split 文本 | 防止增强变体泄漏进验证/测试集；val/test 逐字节不变可断言 |
 | 评测走导出后的 ONNX + 与服务同一后处理代码 | 报告数字即部署行为；避免「PyTorch 评测 / ONNX 上线」两条路径漂移 |
 | 训练存最优 checkpoint 并早停（patience 2） | 小数据易过拟合；验证 macro-F1 选模，测试集只在最终评测看一次 |
-| 全局阈值 0.5，不在测试集调阈值 | 测试集只有 ~118 条，事后调阈值等于用测试集拟合；阈值存入 `labels.json` 可追溯 |
+| 阈值只在验证集网格校准（0.2），不在测试集调阈值；多标签样本 2 倍过采样 | 固定 0.5 时验证集多标签次标签召回偏低（子集全对 0.714）；网格只搜验证集（0.5→0.9223、0.2→0.9425），过采样只加训练样本；阈值写 `labels.json` 可追溯可改；见 §16 |
 | 推理服务独立进程 + ONNX Runtime CPU | 符合「挂在旁路」「实时主链路不调它」；CPU 不占 GPU、不抢重排/Ollama 显存；服务挂了不影响聊天 |
 | TopicWorker 门槛 10 / 轮询 30s / 单批 64 | 「攒够一批归一次」；轮询间隔远大于聊天延迟，CPU 批量推理秒级完成；CLI 可手动无视门槛补跑 |
 | 主应用不加载模型权重，只经 HTTP | 保持主进程轻量、解耦部署；TopicWorker 与 CLI 共用 `classify_pending` 保证行为一致 |
 | 分布 API 返回 17 类全量 + 前端按数量降序 | 前端排序便于「哪类堆得多一眼看出」，API 保持权威顺序；空类目也展示但不混淆 |
 | 前端 Vibe Coding | 用户明确要求前端不套 brainstorm / TDD / code review |
+
+## 16. 执行期修订记录（2026-12-21，用户确认）
+
+以下三处是执行/评审阶段基于**验证集证据**（不碰测试集）并经由用户确认后对前文的修订，
+与正文冲突时以本节为准：
+
+1. **全局阈值 0.5 → 验证集网格校准（0.2）**（修订 §7.3 / §8.1 / §8.2 / §15.2）
+   - 固定 0.5 时验证集 macro-F1 0.9174（加过采样后 0.9223），多标签子集整句全对仅 0.714；
+   - `export_onnx.calibrate_threshold` 只在 `splits/val.jsonl` 上网格（0.15–0.60 步长 0.05）
+     按 macro-F1 选阈值：**0.2**（macro-F1 0.9425，多标签子集全对 0.786，hamming 0.0094）；
+   - 选中值写 `labels.json.threshold` 与 `export_report.json.threshold_grid_macro_f1`；
+     测试集全程只用于最终评测，不参与阈值/超参选择；想回 0.5 只需改 `labels.json` 重导出（不重训）。
+2. **训练期多标签样本 2 倍过采样**（修订 §7.1 / §7.2）
+   - `scripts/train_topic_classifier.py --multi-replicate` 默认 2：仅对多标签训练样本额外复制
+     1 份（id 加 `dup1-` 前缀，只存在于内存训练列表，不改 `splits/*.jsonl`），单标签样本不复制；
+   - 训练集 901 + 901 增强 + 422 复制 = 2224；验证集 macro-F1 0.9223@0.5 / 0.9425@0.2，
+     多标签子集全对 0.714→0.786；`training_args.json` 记 `multi_replicate` 与 `train_size`。
+3. **验收 3 口径修订（用户 2026-12-21 明确同意）**（修订 §1.1 第 3 行与 §13.3 `multi-label`）
+   - 原文「6 条验收种子每条金标类目全部命中」严于用户原始验收标准「「买大了想退」这类多诉求
+     句子，能同时命中多个类目」，且实测 `acc-06`「这个什么时候补货？有 5kg 装吗？」只命中
+     `库存补货`（`商品信息` 0.07 < 0.2），已在人工错例复核中被用户判定为 `model_wrong`；
+   - 修订为：`acc-01`「买大了想退」必须同时命中 `退换货` + `尺码`；每条至少命中 1 个金标且
+     不出现「其他」；6 条中金标全中 ≥4 条且命中 ≥2 个金标 ≥4 条；`eval.run_ch10_eval --case multi-label`
+     逐条打印实际 gold/pred/概率，不掩盖 `acc-06` 未全中；
+   - 2026-12-21 实测：金标全中 **5/6**、命中 ≥2 个金标 **5/6**；测试集指标不变（macro-F1 0.9421，
+     整句全对 0.8761，错例 14 条复核 14/14 `model_wrong`、0 `label_wrong`）。
