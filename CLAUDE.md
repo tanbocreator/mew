@@ -67,6 +67,7 @@ SSH。不要设置带空格的 `GIT_SSH_COMMAND`（本机 Git 会段错误），
 | `docs/superpowers/specs/2026-12-20-ch10-topic-classifier-design.md` | ch10 多标签主题分类器 / 数据四步 / 训练导出 / ONNX 服务 / 主题分布页 spec，**ch10 冲突时以它为准** |
 | `docs/superpowers/plans/2026-12-20-ch10-topic-classifier.md` | ch10 的 14 个任务实施计划 |
 | `deploy/langfuse.md` | Langfuse v4.99.0 自部署记录（官方 compose、端口覆盖、events_only 注意） |
+| `docs/operations.md` | 全部可执行操作速查（建库 / 启动服务 / 冒烟 / 测试 / 各章评估 / ch10 流水线与验收前置） |
 | `dev-notes/ch01.md` · `ch02.md` · `ch03.md` · `ch04.md` · `ch05.md` · `ch06.md` · `ch07.md` · `ch08.md` · `ch09.md` · `ch10.md` | 逐阶段开发留痕，翻车与返工都在里面，**排查问题先看它** |
 
 ## 常用命令
@@ -77,7 +78,7 @@ uv run uvicorn app.main:app --reload     # 起服务；聊天页在 http://local
 uv run python -m mcp_servers.logistics   # 物流 MCP Server（127.0.0.1:9101/mcp）
 uv run python -m mcp_servers.after_sales # 售后 MCP Server（127.0.0.1:9102/mcp）
 
-uv run pytest -q                         # 全部单测，838 个，不碰真实上游、不碰真库
+uv run pytest -q                         # 全部单测，840 个，不碰真实上游、不碰真库
 uv run pytest tests/test_db.py -q        # 单个文件
 uv run pytest 'tests/test_db.py::test_name' -q   # 单条用例
 
@@ -897,7 +898,7 @@ current_user_msg_id`；`finalize_log` 不再瘦身。`done` 带 `conversation_id
 | `eval.run_ch10_eval --case metrics` | 零上游：指标/混淆矩阵/报告/错例复核结构完整，打印最弱 3 类 |
 | `eval.run_ch10_eval --case multi-label` | 6 条验收种子真服务：「买大了想退」命中 退换货+尺码；金标全中 5/6（acc-06 商品信息漏，已复核 model_wrong） |
 | `eval.run_ch10_eval --case batch` | 真 CLI + HTTP：85 条全归类、分布 API 200（17 项）、`/admin/topics` 200、DB 与孤儿行检查 |
-| `uv run pytest -q` | 838 个单测，不打上游、不打真库 |
+| `uv run pytest -q` | 840 个单测，不打上游、不打真库 |
 
 ## 四十八个坑（都已踩过一次，别再踩）
 

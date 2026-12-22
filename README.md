@@ -605,7 +605,7 @@ Langfuse 自部署（v4.99.0，VM 192.168.172.130:3000）
 
 | 验证 | 命令 | 结果 |
 |---|---|---|
-| 单测 | `uv run pytest -q` | **838 passed**（不打上游、不打真库） |
+| 单测 | `uv run pytest -q` | **840 passed**（不打上游、不打真库） |
 | 提取准确率 | `uv run python -m eval.run_extraction_eval` | `order_id` 10/10、`issue_type` 10/10（通过线 90%） |
 | System Prompt 硬边界 | `uv run python -m eval.run_prompt_probe` | 8 条探针；硬断言（不得编造）每次都过，软关键词断言有模型随机性（ch08 复跑 3 次第 3 次通过），需人复核 |
 | 验收 1 + 2 | `uv run python -m eval.run_chat_eval` | 20 chunk 流式到达（首 token 0.84s）；第二轮承接第一轮话题 |
@@ -747,7 +747,7 @@ sql/                建表与种子数据（教程版本 DDL；ch07 两个文件
 eval/               40 题评估集 + ch06 意图标注集 + ch07 摘要样例 + ch08 验收脚本 +
                    ch09 飞轮样例 / run_eval_pipeline.py / run_ch09_eval.py /
                    run_ch10_eval.py；reports/2026-12-21-ch10-topic-classifier.md
-tests/              838 个单测，不打上游、不打真库
+tests/              840 个单测，不打上游、不打真库
 static/index.html   单文件聊天页（侧栏 + 引用 + 反馈 + 双动作 + 订单卡片 + 退款表单 + 工单预览卡）
 static/admin.html   ch09 审核管理页（待审队列 + 详情 + 评估趋势）
 static/topics.html  ch10 主题分布页（17 类按数量降序柱状图）
@@ -906,6 +906,7 @@ ch07 明确不做：语义检索捞历史、主题重要度抽关键事实（滑
 | `docs/superpowers/plans/2026-12-18-ch09-observability-flywheel.md` | ch09：19 个任务的实施计划 |
 | `docs/superpowers/plans/2026-12-20-ch10-topic-classifier.md` | ch10：14 个任务的实施计划 |
 | `deploy/langfuse.md` | Langfuse 自部署参考（v4.99.0 官方 compose、端口覆盖、events_only 注意） |
+| `docs/operations.md` | 全部可执行操作速查（建库 / 启动 / 冒烟 / 测试 / 各章评估 / ch10 流水线与验收前置） |
 | `dev-notes/ch01.md` · `ch02.md` · `ch03.md` · `ch04.md` · `ch05.md` · `ch06.md` · `ch07.md` · `ch08.md` · `ch09.md` · `ch10.md` | 开发过程留痕：关键原话、裁定、翻车与返工 |
 | `eval/reports/2026-11-18-ch04-rag.md` | 四策略检索、生成质量与负例拒答的验收报告（11-11 / 11-17 为历史中间报告） |
 | `eval/reports/2026-12-21-ch10-topic-classifier.md` | ch10 测试集 17 类 P/R/F1、混淆矩阵、错例复核与验收结论 |
