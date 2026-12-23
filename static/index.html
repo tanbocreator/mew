@@ -183,6 +183,20 @@
   }
   .chip.ok { border-style: solid; border-color: var(--line); color: var(--muted); }
   .chip.bad { border-style: solid; border-color: var(--danger); color: var(--danger); }
+  /* 每次回答结束后的「本轮工具」摘要行：调了哪些工具、知识检索是否命中/不可用，
+     没有工具调用也明确写出来，不让人猜。和反馈条共用气泡底部区域。 */
+  .process {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
+    margin-top: 9px; white-space: normal; font-size: 12px; color: var(--muted);
+  }
+  .process-label { font-weight: 700; }
+  .process-tag {
+    padding: 1px 8px; border-radius: 999px;
+    border: 1px solid var(--line); background: var(--bg); color: var(--text);
+  }
+  .process-tag.ok { border-color: var(--accent); color: var(--accent-deep); }
+  .process-tag.bad { border-color: var(--danger); color: var(--danger); }
+  .process-tag.muted { color: var(--muted); }
 
   /* 动作按钮行：和工具徽章一样贴在气泡下方，但每个按钮独立可点。
      两个动作互不绑定——点一个不能把另一个也禁掉。 */
@@ -601,6 +615,8 @@ const TOOL_LABELS = {
   query_faq: "查常见问题",
   query_product: "查商品",
   create_ticket: "建工单",
+  query_warranty: "查保修",
+  query_return_progress: "查退货进度",
 };
 
 /** 收到 tool_start：挂一个"正在查"的徽章，返回它供 tool_end 收尾。 */
@@ -626,7 +642,10 @@ function toolChip(name) {
 function settleChip(chip, payload) {
   if (!chip) return;                       // 没等到 start 的 end：不该发生，但别让页面炸
   const label = TOOL_LABELS[payload.name] || payload.name;
-  if (!payload.ok) {
+  if (payload.denied) {
+    chip.className = "chip";
+    chip.textContent = label + " · 已取消";
+  } else if (!payload.ok) {
     chip.className = "chip bad";
     chip.textContent = label + " · 失败";
   } else if (payload.refused) {
@@ -1218,7 +1237,95 @@ function addFeedback(bubble, turn) {
   });
 }
 
-/** `done` 到达后重绘：文字 + 引用按钮 + 反馈条。 */
+function toolResultView(item) {
+  if (item.pending) return { label: "未完成", state: "bad" };
+  if (item.denied) return { label: "已取消", state: "muted" };
+  if (!item.ok) return { label: "失败", state: "bad" };
+  if (item.refused) return { label: "证据不足", state: "muted" };
+  if (item.not_found) return { label: "没查到", state: "muted" };
+  return { label: "已完成", state: "ok" };
+}
+
+/** 把这一轮的工具调用与知识检索结果汇总成气泡底部的小标签。 */
+function processTags(turn) {
+  const tags = [];
+  const tools = Array.isArray(turn.tools) ? turn.tools : [];
+  for (const tool of tools) {
+    if (!tool) continue;
+    const st = toolResultView(tool);
+    tags.push({
+      text: (TOOL_LABELS[tool.name] || tool.name) + " · " + st.label,
+      state: st.state,
+    });
+  }
+  const stages = Array.isArray(turn.stages) ? turn.stages : [];
+  const nodes = stages.map((stage) => stage && stage.node);
+  const gateStage = [...stages].reverse().find(
+    (stage) => stage && stage.node === "confidence_gate",
+  );
+  const gate = gateStage ? gateStage.gate : null;
+  const candidates = gateStage && typeof gateStage.candidates === "number"
+    ? gateStage.candidates
+    : null;
+  const gateTag = (name) => {
+    if (gate === "error") return { text: name + " · 不可用", state: "bad" };
+    if (gate === "not_found") return { text: name + " · 未命中", state: "muted" };
+    if (gate === "refused") return { text: name + " · 证据不足", state: "muted" };
+    if (gate === "ok") {
+      return {
+        text: name + (candidates != null ? ` · 命中 ${candidates} 条` : " · 命中"),
+        state: "ok",
+      };
+    }
+    return { text: name + " · 已执行", state: "ok" };
+  };
+  if (nodes.includes("retrieve_knowledge")) tags.push(gateTag("知识检索"));
+  if (nodes.includes("retrieve_policy")) tags.push(gateTag("政策检索"));
+
+  if (!tags.length) {
+    if (nodes.includes("complaint_reply")) {
+      tags.push({ text: "固定话术 · 投诉", state: "muted" });
+    } else if (nodes.includes("chitchat_reply")) {
+      tags.push({ text: "固定话术 · 闲聊", state: "muted" });
+    } else if (nodes.includes("fallback_reply")) {
+      const fallback = [...stages].reverse().find(
+        (stage) => stage && stage.node === "fallback_reply",
+      );
+      const gateVal = fallback && fallback.gate;
+      tags.push({
+        text: gateVal === "error" ? "兜底回复 · 知识库不可用" : "兜底回复 · 证据不足",
+        state: gateVal === "error" ? "bad" : "muted",
+      });
+    }
+  }
+  return tags;
+}
+
+function renderProcess(bubble, turn) {
+  const tags = processTags(turn);
+  const row = document.createElement("div");
+  row.className = "process";
+  const label = document.createElement("span");
+  label.className = "process-label";
+  label.textContent = "本轮工具";
+  row.appendChild(label);
+  if (!tags.length) {
+    const empty = document.createElement("span");
+    empty.className = "process-tag muted";
+    empty.textContent = "未调用工具";
+    row.appendChild(empty);
+  } else {
+    for (const tag of tags) {
+      const item = document.createElement("span");
+      item.className = "process-tag " + tag.state;
+      item.textContent = tag.text;
+      row.appendChild(item);
+    }
+  }
+  bubble.appendChild(row);
+}
+
+/** `done` 到达后重绘：文字 + 引用按钮 + 本轮工具摘要 + 反馈条。 */
 function renderAnswer(turn) {
   turn.caret.remove();
   const bubble = turn.el;
@@ -1227,6 +1334,7 @@ function renderAnswer(turn) {
   appendWithCitations(bubble, turn.text, citations, (n) => {
     toggleSource(bubble, n, citations[n - 1] || {});
   });
+  renderProcess(bubble, turn);
   if (turn.text.trim()) addFeedback(bubble, turn);
   follow();
 }
@@ -1284,7 +1392,9 @@ function handle(event, data, turn) {
     renderTicketPreview(turn, payload);
     return;                                // 卡片事件不碰光标
   } else if (event === "stage") {
-    // 节点可见性只给日志/评估用，页面不展示。
+    // 节点过程：不给流式过程刷屏，只收着，done 后在气泡里汇总「本轮工具」。
+    if (!Array.isArray(turn.stages)) turn.stages = [];
+    turn.stages.push(payload);
     return;
   } else if (event === "done") {
     // 回答到此完整：重绘文字、挂引用按钮和反馈条。出错轮不重绘，
@@ -1302,10 +1412,27 @@ function handle(event, data, turn) {
   } else if (event === "tool_start") {
     // 模型已经决定去查了，"正在打字"到此为止——再转下去是在骗人。
     if (turn.thinking.isConnected) turn.thinking.remove();
+    if (!Array.isArray(turn.tools)) turn.tools = [];
+    turn.tools.push({ name: payload.name, pending: true });
     turn.chip = toolChip(payload.name);
     follow();
     return;                                // 工具事件不碰气泡里的光标
   } else if (event === "tool_end") {
+    if (!Array.isArray(turn.tools)) turn.tools = [];
+    const running = [...turn.tools].reverse().find(
+      (item) => item && item.name === payload.name && item.pending,
+    );
+    const record = {
+      name: payload.name,
+      ok: payload.ok,
+      not_found: payload.not_found,
+      refused: payload.refused,
+      denied: payload.denied,
+      elapsed_ms: payload.elapsed_ms,
+      pending: false,
+    };
+    if (running) Object.assign(running, record);
+    else turn.tools.push(record);
     settleChip(turn.chip, payload);
     turn.chip = null;
     follow();
@@ -1349,6 +1476,8 @@ function makeTurn(question, el, caret, thinking) {
     ticketButtons: null,
     ticketStatus: null,
     ticketDecided: false,
+    tools: [],
+    stages: [],
   };
 }
 
